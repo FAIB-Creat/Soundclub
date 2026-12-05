@@ -1,0 +1,611 @@
+import { SlidersHorizontal, User, Play, Pause, Headphones, Loader2, Disc3, Compass } from 'lucide-react';
+import type { User as FirebaseUser } from 'firebase/auth';
+import { MOOD_CATEGORIES } from '../data/starterTracks';
+import { HOME_ERA_OPTIONS, type HomeEraId } from '../services/musicCatalog';
+import type {
+  AudioDeviceStatus,
+  MoodCategory,
+  SoundEffectMode,
+  Track,
+} from '../types/music';
+import { formatDuration, getEffectLabel } from '../utils/musicHelpers';
+import { TrackArtwork } from './TrackArtwork';
+import { ViralEmblem } from './ViralEmblem';
+
+interface HomeViewProps {
+  selectedMood: MoodCategory;
+  onSelectMood: (mood: MoodCategory) => void;
+  tracks: Track[];
+  viralHighlightTracks: Track[];
+  personalizedTracks: Track[];
+  personalizedSubtitle: string;
+  isPersonalizedLoading?: boolean;
+  selectedEra: HomeEraId;
+  onSelectEra: (era: HomeEraId) => void;
+  eraTracks: Track[];
+  isEraLoading?: boolean;
+  currentTrack: Track | null;
+  isPlaying: boolean;
+  isLoading: boolean;
+  isHomeLoading?: boolean;
+  effect: SoundEffectMode;
+  deviceStatus: AudioDeviceStatus;
+  user: FirebaseUser | null;
+  onPlayTrack: (track: Track, queue: Track[]) => void;
+  onTogglePlay: () => void;
+  onOpenEffects: () => void;
+  onOpenProfile: () => void;
+  onOpenFullPlayer: () => void;
+}
+
+export function HomeView({
+  selectedMood,
+  onSelectMood,
+  tracks,
+  viralHighlightTracks,
+  personalizedTracks,
+  personalizedSubtitle,
+  isPersonalizedLoading = false,
+  selectedEra,
+  onSelectEra,
+  eraTracks,
+  isEraLoading = false,
+  currentTrack,
+  isPlaying,
+  isLoading,
+  isHomeLoading = false,
+  effect,
+  deviceStatus,
+  user,
+  onPlayTrack,
+  onTogglePlay,
+  onOpenEffects,
+  onOpenProfile,
+  onOpenFullPlayer,
+}: HomeViewProps) {
+  const speedDialTracks = tracks.slice(0, 9);
+
+  const handleCardMainTap = (track: Track, queue: Track[]) => {
+    if (currentTrack?.id === track.id) {
+      onOpenFullPlayer();
+    } else {
+      onPlayTrack(track, queue);
+    }
+  };
+
+  const handleRightPlayButtonTap = (track: Track, queue: Track[]) => {
+    if (currentTrack?.id === track.id) {
+      onTogglePlay();
+    } else {
+      onPlayTrack(track, queue);
+    }
+  };
+
+  return (
+    <div className="space-y-8 pb-36">
+      {/* Clean Top Header: Left "Beranda", Right ONLY 2 clean icons */}
+      <header className="flex items-center justify-between gap-4 pt-2">
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#F4F4F5]">
+          Beranda
+        </h1>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenEffects}
+            aria-label="Pengaturan Efek Suara"
+            className="min-w-[44px] min-h-[44px] rounded-full bg-[#141418] border border-white/8 flex items-center justify-center text-[#F4F4F5] hover:bg-[#1C1C22] active:scale-95 transition-all"
+          >
+            <SlidersHorizontal size={19} strokeWidth={1.8} />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenProfile}
+            aria-label="Profil dan Cadangan Google"
+            className="min-w-[44px] min-h-[44px] rounded-full bg-[#141418] border border-white/8 flex items-center justify-center text-[#F4F4F5] hover:bg-[#1C1C22] active:scale-95 transition-all overflow-hidden"
+          >
+            {user?.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={user.displayName || 'Profil'}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <User size={19} strokeWidth={1.8} />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Horizontal Mood Filter Chips */}
+      <div
+        className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-1"
+        role="tablist"
+        aria-label="Filter suasana musik"
+      >
+        {MOOD_CATEGORIES.map((mood) => {
+          const active = selectedMood === mood;
+          return (
+            <button
+              key={mood}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onSelectMood(mood)}
+              className={`px-3 sm:px-4 py-2 rounded-full text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all min-h-[40px] ${
+                active
+                  ? 'bg-[#F4F4F5] text-[#0A0A0C] shadow-sm'
+                  : 'bg-[#141418] text-[#A1A1AA] border border-white/8 hover:text-[#F4F4F5]'
+              }`}
+            >
+              {mood}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Main Content: Mobile 3x3 Speed Dial Grid, Desktop balanced 2-column layout */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        <section className="lg:col-span-7" aria-label="Pilihan Cepat 3x3">
+          {isHomeLoading ? (
+            <div className="aspect-square w-full max-w-sm mx-auto flex flex-col items-center justify-center bg-[#121216] border border-white/8 rounded-3xl space-y-3 p-6 text-center">
+              <Loader2 size={32} className="animate-spin text-[#F4F4F5]" />
+              <p className="text-sm font-medium text-[#F4F4F5]">Memuat live chart viral terbaru...</p>
+              <p className="text-xs text-[#A1A1AA]">Mengambil tangga lagu populer &amp; viral Indonesia</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 gap-3 sm:gap-4" data-testid="speed-dial-grid">
+              {speedDialTracks.map((track) => {
+                const isCurrent = currentTrack?.id === track.id;
+                return (
+                  <div key={track.id} className="group min-w-0 w-full relative">
+                    <button
+                      type="button"
+                      aria-label={
+                        isCurrent
+                          ? `Buka pemutar penuh untuk ${track.title}`
+                          : `Putar ${track.title} oleh ${track.artist}`
+                      }
+                      onClick={() => handleCardMainTap(track, tracks)}
+                      className="w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-2xl"
+                    >
+                      <div
+                        className={`relative aspect-square w-full rounded-2xl overflow-hidden bg-[#141418] border transition-all duration-200 group-active:scale-[0.96] ${
+                          isCurrent
+                            ? 'border-white/35 shadow-[0_10px_28px_rgba(0,0,0,0.65)]'
+                            : 'border-white/8 group-hover:border-white/20'
+                        }`}
+                      >
+                        <TrackArtwork
+                          src={track.artworkUrl}
+                          alt={track.title}
+                          className="w-full h-full transition-transform duration-300 group-hover:scale-[1.04]"
+                          iconSize={28}
+                        />
+                        {isCurrent && isPlaying && !isLoading && (
+                          <div className="absolute top-2 left-2 px-1.5 py-1 rounded-md bg-black/65 backdrop-blur-md border border-white/15 flex items-end gap-[2px] h-5">
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
+                            <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
+                          </div>
+                        )}
+                        <div
+                          className={`pointer-events-none absolute inset-0 transition-opacity duration-200 ${
+                            isCurrent
+                              ? 'bg-gradient-to-t from-black/55 via-transparent to-transparent opacity-100'
+                              : 'bg-gradient-to-t from-black/45 via-transparent to-transparent opacity-0 group-hover:opacity-100'
+                          }`}
+                        />
+                      </div>
+                      <div className="mt-2 flex items-center gap-1.5 min-w-0">
+                        {isCurrent && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <p
+                          className={`text-xs sm:text-sm font-medium truncate leading-snug ${
+                            isCurrent ? 'text-[#F4F4F5]' : 'text-[#E4E4E7]'
+                          }`}
+                        >
+                          {track.title}
+                        </p>
+                      </div>
+                    </button>
+
+                    {/* Separate Play/Pause button on bottom-right of cover */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRightPlayButtonTap(track, tracks);
+                      }}
+                      aria-label={
+                        isCurrent && isPlaying
+                          ? `Jeda ${track.title}`
+                          : `Putar ${track.title}`
+                      }
+                      className={`absolute right-2 bottom-9 w-8 h-8 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shadow-lg transition-all active:scale-90 ${
+                        isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                      }`}
+                    >
+                      {isCurrent && isLoading ? (
+                        <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
+                          <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '0ms' }} />
+                          <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '150ms' }} />
+                          <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '300ms' }} />
+                        </span>
+                      ) : isCurrent && isPlaying ? (
+                        <Pause size={14} />
+                      ) : (
+                        <Play size={14} className="ml-0.5" />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Desktop companion panel */}
+        <aside className="hidden lg:flex lg:col-span-5 flex-col gap-4 bg-[#121216] border border-white/8 rounded-3xl p-6">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-[#F4F4F5]">
+              {currentTrack ? 'Sedang Diputar' : 'Siap Diputar'}
+            </h2>
+            <span className="text-xs text-[#A1A1AA]">{getEffectLabel(effect)}</span>
+          </div>
+
+          {currentTrack ? (
+            <button
+              type="button"
+              onClick={onOpenFullPlayer}
+              className="flex items-center gap-4 text-left p-3 rounded-2xl bg-white/[0.03] hover:bg-white/[0.06] transition-colors"
+            >
+              <TrackArtwork
+                src={currentTrack.artworkUrl}
+                alt={currentTrack.title}
+                className="w-20 h-20 rounded-xl shrink-0"
+                iconSize={24}
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-base font-semibold text-[#F4F4F5] truncate">
+                  {currentTrack.title}
+                </p>
+                <p className="text-sm text-[#A1A1AA] truncate mt-0.5">
+                  {currentTrack.artist}
+                </p>
+                <p className="text-xs text-[#71717A] mt-2">
+                  Ketuk untuk buka layar penuh
+                </p>
+              </div>
+            </button>
+          ) : (
+            <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 text-sm text-[#A1A1AA]">
+              Pilih salah satu dari 9 lagu pilihan di samping atau jelajahi lagu viral dan rekomendasi personal di bawah.
+            </div>
+          )}
+
+          <div className="pt-2 border-t border-white/8 flex items-center justify-between text-xs text-[#A1A1AA]">
+            <span className="flex items-center gap-2 truncate">
+              <Headphones size={14} className="shrink-0" />
+              <span className="truncate">{deviceStatus.deviceLabel}</span>
+            </span>
+            <span className="shrink-0">
+              {deviceStatus.eightDActive ? '8D Audio Aktif' : 'Stereo Normal'}
+            </span>
+          </div>
+        </aside>
+      </div>
+
+      {/* Section 1: Sedang Viral di TikTok (with Custom Glowing Gradient Emblem) */}
+      {viralHighlightTracks.length > 0 && (
+        <section className="space-y-3.5" aria-label="Sedang Viral di TikTok">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <ViralEmblem size={18} />
+              <div className="min-w-0">
+                <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
+                  Sedang Viral di TikTok
+                </h2>
+                <p className="text-xs text-[#A1A1AA] truncate">
+                  Chart terkini &amp; sound paling ramai minggu ini
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-stretch gap-3 overflow-x-auto no-scrollbar pb-1 snap-x">
+            {viralHighlightTracks.slice(0, 10).map((track, idx) => {
+              const isCurrent = currentTrack?.id === track.id;
+              return (
+                <div
+                  key={`viral_${track.id}`}
+                  className={`snap-start w-[238px] sm:w-[258px] shrink-0 rounded-2xl border p-2.5 flex items-center gap-3 transition-colors ${
+                    isCurrent
+                      ? 'bg-white/[0.08] border-white/25'
+                      : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleCardMainTap(track, viralHighlightTracks)}
+                    className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                    aria-label={
+                      isCurrent
+                        ? `Buka pemutar penuh ${track.title}`
+                        : `Putar ${track.title}`
+                    }
+                  >
+                    <div className="relative shrink-0">
+                      <TrackArtwork
+                        src={track.artworkUrl}
+                        alt={track.title}
+                        className="w-13 h-13 rounded-xl"
+                        iconSize={18}
+                      />
+                      <span className="absolute -top-1.5 -left-1.5 px-1.5 py-0.5 rounded-md bg-zinc-950/90 border border-white/15 text-[10px] font-mono tabular-nums text-[#F4F4F5]">
+                        #{idx + 1}
+                      </span>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isCurrent && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <p className="text-sm font-semibold text-[#F4F4F5] truncate">
+                          {track.title}
+                        </p>
+                      </div>
+                      <p className="text-xs text-[#A1A1AA] truncate mt-0.5">
+                        {track.artist}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRightPlayButtonTap(track, viralHighlightTracks)}
+                    aria-label={
+                      isCurrent && isPlaying ? `Jeda ${track.title}` : `Putar ${track.title}`
+                    }
+                    className="w-9 h-9 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shrink-0 hover:bg-white active:scale-95 transition-transform"
+                  >
+                    {isCurrent && isLoading ? (
+                      <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '0ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '150ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '300ms' }} />
+                      </span>
+                    ) : isCurrent && isPlaying ? (
+                      <Pause size={14} />
+                    ) : (
+                      <Play size={14} className="ml-0.5" />
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Section 2: Untuk Kamu (Berdasarkan Genre & Artis Favoritmu) */}
+      <section className="space-y-3.5" aria-label="Untuk Kamu">
+        <div className="flex items-center gap-2.5">
+          <span
+            className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-white/[0.06] border border-white/10 text-white shrink-0"
+            aria-hidden="true"
+          >
+            <Disc3 size={16} />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
+              Untuk Kamu
+            </h2>
+            <p className="text-xs text-[#A1A1AA] truncate">{personalizedSubtitle}</p>
+          </div>
+        </div>
+
+        {isPersonalizedLoading && personalizedTracks.length === 0 ? (
+          <div className="bg-[#121216] border border-white/8 rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-[#A1A1AA]">
+            <Loader2 size={16} className="animate-spin text-[#F4F4F5]" />
+            <span>Menyiapkan rekomendasi sesuai seleramu...</span>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {personalizedTracks.slice(0, 8).map((track) => {
+              const isCurrent = currentTrack?.id === track.id;
+              return (
+                <div
+                  key={`for_you_${track.id}`}
+                  className={`flex items-center gap-3 p-2.5 rounded-2xl border transition-colors ${
+                    isCurrent
+                      ? 'bg-white/[0.08] border-white/25'
+                      : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleCardMainTap(track, personalizedTracks)}
+                    className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                    aria-label={
+                      isCurrent
+                        ? `Buka pemutar penuh ${track.title}`
+                        : `Putar ${track.title}`
+                    }
+                  >
+                    <TrackArtwork
+                      src={track.artworkUrl}
+                      alt={track.title}
+                      className="w-12 h-12 rounded-xl shrink-0"
+                      iconSize={18}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isCurrent && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <p className="text-sm font-semibold text-[#F4F4F5] truncate">
+                          {track.title}
+                        </p>
+                      </div>
+                      <p className="text-xs text-[#A1A1AA] truncate mt-0.5 tabular-nums">
+                        {track.artist} · {formatDuration(track.duration)}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRightPlayButtonTap(track, personalizedTracks)}
+                    aria-label={
+                      isCurrent && isPlaying ? `Jeda ${track.title}` : `Putar ${track.title}`
+                    }
+                    className="w-9 h-9 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shrink-0 hover:bg-white active:scale-95 transition-transform"
+                  >
+                    {isCurrent && isLoading ? (
+                      <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '0ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '150ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '300ms' }} />
+                      </span>
+                    ) : isCurrent && isPlaying ? (
+                      <Pause size={14} />
+                    ) : (
+                      <Play size={14} className="ml-0.5" />
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Section 3: Jelajahi Era & Genre */}
+      <section className="space-y-3.5" aria-label="Jelajahi Era dan Genre">
+        <div className="flex items-center gap-2.5">
+          <span
+            className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-white/[0.06] border border-white/10 text-white shrink-0"
+            aria-hidden="true"
+          >
+            <Compass size={16} />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
+              Jelajahi Era &amp; Genre
+            </h2>
+            <p className="text-xs text-[#A1A1AA] truncate">
+              {HOME_ERA_OPTIONS.find((e) => e.id === selectedEra)?.subtitle}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+          {HOME_ERA_OPTIONS.map((era) => {
+            const active = selectedEra === era.id;
+            return (
+              <button
+                key={era.id}
+                type="button"
+                onClick={() => onSelectEra(era.id)}
+                className={`px-3.5 py-2 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-all min-h-[38px] ${
+                  active
+                    ? 'bg-[#F4F4F5] text-[#0A0A0C] shadow-sm'
+                    : 'bg-[#141418] text-[#A1A1AA] border border-white/8 hover:text-[#F4F4F5]'
+                }`}
+              >
+                {era.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {isEraLoading && eraTracks.length === 0 ? (
+          <div className="bg-[#121216] border border-white/8 rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-[#A1A1AA]">
+            <Loader2 size={16} className="animate-spin text-[#F4F4F5]" />
+            <span>Memuat koleksi lagu pilihan...</span>
+          </div>
+        ) : (
+          <div className="divide-y divide-white/6 bg-[#121216] rounded-2xl border border-white/8 overflow-hidden">
+            {eraTracks.slice(0, 8).map((track) => {
+              const isCurrent = currentTrack?.id === track.id;
+              return (
+                <div
+                  key={`era_${selectedEra}_${track.id}`}
+                  className={`flex items-center gap-3 px-3 py-2.5 transition-colors ${
+                    isCurrent ? 'bg-white/[0.07]' : 'hover:bg-white/[0.03]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleCardMainTap(track, eraTracks)}
+                    className="flex items-center gap-3 flex-1 min-w-0 text-left min-h-[46px]"
+                    aria-label={
+                      isCurrent
+                        ? `Buka pemutar penuh ${track.title}`
+                        : `Putar ${track.title}`
+                    }
+                  >
+                    <TrackArtwork
+                      src={track.artworkUrl}
+                      alt={track.title}
+                      className="w-11 h-11 rounded-xl shrink-0"
+                      iconSize={17}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isCurrent && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <p className="text-sm font-medium text-[#F4F4F5] truncate">
+                          {track.title}
+                        </p>
+                      </div>
+                      <p className="text-xs text-[#A1A1AA] truncate mt-0.5 tabular-nums">
+                        {track.artist} · {formatDuration(track.duration)}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRightPlayButtonTap(track, eraTracks)}
+                    aria-label={
+                      isCurrent && isPlaying ? `Jeda ${track.title}` : `Putar ${track.title}`
+                    }
+                    className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-[#F4F4F5] hover:bg-white/10 active:scale-95 transition-all shrink-0"
+                  >
+                    {isCurrent && isLoading ? (
+                      <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
+                        <span className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot" style={{ animationDelay: '0ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot" style={{ animationDelay: '150ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot" style={{ animationDelay: '300ms' }} />
+                      </span>
+                    ) : isCurrent && isPlaying ? (
+                      <Pause size={16} />
+                    ) : (
+                      <Play size={16} className="ml-0.5" />
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

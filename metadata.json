@@ -1,0 +1,8 @@
+{
+  "name": "Soundclub",
+  "description": "Pemutar musik mobile-first dengan tampilan monokrom Obsidian Matte, Dynamic Island interaktif, dan mesin efek suara TikTok instan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,311 @@
+import type { SoundEffectMode, Track } from '../types/music';
+
+const STORAGE_TASTE_KEY = 'soundclub_user_taste_profile_v1';
+const LEGACY_STORAGE_PREFS_KEY = 'soundclub_user_preferences_v1';
+
+export type TrackRegion = 'id' | 'global';
+
+export interface UserTasteProfile {
+  artistScores: Record<string, number>;
+  genreScores: Record<string, number>;
+  regionScores: Record<TrackRegion, number>;
+  effectScores: Partial<Record<SoundEffectMode, number>>;
+  recentTracks: Track[];
+  totalInteractions: number;
+}
+
+const GENERIC_ARTISTS = new Set([
+  'artis tidak diketahui',
+  'unknown artist',
+  'youtube music',
+  'various artists',
+  'audius artist',
+  '',
+]);
+
+const INDONESIAN_ARTISTS_AND_HINTS = [
+  'bernadya',
+  'tulus',
+  'mahalini',
+  'hindia',
+  'fourtwnty',
+  'nadin',
+  'sal priadi',
+  'raim laode',
+  'juicy luicy',
+  'denny caknan',
+  'tenxi',
+  'naykilla',
+  'jemsii',
+  'rizky febian',
+  'salma salsabil',
+  'tiara andini',
+  'lyodra',
+  'ziva magnolya',
+  'sheila on 7',
+  'dewa 19',
+  'peterpan',
+  'noah',
+  'chrisye',
+  'guyon waton',
+  'happy asmara',
+  'gildcoustic',
+  'omwawes',
+  'indonesian',
+  'indonesia',
+  'indo',
+  'koplo',
+  'galau',
+  'jedag',
+  'garam & madu',
+  'garam dan madu',
+  'satu bulan',
+  'komang',
+  'sial',
+  'hati-hati di jalan',
+  'mangu',
+  'lantas',
+];
+
+export function splitCleanArtists(artistRaw: string): string[] {
+  return artistRaw
+    .split(/,|&|\/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b/gi)
+    .map((a) => a.trim())
+    .filter((a) => a.length >= 2 && !GENERIC_ARTISTS.has(a.toLowerCase()));
+}
+
+export function inferTrackRegion(track: Track): TrackRegion {
+  const combined = `${track.title} ${track.artist} ${track.genre || ''} ${track.mood || ''}`.toLowerCase();
+  if (INDONESIAN_ARTISTS_AND_HINTS.some((kw) => combined.includes(kw))) {
+    return 'id';
+  }
+  return 'global';
+}
+
+export function inferTrackGenreBucket(track: Track): string {
+  const combined = `${track.title} ${track.artist} ${track.genre || ''} ${track.mood || ''}`.toLowerCase();
+
+  if (
+    combined.includes('dj ') ||
+    combined.includes('remix') ||
+    combined.includes('jedag') ||
+    combined.includes('koplo') ||
+    combined.includes('funkot') ||
+    combined.includes('bass boost')
+  ) {
+    return 'DJ Remix';
+  }
+
+  if (
+    combined.includes('sheila on 7') ||
+    combined.includes('dewa 19') ||
+    combined.includes('peterpan') ||
+    combined.includes('noah') ||
+    combined.includes('chrisye') ||
+    combined.includes('westlife') ||
+    combined.includes('linkin park') ||
+    combined.includes('simple plan') ||
+    (track.releaseDate && Number(track.releaseDate.slice(0, 4)) <= 2012)
+  ) {
+    return '90s–2000s Nostalgia';
+  }
+
+  if (inferTrackRegion(track) === 'id') {
+    return 'Pop Indo Hits';
+  }
+
+  if (
+    combined.includes('k-pop') ||
+    combined.includes('jung kook') ||
+    combined.includes('rosé') ||
+    combined.includes('bts') ||
+    combined.includes('blackpink') ||
+    combined.includes('bigbang') ||
+    combined.includes('tomorrow x together')
+  ) {
+    return 'K-Pop & Asia';
+  }
+
+  return 'Barat Populer';
+}
+
+function emptyTasteProfile(): UserTasteProfile {
+  return {
+    artistScores: {},
+    genreScores: {},
+    regionScores: { id: 0, global: 0 },
+    effectScores: {},
+    recentTracks: [],
+    totalInteractions: 0,
+  };
+}
+
+function persistTasteProfile(profile: UserTasteProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_TASTE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function readUserTasteProfile(): UserTasteProfile {
+  if (typeof window === 'undefined') {
+    return emptyTasteProfile();
+  }
+  try {
+    const raw = localStorage.getItem(STORAGE_TASTE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UserTasteProfile>;
+      return {
+        artistScores:
+          parsed.artistScores && typeof parsed.artistScores === 'object' ? parsed.artistScores : {},
+        genreScores:
+          parsed.genreScores && typeof parsed.genreScores === 'object' ? parsed.genreScores : {},
+        regionScores: {
+          id: typeof parsed.regionScores?.id === 'number' ? parsed.regionScores.id : 0,
+          global: typeof parsed.regionScores?.global === 'number' ? parsed.regionScores.global : 0,
+        },
+        effectScores:
+          parsed.effectScores && typeof parsed.effectScores === 'object' ? parsed.effectScores : {},
+        recentTracks: Array.isArray(parsed.recentTracks) ? parsed.recentTracks.slice(0, 12) : [],
+        totalInteractions:
+          typeof parsed.totalInteractions === 'number' ? parsed.totalInteractions : 0,
+      };
+    }
+
+    // One-time migration from v1 play-count preferences
+    const legacyRaw = localStorage.getItem(LEGACY_STORAGE_PREFS_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as {
+        artistCounts?: Record<string, number>;
+        genreCounts?: Record<string, number>;
+        recentTracks?: Track[];
+        totalPlays?: number;
+      };
+      const migrated: UserTasteProfile = {
+        artistScores: legacy.artistCounts && typeof legacy.artistCounts === 'object' ? legacy.artistCounts : {},
+        genreScores: legacy.genreCounts && typeof legacy.genreCounts === 'object' ? legacy.genreCounts : {},
+        regionScores: { id: 0, global: 0 },
+        effectScores: {},
+        recentTracks: Array.isArray(legacy.recentTracks) ? legacy.recentTracks.slice(0, 12) : [],
+        totalInteractions: typeof legacy.totalPlays === 'number' ? legacy.totalPlays : 0,
+      };
+      persistTasteProfile(migrated);
+      return migrated;
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+  return emptyTasteProfile();
+}
+
+function trimScoreMap(scores: Record<string, number>, maxEntries = 32): Record<string, number> {
+  return Object.fromEntries(
+    Object.entries(scores)
+      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+      .slice(0, maxEntries)
+  );
+}
+
+/**
+ * Pure scoring updater for +5 (Like or >70% completion) and -3 (Quick skip < 15s)
+ */
+export function applyTrackEngagementScore(
+  prev: UserTasteProfile,
+  track: Track,
+  kind: 'complete_or_like' | 'quick_skip',
+  activeEffect: SoundEffectMode = 'original'
+): UserTasteProfile {
+  const delta = kind === 'complete_or_like' ? 5 : -3;
+  const nextArtists = { ...prev.artistScores };
+  const nextGenres = { ...prev.genreScores };
+  const nextRegions: Record<TrackRegion, number> = { ...prev.regionScores };
+  const nextEffects: Partial<Record<SoundEffectMode, number>> = { ...prev.effectScores };
+
+  const artists = splitCleanArtists(track.artist);
+  for (const artist of artists) {
+    const updated = (nextArtists[artist] || 0) + delta;
+    nextArtists[artist] = Math.max(-18, Math.min(200, updated));
+  }
+
+  const genreBucket = inferTrackGenreBucket(track);
+  nextGenres[genreBucket] = Math.max(-18, Math.min(300, (nextGenres[genreBucket] || 0) + delta));
+
+  if (kind === 'complete_or_like') {
+    const region = inferTrackRegion(track);
+    nextRegions[region] = Math.min(400, (nextRegions[region] || 0) + delta);
+    nextEffects[activeEffect] = Math.min(400, (nextEffects[activeEffect] || 0) + delta);
+  }
+
+  const nextRecent =
+    kind === 'complete_or_like'
+      ? [track, ...prev.recentTracks.filter((t) => t.id !== track.id)].slice(0, 12)
+      : prev.recentTracks;
+
+  return {
+    artistScores: trimScoreMap(nextArtists, 32),
+    genreScores: nextGenres,
+    regionScores: nextRegions,
+    effectScores: nextEffects,
+    recentTracks: nextRecent,
+    totalInteractions: prev.totalInteractions + 1,
+  };
+}
+
+export function recordTrackCompletionOrLike(
+  track: Track,
+  activeEffect: SoundEffectMode = 'original'
+): UserTasteProfile {
+  const next = applyTrackEngagementScore(
+    readUserTasteProfile(),
+    track,
+    'complete_or_like',
+    activeEffect
+  );
+  persistTasteProfile(next);
+  return next;
+}
+
+export function recordTrackQuickSkip(track: Track): UserTasteProfile {
+  const next = applyTrackEngagementScore(readUserTasteProfile(), track, 'quick_skip');
+  persistTasteProfile(next);
+  return next;
+}
+
+export interface TopPreferencesSummary {
+  topArtists: string[];
+  topGenre: string;
+  preferredRegion: TrackRegion;
+  preferredEffect: SoundEffectMode;
+  hasHistory: boolean;
+}
+
+export function getTopPreferencesSummary(profile: UserTasteProfile): TopPreferencesSummary {
+  const topArtists = Object.entries(profile.artistScores)
+    .filter(([, score]) => score > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([name]) => name);
+
+  const topGenreEntry = Object.entries(profile.genreScores)
+    .filter(([, score]) => score > 0)
+    .sort((a, b) => b[1] - a[1])[0];
+
+  const topGenre = topGenreEntry ? topGenreEntry[0] : 'Pop & Barat Terpopuler';
+  const preferredRegion: TrackRegion =
+    profile.regionScores.global > profile.regionScores.id ? 'global' : 'id';
+
+  const topEffectEntry = Object.entries(profile.effectScores).sort(
+    (a, b) => (b[1] || 0) - (a[1] || 0)
+  )[0];
+  const preferredEffect = (topEffectEntry?.[0] as SoundEffectMode) || 'original';
+
+  return {
+    topArtists,
+    topGenre,
+    preferredRegion,
+    preferredEffect,
+    hasHistory: profile.totalInteractions > 0 && topArtists.length > 0,
+  };
+}

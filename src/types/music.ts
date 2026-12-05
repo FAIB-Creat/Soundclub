@@ -1,0 +1,46 @@
+export type SoundEffectMode = 'original' | 'sped_up' | 'slowed_reverb' | 'bass_boost';
+
+export type MoodCategory = 'Viral TikTok' | 'Senang' | 'Bersantai' | 'Jedag-Jedug';
+
+export type TrackSource = 'curated' | 'itunes' | 'audius' | 'piped' | 'local';
+
+export interface Track {
+  id: string;
+  title: string;
+  artist: string;
+  artworkUrl: string;
+  fallbackColor?: string;
+  streamUrl: string;
+  fallbackUrls?: string[];
+  source: TrackSource;
+  duration: number;
+  mood?: MoodCategory;
+  genre?: string;
+  preferredEffect?: SoundEffectMode;
+  releaseDate?: string;
+  searchQuery?: string;
+  pipedVideoId?: string;
+  candidateVideoIds?: string[];
+}
+
+export interface PlaylistTrackItem {
+  track: Track;
+  savedEffect: SoundEffectMode;
+  addedAt: number;
+}
+
+export interface Playlist {
+  id: string;
+  name: string;
+  tracks: PlaylistTrackItem[];
+  createdAt: number;
+  synced?: boolean;
+}
+
+export type ActiveTab = 'beranda' | 'cari' | 'koleksi';
+
+export interface AudioDeviceStatus {
+  twsConnected: boolean;
+  deviceLabel: string;
+  eightDActive: boolean;
+}
