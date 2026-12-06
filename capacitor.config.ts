@@ -1,4 +1,4 @@
-interface SounwayCapacitorConfig {
+interface SoundwayCapacitorConfig {
   appId: string;
   appName: string;
   version: string;
@@ -9,10 +9,10 @@ interface SounwayCapacitorConfig {
   };
 }
 
-const config: SounwayCapacitorConfig = {
+const config: SoundwayCapacitorConfig = {
   appId: 'com.sounway.app',
-  appName: 'Sounway',
-  version: '4.6.1',
+  appName: 'Soundway',
+  version: '4.6.2',
   webDir: 'dist',
   bundledWebRuntime: false,
   server: {

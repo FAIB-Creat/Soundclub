@@ -134,7 +134,7 @@ export function ProfileModal({
         )}
 
         <p className="text-center text-xs text-[#71717A]">
-          Sounway v{APP_VERSION}
+          Soundway v{APP_VERSION}
         </p>
       </div>
     </div>

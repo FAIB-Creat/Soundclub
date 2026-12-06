@@ -488,10 +488,10 @@ export function LibraryView({
               <circle cx="50" cy="50" r="35" stroke="currentColor" strokeOpacity="0.12" strokeWidth="1" />
               <circle cx="50" cy="50" r="27" stroke="currentColor" strokeOpacity="0.1" strokeWidth="1" />
               <circle cx="50" cy="50" r="19" stroke="currentColor" strokeOpacity="0.14" strokeWidth="1" />
-              <circle cx="50" cy="50" r="13" fill="url(#sounwayVinylLabel)" />
+              <circle cx="50" cy="50" r="13" fill="url(#soundwayVinylLabel)" />
               <circle cx="50" cy="50" r="3.5" fill="#0A0A0C" />
               <defs>
-                <linearGradient id="sounwayVinylLabel" x1="37" y1="37" x2="63" y2="63" gradientUnits="userSpaceOnUse">
+                <linearGradient id="soundwayVinylLabel" x1="37" y1="37" x2="63" y2="63" gradientUnits="userSpaceOnUse">
                   <stop stopColor="#F4F4F5" stopOpacity="0.85" />
                   <stop offset="1" stopColor="#A1A1AA" stopOpacity="0.55" />
                 </linearGradient>
@@ -549,7 +549,7 @@ export function LibraryView({
       {/* Clean Minimalist Version & Release Info Row */}
       <footer className="pt-2 pb-1 flex items-center justify-between gap-3">
         <span className="text-xs text-[#71717A] font-mono tabular-nums whitespace-nowrap">
-          Sounway · v{APP_VERSION}
+          Soundway · v{APP_VERSION}
         </span>
         {onCheckUpdates && (
           <button

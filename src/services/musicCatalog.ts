@@ -1072,7 +1072,7 @@ const YOUTUBE_TOP_100_INDONESIA_PLAYLIST_ID = 'PL4fGSI1pDJn5ObxTlEPlkkornHXUiKX1
 
 export type ChartPlatform = 'youtube' | 'deezer' | 'apple' | 'lastfm';
 
-export const MULTI_CHART_STORAGE_KEY = 'sounway_multi_charts_v1';
+export const MULTI_CHART_STORAGE_KEY = 'soundway_multi_charts_v1';
 export const MULTI_CHART_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 jam
 const CHART_SOURCE_TIMEOUT_MS = 3000;
 
@@ -1726,21 +1726,21 @@ async function enrichTracksWithItunesHdMetadata(
     });
 }
 
-export const VIRAL_DATA_VERSION_STORAGE_KEY = 'sounway_viral_data_version_v1';
-export const LATIN_CATALOG_VERSION_KEY = 'sounway_latin_catalog_v2';
+export const VIRAL_DATA_VERSION_STORAGE_KEY = 'soundway_viral_data_version_v1';
+export const LATIN_CATALOG_VERSION_KEY = 'soundway_latin_catalog_v2';
 
 const PRESERVED_USER_STORAGE_KEYS = new Set([
-  'sounway_playlists_v1',
-  'sounway_search_history_v1',
-  'sounway_liked_v1',
-  'sounway_user_taste_profile_v1',
-  'sounway_repeat_mode_v1',
-  'sounway_lyrics_size_v1',
-  'sounway_lyrics_tr_enabled',
-  'sounway_8d_enabled',
-  'sounway_volume',
-  'sounway_night_comfort',
-  'sounway_auto_skip',
+  'soundway_playlists_v1',
+  'soundway_search_history_v1',
+  'soundway_liked_v1',
+  'soundway_user_taste_profile_v1',
+  'soundway_repeat_mode_v1',
+  'soundway_lyrics_size_v1',
+  'soundway_lyrics_tr_enabled',
+  'soundway_8d_enabled',
+  'soundway_volume',
+  'soundway_night_comfort',
+  'soundway_auto_skip',
   VIRAL_DATA_VERSION_STORAGE_KEY,
   LATIN_CATALOG_VERSION_KEY,
 ]);
@@ -1757,13 +1757,13 @@ export function purgeStaleSearchCatalogCaches(): boolean {
       if (!key) continue;
       if (
         key.startsWith('soundclub_') ||
-        key.startsWith('sounway_search_cache') ||
-        key.startsWith('sounway_catalog_') ||
+        key.startsWith('soundway_search_cache') ||
+        key.startsWith('soundway_catalog_') ||
         key === MULTI_CHART_STORAGE_KEY ||
-        (key.startsWith('sounway_') &&
+        (key.startsWith('soundway_') &&
           !PRESERVED_USER_STORAGE_KEYS.has(key) &&
-          !key.startsWith('sounway_user_taste') &&
-          !key.startsWith('sounway_lyrics_'))
+          !key.startsWith('soundway_user_taste') &&
+          !key.startsWith('soundway_lyrics_'))
       ) {
         keysToRemove.push(key);
       }
@@ -1806,9 +1806,9 @@ export function syncBrowserViralCacheVersion(dataVersion?: string): boolean {
       if (
         key &&
         (key.startsWith('soundclub_') ||
-          (key.startsWith('sounway_') &&
+          (key.startsWith('soundway_') &&
             !PRESERVED_USER_STORAGE_KEYS.has(key) &&
-            !key.startsWith('sounway_lyrics_')))
+            !key.startsWith('soundway_lyrics_')))
       ) {
         keysToDelete.push(key);
       }
@@ -1821,7 +1821,7 @@ export function syncBrowserViralCacheVersion(dataVersion?: string): boolean {
       const sessionKeysToDelete: string[] = [];
       for (let i = 0; i < sessionStorage.length; i++) {
         const key = sessionStorage.key(i);
-        if (key && (key.startsWith('soundclub_') || key.startsWith('sounway_'))) {
+        if (key && (key.startsWith('soundclub_') || key.startsWith('soundway_'))) {
           sessionKeysToDelete.push(key);
         }
       }
@@ -2390,7 +2390,7 @@ export function buildSmartAutoDjQueue(
 }
 
 /**
- * Personalized Sounway Radio Queue Builder (60% Same-Genre Diverse Artists / 40% User Taste Match):
+ * Personalized Soundway Radio Queue Builder (60% Same-Genre Diverse Artists / 40% User Taste Match):
  * - Custom playlists (`isCustomPlaylist = true`) preserve user playlist order faithfully.
  * - Radio mode strictly filters out played IDs, played/similar (>80%) titles, mashups ("x"), covers, live variants, and re-uploads.
  * - Guarantees NO two consecutive tracks share the same primary artist.

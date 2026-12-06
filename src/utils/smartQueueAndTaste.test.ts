@@ -967,7 +967,7 @@ test('Multi-Platform Chart Engine enforces 4h localStorage cache, parallel Promi
   assert.equal(homeViewSource.includes('Grid Utama 9 Kotak Cepat'), true);
   assert.equal(homeViewSource.includes('Viral TikTok Hari Ini'), true);
   assert.equal(homeViewSource.includes('Sedang Viral di TikTok'), true);
-  assert.equal(homeViewSource.includes('Sounway Top Hits'), true);
+  assert.equal(homeViewSource.includes('Soundway Top Hits'), true);
   assert.equal(homeViewSource.includes('Pilihan Teratas · Diperbarui Otomatis'), true);
 
   const uiFiles = [
@@ -1323,7 +1323,7 @@ test('Zero audius.co calls remain and Beranda uses GET /api/viral-tiktok with 2h
   assert.equal(catalogSource.includes('syncBrowserViralCacheVersion'), true);
   assert.equal(appSource.includes('fetchBackendViralTikTok'), true);
   assert.equal(appSource.includes("STARTER_TRACKS_BY_MOOD['Viral TikTok']"), false);
-  assert.equal(appSource.includes("key.startsWith('sounway_')"), true);
+  assert.equal(appSource.includes("key.startsWith('soundway_')"), true);
   assert.equal(appSource.includes("key.startsWith('soundclub_')"), true);
 });
 
@@ -1382,11 +1382,11 @@ test('scoreAndRankViralCandidates awards +60 multi-source, +40 Top-15 Indonesia,
 
   // Verify browser localStorage cache auto-cleanup on dataVersion change
   const store = new Map<string, string>([
-    ['sounway_multi_charts_v1', '{"stale":true}'],
-    ['sounway_old_chart_cache', '1'],
+    ['soundway_multi_charts_v1', '{"stale":true}'],
+    ['soundway_old_chart_cache', '1'],
     ['soundclub_old_chart_cache', '1'],
-    ['sounway_playlists_v1', '[{"id":"pl1"}]'],
-    ['sounway_liked_v1', '[]'],
+    ['soundway_playlists_v1', '[{"id":"pl1"}]'],
+    ['soundway_liked_v1', '[]'],
     [VIRAL_DATA_VERSION_STORAGE_KEY, 'v2026_1000'],
   ]);
   const prevStorage = globalThis.localStorage;
@@ -1411,11 +1411,11 @@ test('scoreAndRankViralCandidates awards +60 multi-source, +40 Top-15 Indonesia,
     const purged = syncBrowserViralCacheVersion('v2026_2000');
     assert.equal(purged, true);
     assert.equal(store.get(VIRAL_DATA_VERSION_STORAGE_KEY), 'v2026_2000');
-    assert.equal(store.has('sounway_multi_charts_v1'), false);
-    assert.equal(store.has('sounway_old_chart_cache'), false);
+    assert.equal(store.has('soundway_multi_charts_v1'), false);
+    assert.equal(store.has('soundway_old_chart_cache'), false);
     assert.equal(store.has('soundclub_old_chart_cache'), false);
-    assert.equal(store.get('sounway_playlists_v1'), '[{"id":"pl1"}]');
-    assert.equal(store.get('sounway_liked_v1'), '[]');
+    assert.equal(store.get('soundway_playlists_v1'), '[{"id":"pl1"}]');
+    assert.equal(store.get('soundway_liked_v1'), '[]');
     assert.equal(syncBrowserViralCacheVersion('v2026_2000'), false);
   } finally {
     Object.defineProperty(globalThis, 'localStorage', {
@@ -1936,17 +1936,17 @@ test('100% Automatic Source-Locking enforces <=1.5s stream-to-lyric tolerance, /
   assert.equal(fullPlayerSource.includes('adjustSyncOffset'), false);
 });
 
-test('Persistent Master Volume Lock enforces sounway_volume across track changes, crossfade, and playback events without resetting to 1.0', () => {
+test('Persistent Master Volume Lock enforces soundway_volume across track changes, crossfade, and playback events without resetting to 1.0', () => {
   const engineSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
     'utf8'
   );
   const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
-  // Verify sounway_volume storage key & 0.8 default in both App & Engine
-  assert.equal(engineSource.includes("const STORAGE_VOLUME_KEY = 'sounway_volume';"), true);
+  // Verify soundway_volume storage key & 0.8 default in both App & Engine
+  assert.equal(engineSource.includes("const STORAGE_VOLUME_KEY = 'soundway_volume';"), true);
   assert.equal(engineSource.includes('const DEFAULT_MASTER_VOLUME = 0.8;'), true);
-  assert.equal(appSource.includes("const STORAGE_VOLUME_KEY = 'sounway_volume';"), true);
+  assert.equal(appSource.includes("const STORAGE_VOLUME_KEY = 'soundway_volume';"), true);
   assert.equal(appSource.includes('masterVolumeRef'), true);
   assert.equal(appSource.includes('soundclubEngine.lockMasterVolume(masterVolumeRef.current)'), true);
 
@@ -2060,7 +2060,7 @@ test('buildPersonalizedRadioQueue mixes 60% same-genre varied artists + 40% user
   }
 });
 
-test('Per-device and per-uid taste storage isolates sounway_user_taste from signed-in UIDs, SearchView drops raw results queue, and engine handles stall reconnect', () => {
+test('Per-device and per-uid taste storage isolates soundway_user_taste from signed-in UIDs, SearchView drops raw results queue, and engine handles stall reconnect', () => {
   const storageMap = new Map<string, string>();
   const origWindow = (globalThis as { window?: unknown }).window;
   const origLocalStorage = globalThis.localStorage;
@@ -2084,9 +2084,9 @@ test('Per-device and per-uid taste storage isolates sounway_user_taste from sign
   });
 
   try {
-    assert.equal(STORAGE_TASTE_KEY, 'sounway_user_taste');
-    assert.equal(getTasteStorageKey(null), 'sounway_user_taste');
-    assert.equal(getTasteStorageKey('user_abc'), 'sounway_user_taste_user_abc');
+    assert.equal(STORAGE_TASTE_KEY, 'soundway_user_taste');
+    assert.equal(getTasteStorageKey(null), 'soundway_user_taste');
+    assert.equal(getTasteStorageKey('user_abc'), 'soundway_user_taste_user_abc');
 
     const tIndo = makeTrack({ id: 'id_1', title: 'Komang', artist: 'Raim Laode' });
     const tGlobal = makeTrack({ id: 'gl_1', title: 'Espresso', artist: 'Sabrina Carpenter' });
@@ -2183,7 +2183,7 @@ test('Adaptive Capsule & Lock Screen detects iOS/Android native islands, resolve
   assert.equal(autoOnLegacy.showFloatingCapsule, true);
   assert.equal(autoOnLegacy.showActiveLyricsInCapsule, true);
 
-  // Always Mini Sounway forces floating capsule + active lyrics even on native island devices
+  // Always Mini Soundway forces floating capsule + active lyrics even on native island devices
   const alwaysMiniOnIos = resolveEffectiveCapsuleMode('always_mini', iosIslandCap);
   assert.equal(alwaysMiniOnIos.showFloatingCapsule, true);
   assert.equal(alwaysMiniOnIos.showActiveLyricsInCapsule, true);
@@ -2217,7 +2217,7 @@ test('Adaptive Capsule & Lock Screen detects iOS/Android native islands, resolve
 
   assert.equal(settingsSource.includes('Tampilan Kapsul &amp; Layar Kunci'), true);
   assert.equal(settingsSource.includes("title: 'Otomatis'"), true);
-  assert.equal(settingsSource.includes("title: 'Kapsul Mini Sounway'"), true);
+  assert.equal(settingsSource.includes("title: 'Kapsul Mini Soundway'"), true);
   assert.equal(settingsSource.includes("title: 'Panel Sistem Saja'"), true);
   assert.equal(settingsSource.includes('Sesuaikan dengan kapsul bawaan perangkat'), true);
   assert.equal(settingsSource.includes('Tampilkan kapsul lirik melayang ringkas'), true);
@@ -2243,7 +2243,7 @@ test('Adaptive Capsule & Lock Screen detects iOS/Android native islands, resolve
   assert.equal(appSource.includes('registerMediaSessionHandlers'), true);
   assert.equal(appSource.includes('syncMediaSessionMetadata'), true);
   assert.equal(appSource.includes('CAPSULE_MODE_STORAGE_KEY'), true);
-  assert.equal(CAPSULE_MODE_STORAGE_KEY, 'sounway_capsule_mode');
+  assert.equal(CAPSULE_MODE_STORAGE_KEY, 'soundway_capsule_mode');
   assert.equal(appSource.includes('effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp'), true);
 });
 
@@ -2463,10 +2463,10 @@ test('Full studio duration lock (no 10s previews), Latin ID/US/Deezer search (no
   assert.equal(engineSource.includes('slot.el.readyState >= 3'), true);
 });
 
-test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-only), and GitHub Releases SemVer auto-update are properly wired', async () => {
-  // 1. Version parity across package.json, metadata.json, capacitor configs, and src/version.ts
-  assert.equal(APP_VERSION, '4.6.1');
-  assert.equal(CHANGELOG[0]?.version, '4.6.1');
+test('Release v4.6.2 config parity, Soundway branding & assets, Organic Studio Splash Screen, and GitHub Releases SemVer auto-update are properly wired', async () => {
+  // 1. Version & Soundway branding parity across package.json, metadata.json, capacitor configs, and src/version.ts
+  assert.equal(APP_VERSION, '4.6.2');
+  assert.equal(CHANGELOG[0]?.version, '4.6.2');
 
   const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
   const meta = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'metadata.json'), 'utf8'));
@@ -2474,28 +2474,57 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
     fs.readFileSync(path.resolve(process.cwd(), 'capacitor.config.json'), 'utf8')
   );
   const capTs = fs.readFileSync(path.resolve(process.cwd(), 'capacitor.config.ts'), 'utf8');
+  const webManifest = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'public/manifest.json'), 'utf8')
+  );
 
-  assert.equal(pkg.version, '4.6.1');
-  assert.equal(meta.version, '4.6.1');
-  assert.equal(capJson.version, '4.6.1');
-  assert.equal(capTs.includes("version: '4.6.1'"), true);
+  assert.equal(pkg.name, 'soundway');
+  assert.equal(pkg.version, '4.6.2');
+  assert.equal(meta.name, 'Soundway');
+  assert.equal(meta.version, '4.6.2');
+  assert.equal(capJson.appName, 'Soundway');
+  assert.equal(capJson.version, '4.6.2');
+  assert.equal(capJson.appId, 'com.sounway.app');
+  assert.equal(capTs.includes("appName: 'Soundway'"), true);
+  assert.equal(capTs.includes("version: '4.6.2'"), true);
+  assert.equal(webManifest.name, 'Soundway');
+  assert.equal(webManifest.short_name, 'Soundway');
+  assert.equal(webManifest.background_color, '#0A0A0C');
+
+  for (const assetRel of [
+    'public/logo.png',
+    'public/icon-192.png',
+    'public/icon-512.png',
+    'public/apple-touch-icon.png',
+    'public/favicon.png',
+    'android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png',
+    'android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png',
+    'android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png',
+    'android/app/src/main/res/drawable/splash.png',
+  ]) {
+    assert.equal(
+      fs.existsSync(path.resolve(process.cwd(), assetRel)),
+      true,
+      `Missing required Soundway asset: ${assetRel}`
+    );
+  }
 
   // 2. SemVer comparison, APK asset extraction, and silent error handling
-  assert.equal(compareSemVer('4.6.2', '4.6.1'), 1);
+  assert.equal(compareSemVer('4.6.3', '4.6.2'), 1);
   assert.equal(compareSemVer('v4.6.10', '4.6.2'), 1);
-  assert.equal(compareSemVer('v4.6.1', '4.6.1'), 0);
-  assert.equal(compareSemVer('4.5.9', '4.6.1'), -1);
-  assert.equal(isNewerVersion('v4.6.2', '4.6.1'), true);
-  assert.equal(isNewerVersion('v4.6.1', '4.6.1'), false);
+  assert.equal(compareSemVer('v4.6.2', '4.6.2'), 0);
+  assert.equal(compareSemVer('4.6.1', '4.6.2'), -1);
+  assert.equal(isNewerVersion('v4.6.3', '4.6.2'), true);
+  assert.equal(isNewerVersion('v4.6.2', '4.6.2'), false);
 
   const apk = findApkDownloadAsset([
-    { name: 'checksums.txt', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/checksums.txt' },
-    { name: 'Sounway-v4.6.2.apk', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/Sounway-v4.6.2.apk', size: 12345678 },
+    { name: 'checksums.txt', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/checksums.txt' },
+    { name: 'Soundway-v4.6.3.apk', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/Soundway-v4.6.3.apk', size: 12345678 },
   ]);
-  assert.equal(apk?.name, 'Sounway-v4.6.2.apk');
+  assert.equal(apk?.name, 'Soundway-v4.6.3.apk');
   assert.equal(
     apk?.url,
-    'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/Sounway-v4.6.2.apk'
+    'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/Soundway-v4.6.3.apk'
   );
 
   const parsedNotes = parseReleaseNotesLines('### Apa yang Baru\n- Perbaikan streaming audio\n* Animasi splash baru');
@@ -2511,21 +2540,21 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
   );
 
   const updateFound = await checkAppUpdate({
-    currentVersion: '4.6.1',
+    currentVersion: '4.6.2',
     fetchImpl: (async () =>
       ({
         ok: true,
         status: 200,
         json: async () => ({
-          tag_name: 'v4.6.2',
-          name: 'Sounway v4.6.2',
+          tag_name: 'v4.6.3',
+          name: 'Soundway v4.6.3',
           body: '- Stabilitas audio ditingkatkan\n- Optimalisasi Android APK',
-          html_url: 'https://github.com/FAIB-Creat/Sounway/releases/tag/v4.6.2',
+          html_url: 'https://github.com/FAIB-Creat/Sounway/releases/tag/v4.6.3',
           assets: [
             {
-              name: 'Sounway-v4.6.2.apk',
+              name: 'Soundway-v4.6.3.apk',
               browser_download_url:
-                'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/Sounway-v4.6.2.apk',
+                'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/Soundway-v4.6.3.apk',
               size: 14000000,
             },
           ],
@@ -2533,18 +2562,18 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
       }) as Response) as typeof fetch,
   });
   assert.equal(updateFound.status, 'update_available');
-  assert.equal(updateFound.release?.version, '4.6.2');
-  assert.equal(updateFound.release?.apkAsset?.name, 'Sounway-v4.6.2.apk');
+  assert.equal(updateFound.release?.version, '4.6.3');
+  assert.equal(updateFound.release?.apkAsset?.name, 'Soundway-v4.6.3.apk');
 
   const silentOffline = await checkAppUpdate({
-    currentVersion: '4.6.1',
+    currentVersion: '4.6.2',
     fetchImpl: (async () => {
       throw new Error('Network offline');
     }) as typeof fetch,
   });
   assert.equal(silentOffline.status, 'error');
 
-  // 3. UI wiring checks (Splash 1.6s session-only, 3s background update check, Cek Pembaruan & APK download sheet)
+  // 3. UI wiring checks (Splash 1.5s session-only, 3s background update check, Cek Pembaruan & APK download sheet)
   const splashSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/StudioSplashScreen.tsx'),
     'utf8'
@@ -2561,17 +2590,28 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
     path.resolve(process.cwd(), 'src/components/LibraryView.tsx'),
     'utf8'
   );
+  const homeSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/HomeView.tsx'),
+    'utf8'
+  );
   const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
   assert.equal(splashSource.includes('STUDIO_SPLASH_DURATION_MS = 1500'), true);
   assert.equal(splashSource.includes('SPLASH_SEEN_SESSION_KEY'), true);
   assert.equal(splashSource.includes('#0A0A0C'), true);
+  assert.equal(splashSource.includes('Soundway'), true);
+  assert.equal(splashSource.includes('src="/logo.png"'), true);
+  assert.equal(splashSource.includes('referrerPolicy="no-referrer"'), true);
+  assert.equal(splashSource.includes("type: 'spring'"), true);
+  assert.equal(splashSource.includes('exit={{ opacity: 0 }}'), true);
+  assert.equal(homeSource.includes('src="/logo.png"'), true);
+  assert.equal(homeSource.includes('referrerPolicy="no-referrer"'), true);
   assert.equal(appSource.includes('key !== SPLASH_SEEN_SESSION_KEY'), true);
   assert.equal(appSource.includes("runAppUpdateCheck('background', controller.signal)"), true);
   assert.equal(appSource.includes('}, 3000);'), true);
-  assert.equal(settingsSource.includes('Sounway · v{APP_VERSION}'), true);
+  assert.equal(settingsSource.includes('Soundway · v{APP_VERSION}'), true);
   assert.equal(settingsSource.includes('Cek Pembaruan'), true);
-  assert.equal(librarySource.includes('Sounway · v{APP_VERSION}'), true);
+  assert.equal(librarySource.includes('Soundway · v{APP_VERSION}'), true);
   assert.equal(librarySource.includes('Cek Pembaruan'), true);
   assert.equal(updateSheetSource.includes('Unduh &amp; Pasang Sekarang'), true);
   assert.equal(updateSheetSource.includes('Tunda'), true);
@@ -2579,6 +2619,18 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
   // 4. Native Android Capacitor config, manifest permissions, FileProvider, updater plugin & GitHub Actions workflow
   const gradleBuild = fs.readFileSync(
     path.resolve(process.cwd(), 'android/app/build.gradle'),
+    'utf8'
+  );
+  const stringsXml = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/res/values/strings.xml'),
+    'utf8'
+  );
+  const icBgValues = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/res/values/ic_launcher_background.xml'),
+    'utf8'
+  );
+  const icBgDrawable = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/res/drawable/ic_launcher_background.xml'),
     'utf8'
   );
   const manifestXml = fs.readFileSync(
@@ -2590,7 +2642,7 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
     'utf8'
   );
   const updaterPluginJava = fs.readFileSync(
-    path.resolve(process.cwd(), 'android/app/src/main/java/com/sounway/app/SounwayUpdaterPlugin.java'),
+    path.resolve(process.cwd(), 'android/app/src/main/java/com/sounway/app/SoundwayUpdaterPlugin.java'),
     'utf8'
   );
   const releaseWorkflow = fs.readFileSync(
@@ -2598,8 +2650,11 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
     'utf8'
   );
 
-  assert.equal(gradleBuild.includes('versionCode 461'), true);
-  assert.equal(gradleBuild.includes('versionName "4.6.1"'), true);
+  assert.equal(gradleBuild.includes('versionCode 462'), true);
+  assert.equal(gradleBuild.includes('versionName "4.6.2"'), true);
+  assert.equal(stringsXml.includes('<string name="app_name">Soundway</string>'), true);
+  assert.equal(icBgValues.includes('#0A0A0C'), true);
+  assert.equal(icBgDrawable.includes('#0A0A0C'), true);
   assert.equal(manifestXml.includes('android.permission.INTERNET'), true);
   assert.equal(manifestXml.includes('android.permission.FOREGROUND_SERVICE'), true);
   assert.equal(manifestXml.includes('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK'), true);
@@ -2623,7 +2678,7 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
   assert.equal(releaseWorkflow.includes("java-version: '17'"), true);
   assert.equal(releaseWorkflow.includes('./gradlew assembleRelease'), true);
   assert.equal(releaseWorkflow.includes('softprops/action-gh-release@v2'), true);
-  assert.equal(releaseWorkflow.includes('Sounway-${{ github.ref_name }}.apk'), true);
+  assert.equal(releaseWorkflow.includes('Soundway-${{ github.ref_name }}.apk'), true);
 
   // 5. Security hardening: zero hardcoded keys, VITE_FIREBASE_* env fallback, strict .gitignore & CI secrets
   const firebaseSource = fs.readFileSync(path.resolve(process.cwd(), 'src/firebase.ts'), 'utf8');
@@ -2671,7 +2726,7 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
   }
 
   assert.equal(releaseWorkflow.includes('secrets.VITE_FIREBASE_API_KEY'), true);
-  assert.equal(releaseWorkflow.includes('rm -f "${RUNNER_TEMP}/sounway-release.keystore"'), true);
+  assert.equal(releaseWorkflow.includes('rm -f "${RUNNER_TEMP}/soundway-release.keystore"'), true);
 
   const firebaseMod = await import('../firebase.ts');
   assert.equal(firebaseMod.isFirebaseConfigured, false);

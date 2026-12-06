@@ -1,4 +1,4 @@
-name: Build & Release Sounway Android APK
+name: Build & Release Soundway Android APK
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag versi rilis (contoh: v4.6.1)'
+        description: 'Tag versi rilis (contoh: v4.6.2)'
         required: true
-        default: 'v4.6.1'
+        default: 'v4.6.2'
 
 permissions:
   contents: write
@@ -75,17 +75,17 @@ jobs:
           SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          KEYSTORE_PATH="${RUNNER_TEMP}/sounway-release.keystore"
+          KEYSTORE_PATH="${RUNNER_TEMP}/soundway-release.keystore"
           if [ -n "$SECRET_KEYSTORE_B64" ]; then
             echo "$SECRET_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
             STORE_PASS="${SECRET_STORE_PASS}"
-            KEY_ALIAS="${SECRET_KEY_ALIAS:-sounway}"
+            KEY_ALIAS="${SECRET_KEY_ALIAS:-soundway}"
             KEY_PASS="${SECRET_KEY_PASS:-$SECRET_STORE_PASS}"
           else
             EPHEMERAL_PASS="$(openssl rand -hex 24)"
             echo "::add-mask::$EPHEMERAL_PASS"
             STORE_PASS="$EPHEMERAL_PASS"
-            KEY_ALIAS="sounway"
+            KEY_ALIAS="soundway"
             KEY_PASS="$EPHEMERAL_PASS"
             keytool -genkeypair \
               -keystore "$KEYSTORE_PATH" \
@@ -95,12 +95,12 @@ jobs:
               -validity 10000 \
               -storepass "$STORE_PASS" \
               -keypass "$KEY_PASS" \
-              -dname "CN=Sounway Studio, OU=Mobile, O=Sounway, L=Jakarta, S=ID, C=ID" >/dev/null 2>&1
+              -dname "CN=Soundway Studio, OU=Mobile, O=Soundway, L=Jakarta, S=ID, C=ID" >/dev/null 2>&1
           fi
-          echo "SOUNWAY_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-          echo "SOUNWAY_KEYSTORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
-          echo "SOUNWAY_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
-          echo "SOUNWAY_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          echo "SOUNDWAY_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "SOUNDWAY_KEYSTORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "SOUNDWAY_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "SOUNDWAY_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
 
       - name: Build signed release APK via Gradle
         run: |
@@ -110,9 +110,9 @@ jobs:
 
       - name: Clean up temporary release keystore
         if: always()
-        run: rm -f "${RUNNER_TEMP}/sounway-release.keystore"
+        run: rm -f "${RUNNER_TEMP}/soundway-release.keystore"
 
-      - name: Rename APK output to Sounway-${{ github.ref_name }}.apk
+      - name: Rename APK output to Soundway-${{ github.ref_name }}.apk
         id: apk_output
         run: |
           RELEASE_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}"
@@ -121,7 +121,7 @@ jobs:
             echo "Error: Release APK tidak ditemukan di $APK_SOURCE" >&2
             exit 1
           fi
-          APK_TARGET="Sounway-${RELEASE_TAG}.apk"
+          APK_TARGET="Soundway-${RELEASE_TAG}.apk"
           cp "$APK_SOURCE" "$APK_TARGET"
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "apk_file=$APK_TARGET" >> "$GITHUB_OUTPUT"
@@ -131,7 +131,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.apk_output.outputs.release_tag }}
-          name: Sounway ${{ steps.apk_output.outputs.release_tag }}
+          name: Soundway ${{ steps.apk_output.outputs.release_tag }}
           files: ${{ steps.apk_output.outputs.apk_file }}
           generate_release_notes: true
           make_latest: true

@@ -7,8 +7,8 @@ android {
         applicationId "com.sounway.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 461
-        versionName "4.6.1"
+        versionCode 462
+        versionName "4.6.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -18,12 +18,12 @@ android {
     }
     signingConfigs {
         release {
-            def ksPath = project.findProperty('SOUNWAY_KEYSTORE_PATH') ?: System.getenv('SOUNWAY_KEYSTORE_PATH')
+            def ksPath = project.findProperty('SOUNDWAY_KEYSTORE_PATH') ?: System.getenv('SOUNDWAY_KEYSTORE_PATH')
             if (ksPath && file(ksPath).exists()) {
                 storeFile file(ksPath)
-                storePassword(project.findProperty('SOUNWAY_KEYSTORE_PASSWORD') ?: System.getenv('SOUNWAY_KEYSTORE_PASSWORD') ?: '')
-                keyAlias(project.findProperty('SOUNWAY_KEY_ALIAS') ?: System.getenv('SOUNWAY_KEY_ALIAS') ?: 'sounway')
-                keyPassword(project.findProperty('SOUNWAY_KEY_PASSWORD') ?: System.getenv('SOUNWAY_KEY_PASSWORD') ?: '')
+                storePassword(project.findProperty('SOUNDWAY_KEYSTORE_PASSWORD') ?: System.getenv('SOUNDWAY_KEYSTORE_PASSWORD') ?: '')
+                keyAlias(project.findProperty('SOUNDWAY_KEY_ALIAS') ?: System.getenv('SOUNDWAY_KEY_ALIAS') ?: 'soundway')
+                keyPassword(project.findProperty('SOUNDWAY_KEY_PASSWORD') ?: System.getenv('SOUNDWAY_KEY_PASSWORD') ?: '')
             }
         }
     }

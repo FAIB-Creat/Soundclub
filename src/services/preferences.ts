@@ -1,7 +1,7 @@
 import type { SoundEffectMode, Track } from '../types/music';
 
-export const STORAGE_TASTE_KEY = 'sounway_user_taste';
-const LEGACY_STORAGE_TASTE_V1_KEY = 'sounway_user_taste_profile_v1';
+export const STORAGE_TASTE_KEY = 'soundway_user_taste';
+const LEGACY_STORAGE_TASTE_V1_KEY = 'soundway_user_taste_profile_v1';
 const LEGACY_STORAGE_TASTE_KEY = 'soundclub_user_taste_profile_v1';
 const LEGACY_STORAGE_PREFS_KEY = 'soundclub_user_preferences_v1';
 

@@ -81,7 +81,7 @@ const CAPSULE_MODE_OPTIONS: Array<{
   },
   {
     value: 'always_mini',
-    title: 'Kapsul Mini Sounway',
+    title: 'Kapsul Mini Soundway',
     description: 'Tampilkan kapsul lirik melayang ringkas',
   },
   {
@@ -323,7 +323,7 @@ export function PlayerSettingsSheet({
                       style={{
                         background: `linear-gradient(to right, #F4F4F5 ${volumePercent}%, rgba(255,255,255,0.12) ${volumePercent}%)`,
                       }}
-                      className="w-full h-1.5 rounded-full sounway-slider"
+                      className="w-full h-1.5 rounded-full soundway-slider"
                     />
 
                     <div className="grid grid-cols-2 gap-1.5 bg-[#0C0C0E]/75 rounded-xl p-1">
@@ -593,7 +593,7 @@ export function PlayerSettingsSheet({
                   {/* 5. Version & Release Notes Footer */}
                   <footer className="pt-1 pb-2 px-1 flex items-center justify-between gap-3">
                     <span className="text-xs text-[#71717A] font-mono tabular-nums whitespace-nowrap">
-                      Sounway · v{APP_VERSION}
+                      Soundway · v{APP_VERSION}
                     </span>
                     {onCheckUpdates && (
                       <button

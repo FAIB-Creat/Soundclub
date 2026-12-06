@@ -1,7 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { APP_VERSION } from '../version';
 
-interface SounwayUpdaterPluginBridge {
+interface SoundwayUpdaterPluginBridge {
   downloadAndInstallApk(options: {
     url: string;
     fileName: string;
@@ -12,7 +12,7 @@ interface SounwayUpdaterPluginBridge {
   ): Promise<PluginListenerHandle>;
 }
 
-const SounwayUpdater = registerPlugin<SounwayUpdaterPluginBridge>('SounwayUpdater');
+const SoundwayUpdater = registerPlugin<SoundwayUpdaterPluginBridge>('SoundwayUpdater');
 
 export const GITHUB_RELEASES_LATEST_URL =
   'https://api.github.com/repos/FAIB-Creat/Sounway/releases/latest';
@@ -178,7 +178,7 @@ export async function checkAppUpdate(options?: {
     const release: AppReleaseInfo = {
       tagName: tagName.startsWith('v') || tagName.startsWith('V') ? tagName : `v${version}`,
       version,
-      title: (data.name || `Sounway v${version}`).trim(),
+      title: (data.name || `Soundway v${version}`).trim(),
       body,
       notes: parseReleaseNotesLines(body),
       htmlUrl:
@@ -242,7 +242,7 @@ export async function downloadAndInstallReleaseApk(params: {
 }): Promise<{ mode: 'native_android_installer' | 'apk_blob' | 'direct_link' }> {
   const { release, onProgress, signal } = params;
   const targetUrl = release.apkAsset?.url || release.htmlUrl;
-  const apkName = release.apkAsset?.name || `Sounway-v${release.version}.apk`;
+  const apkName = release.apkAsset?.name || `Soundway-v${release.version}.apk`;
 
   onProgress(4);
 
@@ -253,13 +253,13 @@ export async function downloadAndInstallReleaseApk(params: {
   ) {
     let progressHandle: PluginListenerHandle | null = null;
     try {
-      progressHandle = await SounwayUpdater.addListener('downloadProgress', (payload) => {
+      progressHandle = await SoundwayUpdater.addListener('downloadProgress', (payload) => {
         if (signal?.aborted) return;
         const pct = typeof payload?.percent === 'number' ? payload.percent : 0;
         onProgress(Math.max(0, Math.min(100, Math.round(pct))));
       });
 
-      await SounwayUpdater.downloadAndInstallApk({
+      await SoundwayUpdater.downloadAndInstallApk({
         url: release.apkAsset.url,
         fileName: apkName,
       });

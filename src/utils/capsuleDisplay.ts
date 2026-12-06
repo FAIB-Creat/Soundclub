@@ -1,7 +1,7 @@
 import type { CapsuleCornerPosition, CapsuleDisplayMode } from '../types/music';
 
-export const CAPSULE_MODE_STORAGE_KEY = 'sounway_capsule_mode';
-export const CAPSULE_CORNER_STORAGE_KEY = 'sounway_capsule_corner';
+export const CAPSULE_MODE_STORAGE_KEY = 'soundway_capsule_mode';
+export const CAPSULE_CORNER_STORAGE_KEY = 'soundway_capsule_corner';
 export const CAPSULE_AUTO_SHRINK_MS = 4000;
 export const CAPSULE_EXPANDED_AUTO_COLLAPSE_MS = 5000;
 
@@ -162,7 +162,7 @@ export function detectSystemCapsuleCapability(
       hasMediaSession,
       hasDocumentPip,
       platformKind: 'standard_mobile',
-      detectedLabel: 'Android tanpa kapsul sistem · Pakai Kapsul Mini Sounway',
+      detectedLabel: 'Android tanpa kapsul sistem · Pakai Kapsul Mini Soundway',
     };
   }
 
@@ -176,7 +176,7 @@ export function detectSystemCapsuleCapability(
 }
 
 /**
- * Resolves whether Sounway should render the floating overlay capsule, rely strictly on native system
+ * Resolves whether Soundway should render the floating overlay capsule, rely strictly on native system
  * MediaSession/Live Alerts without duplicate overlays, or keep the screen 100% clean.
  */
 export function resolveEffectiveCapsuleMode(
@@ -199,7 +199,7 @@ export function resolveEffectiveCapsuleMode(
       useSystemMediaSession: true,
       showActiveLyricsInCapsule: true,
       mode,
-      reasonLabel: 'Kapsul Mini Sounway selalu aktif beserta lirik',
+      reasonLabel: 'Kapsul Mini Soundway selalu aktif beserta lirik',
     };
   }
 

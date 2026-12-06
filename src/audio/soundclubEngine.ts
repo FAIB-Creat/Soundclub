@@ -13,10 +13,10 @@ import {
   type DetectedAudioOutputState,
 } from '../utils/musicHelpers';
 
-const STORAGE_8D_KEY = 'sounway_8d_enabled';
-const STORAGE_VOLUME_KEY = 'sounway_volume';
-const STORAGE_NIGHT_COMFORT_KEY = 'sounway_night_comfort';
-const STORAGE_AUTO_SKIP_KEY = 'sounway_auto_skip';
+const STORAGE_8D_KEY = 'soundway_8d_enabled';
+const STORAGE_VOLUME_KEY = 'soundway_volume';
+const STORAGE_NIGHT_COMFORT_KEY = 'soundway_night_comfort';
+const STORAGE_AUTO_SKIP_KEY = 'soundway_auto_skip';
 const AUTO_CROSSFADE_MS = 1500;
 export const AUTO_CROSSFADE_IN_MS = 1200;
 export const AUTO_CROSSFADE_LEAD_SEC = 1.5;
@@ -39,9 +39,9 @@ function readStoredVolume(): number {
   try {
     let rawStr = localStorage.getItem(STORAGE_VOLUME_KEY);
     if (rawStr === null) {
-      const legacySounway = localStorage.getItem('sounway_master_volume');
+      const legacySoundway = localStorage.getItem('soundway_master_volume');
       const legacyOld = localStorage.getItem(LEGACY_ENGINE_KEY_MAP[STORAGE_VOLUME_KEY]);
-      const migrated = legacySounway ?? legacyOld;
+      const migrated = legacySoundway ?? legacyOld;
       if (migrated !== null) {
         localStorage.setItem(STORAGE_VOLUME_KEY, migrated);
         rawStr = migrated;
@@ -2494,12 +2494,12 @@ class SoundclubAudioEngine {
         finish(true);
       };
 
-      const existing = document.querySelector('script[data-sounway-yt-api="1"]');
+      const existing = document.querySelector('script[data-soundway-yt-api="1"]');
       if (!existing) {
         const script = document.createElement('script');
         script.src = 'https://www.youtube.com/iframe_api';
         script.async = true;
-        script.dataset.sounwayYtApi = '1';
+        script.dataset.soundwayYtApi = '1';
         script.onerror = () => {
           window.clearTimeout(timeout);
           finish(false);
@@ -2513,20 +2513,20 @@ class SoundclubAudioEngine {
 
   private ensureHiddenYouTubeHost(): HTMLElement | null {
     if (typeof document === 'undefined') return null;
-    let host = document.getElementById('sounway-yt-engine-host');
+    let host = document.getElementById('soundway-yt-engine-host');
     if (!host) {
       host = document.createElement('div');
-      host.id = 'sounway-yt-engine-host';
+      host.id = 'soundway-yt-engine-host';
       host.setAttribute('aria-hidden', 'true');
       host.style.cssText =
         'position:fixed;bottom:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;';
       document.body.appendChild(host);
     }
 
-    let target = document.getElementById('sounway-yt-player-frame');
+    let target = document.getElementById('soundway-yt-player-frame');
     if (!target) {
       target = document.createElement('div');
-      target.id = 'sounway-yt-player-frame';
+      target.id = 'soundway-yt-player-frame';
       host.appendChild(target);
     }
     return target;
@@ -2588,7 +2588,7 @@ class SoundclubAudioEngine {
                 window.clearTimeout(initTimer);
                 this.ytPlayerReady = true;
                 const iframe = document.querySelector(
-                  '#sounway-yt-engine-host iframe'
+                  '#soundway-yt-engine-host iframe'
                 ) as HTMLIFrameElement | null;
                 if (iframe) {
                   iframe.tabIndex = -1;

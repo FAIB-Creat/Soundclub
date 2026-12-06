@@ -10,7 +10,7 @@ interface MediaSessionHandlers {
 }
 
 /**
- * Keeps navigator.mediaSession synchronized with Sounway playback so iOS Dynamic Island,
+ * Keeps navigator.mediaSession synchronized with Soundway playback so iOS Dynamic Island,
  * Android Live Alerts / Notification Panel, and Lock Screen controls work natively.
  */
 export function registerMediaSessionHandlers(handlers: MediaSessionHandlers): () => void {
@@ -83,7 +83,7 @@ export function syncMediaSessionMetadata(
   try {
     ms.playbackState = isPlaying ? 'playing' : 'paused';
     if (typeof MediaMetadata !== 'undefined') {
-      const albumLabel = activeLyricLine?.trim() || track.album || 'Sounway';
+      const albumLabel = activeLyricLine?.trim() || track.album || 'Soundway';
       const sig = `${track.id}|${track.title}|${track.artist}|${albumLabel}|${track.artworkUrl || ''}`;
       if (sig !== lastSyncedMetadataSignature || !ms.metadata) {
         lastSyncedMetadataSignature = sig;

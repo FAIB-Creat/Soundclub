@@ -88,9 +88,17 @@ export function HomeView({
     <div className="space-y-8 pb-36">
       {/* Clean Top Header: Left "Beranda", Right ONLY 2 clean icons */}
       <header className="flex items-center justify-between gap-4 pt-2">
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#F4F4F5]">
-          Beranda
-        </h1>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img
+            src="/logo.png"
+            alt="Soundway"
+            referrerPolicy="no-referrer"
+            className="w-8 h-8 rounded-xl ring-1 ring-white/10 shrink-0 object-cover"
+          />
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#F4F4F5] truncate">
+            Beranda
+          </h1>
+        </div>
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
@@ -164,7 +172,7 @@ export function HomeView({
           {isHomeLoading ? (
             <div className="aspect-square w-full max-w-sm mx-auto flex flex-col items-center justify-center surface-obsidian ring-1 ring-white/[0.05] rounded-3xl space-y-3 p-6 text-center">
               <Loader2 size={32} className="animate-spin text-[#F4F4F5]" />
-              <p className="text-sm font-medium text-[#F4F4F5]">Memuat lagu pilihan Sounway...</p>
+              <p className="text-sm font-medium text-[#F4F4F5]">Memuat lagu pilihan Soundway...</p>
               <p className="text-xs text-[#A1A1AA]">Menyiapkan lagu terpopuler yang paling banyak diputar</p>
             </div>
           ) : speedDialTracks.length === 0 ? (
@@ -407,9 +415,9 @@ export function HomeView({
         </section>
       )}
 
-      {/* Section 2: Sounway Top Hits */}
+      {/* Section 2: Soundway Top Hits */}
       {crossPlatformHitTracks.length > 0 && (
-        <section className="space-y-3.5" aria-label="Sounway Top Hits">
+        <section className="space-y-3.5" aria-label="Soundway Top Hits">
           <div className="flex items-center gap-2.5">
             <span
               className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-white/[0.06] border border-white/10 text-white shrink-0"
@@ -419,7 +427,7 @@ export function HomeView({
             </span>
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
-                Sounway Top Hits
+                Soundway Top Hits
               </h2>
               <p className="text-xs text-[#A1A1AA] truncate">
                 Lagu terpopuler yang paling banyak diputar saat ini

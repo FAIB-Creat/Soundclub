@@ -55,7 +55,7 @@ export interface LrclibRecord {
 
 const MAX_LYRICS_CACHE = 40;
 const MAX_TRANSLATION_CACHE = 25;
-const STORAGE_TR_KEY = 'sounway_lyrics_tr_v1';
+const STORAGE_TR_KEY = 'soundway_lyrics_tr_v1';
 
 const lyricsCache = new Map<string, LyricsResult>();
 const translationCache = new Map<string, LyricsTranslationResult>();

@@ -196,14 +196,14 @@
 }
 
 /* Custom sleek range input for audio scrubber */
-input[type="range"].sounway-slider {
+input[type="range"].soundway-slider {
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: pointer;
 }
 
-input[type="range"].sounway-slider::-webkit-slider-thumb {
+input[type="range"].soundway-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
   width: 14px;
@@ -214,12 +214,12 @@ input[type="range"].sounway-slider::-webkit-slider-thumb {
   transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-input[type="range"].sounway-slider:hover::-webkit-slider-thumb,
-input[type="range"].sounway-slider:active::-webkit-slider-thumb {
+input[type="range"].soundway-slider:hover::-webkit-slider-thumb,
+input[type="range"].soundway-slider:active::-webkit-slider-thumb {
   transform: scale(1.2);
 }
 
-input[type="range"].sounway-slider::-moz-range-thumb {
+input[type="range"].soundway-slider::-moz-range-thumb {
   width: 14px;
   height: 14px;
   border: none;

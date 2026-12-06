@@ -128,13 +128,13 @@ const ReleaseUpdateSheet = lazy(() =>
   import('./components/ReleaseUpdateSheet').then((m) => ({ default: m.ReleaseUpdateSheet }))
 );
 
-const STORAGE_PLAYLISTS_KEY = 'sounway_playlists_v1';
-const STORAGE_HISTORY_KEY = 'sounway_search_history_v1';
-const STORAGE_LIKED_KEY = 'sounway_liked_v1';
-const STORAGE_TASTE_KEY = 'sounway_user_taste';
-const STORAGE_REPEAT_KEY = 'sounway_repeat_mode_v1';
-const STORAGE_LYRICS_SIZE_KEY = 'sounway_lyrics_size_v1';
-const STORAGE_VOLUME_KEY = 'sounway_volume';
+const STORAGE_PLAYLISTS_KEY = 'soundway_playlists_v1';
+const STORAGE_HISTORY_KEY = 'soundway_search_history_v1';
+const STORAGE_LIKED_KEY = 'soundway_liked_v1';
+const STORAGE_TASTE_KEY = 'soundway_user_taste';
+const STORAGE_REPEAT_KEY = 'soundway_repeat_mode_v1';
+const STORAGE_LYRICS_SIZE_KEY = 'soundway_lyrics_size_v1';
+const STORAGE_VOLUME_KEY = 'soundway_volume';
 const DEFAULT_MASTER_VOLUME = 0.8;
 
 const LEGACY_USER_KEY_MIGRATIONS: Array<[string, string]> = [
@@ -142,16 +142,16 @@ const LEGACY_USER_KEY_MIGRATIONS: Array<[string, string]> = [
   ['soundclub_search_history_v1', STORAGE_HISTORY_KEY],
   ['soundclub_liked_v1', STORAGE_LIKED_KEY],
   ['soundclub_user_taste_profile_v1', STORAGE_TASTE_KEY],
-  ['sounway_user_taste_profile_v1', STORAGE_TASTE_KEY],
+  ['soundway_user_taste_profile_v1', STORAGE_TASTE_KEY],
   ['soundclub_repeat_mode_v1', STORAGE_REPEAT_KEY],
   ['soundclub_lyrics_size_v1', STORAGE_LYRICS_SIZE_KEY],
-  ['soundclub_lyrics_tr_enabled', 'sounway_lyrics_tr_enabled'],
-  ['soundclub_lyrics_tr_v1', 'sounway_lyrics_tr_v1'],
-  ['soundclub_8d_enabled', 'sounway_8d_enabled'],
+  ['soundclub_lyrics_tr_enabled', 'soundway_lyrics_tr_enabled'],
+  ['soundclub_lyrics_tr_v1', 'soundway_lyrics_tr_v1'],
+  ['soundclub_8d_enabled', 'soundway_8d_enabled'],
   ['soundclub_master_volume', STORAGE_VOLUME_KEY],
-  ['sounway_master_volume', STORAGE_VOLUME_KEY],
-  ['soundclub_night_comfort', 'sounway_night_comfort'],
-  ['soundclub_auto_skip', 'sounway_auto_skip'],
+  ['soundway_master_volume', STORAGE_VOLUME_KEY],
+  ['soundclub_night_comfort', 'soundway_night_comfort'],
+  ['soundclub_auto_skip', 'soundway_auto_skip'],
 ];
 
 function readWithLegacyFallback(newKey: string, legacyKey: string): string | null {
@@ -168,7 +168,7 @@ function readWithLegacyFallback(newKey: string, legacyKey: string): string | nul
 function readStoredMasterVolume(): number {
   try {
     const raw =
-      readWithLegacyFallback(STORAGE_VOLUME_KEY, 'sounway_master_volume') ??
+      readWithLegacyFallback(STORAGE_VOLUME_KEY, 'soundway_master_volume') ??
       readWithLegacyFallback(STORAGE_VOLUME_KEY, 'soundclub_master_volume');
     if (raw !== null) {
       const parsed = Number(raw);
@@ -327,7 +327,7 @@ export default function App() {
     ready: false,
   });
 
-  // Migrate user data to sounway_ keys and purge all legacy soundclub_ & stale sounway_ caches on startup
+  // Migrate user data to soundway_ keys and purge all legacy soundclub_ & stale soundway_ caches on startup
   useEffect(() => {
     try {
       purgeStaleSearchCatalogCaches();
@@ -349,10 +349,10 @@ export default function App() {
         STORAGE_REPEAT_KEY,
         STORAGE_LYRICS_SIZE_KEY,
         STORAGE_VOLUME_KEY,
-        'sounway_lyrics_tr_enabled',
-        'sounway_8d_enabled',
-        'sounway_night_comfort',
-        'sounway_auto_skip',
+        'soundway_lyrics_tr_enabled',
+        'soundway_8d_enabled',
+        'soundway_night_comfort',
+        'soundway_auto_skip',
         CAPSULE_MODE_STORAGE_KEY,
         CAPSULE_CORNER_STORAGE_KEY,
         VIRAL_DATA_VERSION_STORAGE_KEY,
@@ -364,10 +364,10 @@ export default function App() {
         if (
           key &&
           (key.startsWith('soundclub_') ||
-            (key.startsWith('sounway_') &&
+            (key.startsWith('soundway_') &&
               !preservedUserKeys.has(key) &&
-              !key.startsWith('sounway_user_taste') &&
-              !key.startsWith('sounway_lyrics_')))
+              !key.startsWith('soundway_user_taste') &&
+              !key.startsWith('soundway_lyrics_')))
         ) {
           keysToRemove.push(key);
         }
@@ -383,7 +383,7 @@ export default function App() {
           if (
             key &&
             key !== SPLASH_SEEN_SESSION_KEY &&
-            (key.startsWith('soundclub_') || key.startsWith('sounway_'))
+            (key.startsWith('soundclub_') || key.startsWith('soundway_'))
           ) {
             sessionKeysToRemove.push(key);
           }
@@ -1821,15 +1821,15 @@ export default function App() {
     (pipWin: Window) => {
       if (!pipWin || pipWin.closed) return;
       const doc = pipWin.document;
-      const root = doc.getElementById('sounway-pip-root');
+      const root = doc.getElementById('soundway-pip-root');
       if (!root) return;
-      const titleEl = doc.getElementById('sounway-pip-title');
-      const subEl = doc.getElementById('sounway-pip-sub');
-      const lyricEl = doc.getElementById('sounway-pip-lyric');
-      const playBtn = doc.getElementById('sounway-pip-play');
-      const artEl = doc.getElementById('sounway-pip-art') as HTMLImageElement | null;
+      const titleEl = doc.getElementById('soundway-pip-title');
+      const subEl = doc.getElementById('soundway-pip-sub');
+      const lyricEl = doc.getElementById('soundway-pip-lyric');
+      const playBtn = doc.getElementById('soundway-pip-play');
+      const artEl = doc.getElementById('soundway-pip-art') as HTMLImageElement | null;
 
-      if (titleEl) titleEl.textContent = currentTrack?.title || 'Sounway';
+      if (titleEl) titleEl.textContent = currentTrack?.title || 'Soundway';
       if (subEl) subEl.textContent = currentTrack?.artist || 'Pemutar Musik';
       if (lyricEl) {
         const showLyric = effectiveCapsule.showActiveLyricsInCapsule && Boolean(activeCapsuleLyric);
@@ -1885,7 +1885,7 @@ export default function App() {
       doc.body.style.fontFamily = 'system-ui, -apple-system, sans-serif';
 
       const card = doc.createElement('div');
-      card.id = 'sounway-pip-root';
+      card.id = 'soundway-pip-root';
       card.style.display = 'flex';
       card.style.flexDirection = 'column';
       card.style.gap = '8px';
@@ -1896,7 +1896,7 @@ export default function App() {
       row.style.gap = '10px';
 
       const img = doc.createElement('img');
-      img.id = 'sounway-pip-art';
+      img.id = 'soundway-pip-art';
       img.style.width = '40px';
       img.style.height = '40px';
       img.style.borderRadius = '9999px';
@@ -1909,7 +1909,7 @@ export default function App() {
       meta.style.flex = '1';
 
       const title = doc.createElement('div');
-      title.id = 'sounway-pip-title';
+      title.id = 'soundway-pip-title';
       title.style.fontSize = '13px';
       title.style.fontWeight = '600';
       title.style.whiteSpace = 'nowrap';
@@ -1917,7 +1917,7 @@ export default function App() {
       title.style.textOverflow = 'ellipsis';
 
       const sub = doc.createElement('div');
-      sub.id = 'sounway-pip-sub';
+      sub.id = 'soundway-pip-sub';
       sub.style.fontSize = '11px';
       sub.style.color = '#A1A1AA';
       sub.style.whiteSpace = 'nowrap';
@@ -1933,7 +1933,7 @@ export default function App() {
       controls.style.flexShrink = '0';
 
       const playBtn = doc.createElement('button');
-      playBtn.id = 'sounway-pip-play';
+      playBtn.id = 'soundway-pip-play';
       playBtn.type = 'button';
       playBtn.style.padding = '6px 10px';
       playBtn.style.borderRadius = '9999px';
@@ -1965,7 +1965,7 @@ export default function App() {
       row.appendChild(controls);
 
       const lyric = doc.createElement('div');
-      lyric.id = 'sounway-pip-lyric';
+      lyric.id = 'soundway-pip-lyric';
       lyric.style.fontSize = '12px';
       lyric.style.color = '#E4E4E7';
       lyric.style.whiteSpace = 'nowrap';
@@ -1996,7 +1996,7 @@ export default function App() {
       if (mode === 'notification_only') {
         showAudioToast('Mode bersih aktif · Hanya Panel Notifikasi & Lock Screen');
       } else if (mode === 'always_mini') {
-        showAudioToast('Kapsul Mini Sounway aktif beserta lirik');
+        showAudioToast('Kapsul Mini Soundway aktif beserta lirik');
       } else {
         showAudioToast(nextResolved.reasonLabel);
       }

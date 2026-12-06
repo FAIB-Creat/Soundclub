@@ -125,7 +125,7 @@ async function probeAudioStreamUrl(
     for (let hop = 0; hop < 4; hop++) {
       const candidateRes = await fetch(currentTarget.toString(), {
         headers: {
-          'User-Agent': 'Sounway/1.0',
+          'User-Agent': 'Soundway/1.0',
           Range: 'bytes=0-1023',
         },
         signal: controller.signal,
@@ -249,7 +249,7 @@ async function fetchJsonWithTimeout<T>(
           })();
     const res = await fetch(url, {
       signal,
-      headers: { 'User-Agent': 'Sounway/1.0', ...(extraHeaders || {}) },
+      headers: { 'User-Agent': 'Soundway/1.0', ...(extraHeaders || {}) },
     });
     if (!res.ok) return null;
     return (await res.json()) as T;
@@ -3023,7 +3023,7 @@ async function startServer() {
 
     try {
       const headers: Record<string, string> = {
-        'User-Agent': 'Sounway/1.0',
+        'User-Agent': 'Soundway/1.0',
       };
       if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
         headers['Range'] = req.headers.range.trim();
@@ -3158,7 +3158,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Sounway server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Soundway server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

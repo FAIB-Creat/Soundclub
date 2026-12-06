@@ -93,7 +93,7 @@ export function ReleaseUpdateSheet({
           className="fixed inset-0 z-[85] bg-black/75 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4"
           role="dialog"
           aria-modal="true"
-          aria-label={showUpdateView ? 'Pembaruan Sounway Tersedia' : 'Catatan Rilis Sounway'}
+          aria-label={showUpdateView ? 'Pembaruan Soundway Tersedia' : 'Catatan Rilis Soundway'}
         >
           <motion.div
             initial={{ y: '100%', opacity: 0.94 }}
@@ -136,20 +136,20 @@ export function ReleaseUpdateSheet({
                     <span>Dari v{APP_VERSION}</span>
                   </div>
                   <h3 className="text-lg font-bold text-[#F4F4F5] tracking-tight">
-                    Pembaruan Sounway Tersedia
+                    Pembaruan Soundway Tersedia
                   </h3>
                 </div>
               ) : (
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-xs text-[#A1A1AA] font-mono tabular-nums">
-                    <span>Sounway</span>
+                    <span>Soundway</span>
                     <span aria-hidden="true">·</span>
                     <span className="text-[#FAF8F4]">v{APP_VERSION}</span>
                     <span aria-hidden="true">·</span>
                     <span>{currentEntry?.date || 'Desember 2026'}</span>
                   </div>
                   <h3 className="text-lg font-bold text-[#F4F4F5] tracking-tight">
-                    {currentEntry?.title || 'Catatan Rilis Sounway'}
+                    {currentEntry?.title || 'Catatan Rilis Soundway'}
                   </h3>
                 </div>
               )}

@@ -1,18 +1,10 @@
 import { useEffect, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 
-export const SPLASH_SEEN_SESSION_KEY = 'sounway_splash_seen_v1';
+export const SPLASH_SEEN_SESSION_KEY = 'soundway_splash_seen_v1';
 export const STUDIO_SPLASH_DURATION_MS = 1500;
 
 const STUDIO_EASE = [0.22, 1, 0.36, 1] as const;
-
-const WAVE_BARS = [
-  { restHeight: 16, peakHeight: 28, delay: 0.04 },
-  { restHeight: 28, peakHeight: 42, delay: 0.09 },
-  { restHeight: 40, peakHeight: 54, delay: 0 },
-  { restHeight: 28, peakHeight: 42, delay: 0.09 },
-  { restHeight: 16, peakHeight: 28, delay: 0.04 },
-];
 
 export function shouldShowStudioSplashThisSession(): boolean {
   try {
@@ -39,125 +31,148 @@ interface StudioSplashScreenProps {
 
 export function StudioSplashScreen({ onComplete }: StudioSplashScreenProps) {
   const prefersReducedMotion = useReducedMotion();
-  const [phase, setPhase] = useState<'pulse' | 'wordmark' | 'exiting'>('pulse');
+  const [isExiting, setIsExiting] = useState(false);
 
   useEffect(() => {
     markStudioSplashSeenThisSession();
 
     if (prefersReducedMotion) {
-      setPhase('wordmark');
-      const exitTimer = window.setTimeout(() => setPhase('exiting'), 420);
-      const doneTimer = window.setTimeout(() => onComplete(), 650);
+      const exitTimer = window.setTimeout(() => setIsExiting(true), 420);
+      const doneTimer = window.setTimeout(() => onComplete(), 700);
       return () => {
         window.clearTimeout(exitTimer);
         window.clearTimeout(doneTimer);
       };
     }
 
-    const wordmarkTimer = window.setTimeout(() => setPhase('wordmark'), 520);
-    const exitTimer = window.setTimeout(() => setPhase('exiting'), 1230);
+    const exitTimer = window.setTimeout(() => setIsExiting(true), 1140);
     const doneTimer = window.setTimeout(() => onComplete(), STUDIO_SPLASH_DURATION_MS);
 
     return () => {
-      window.clearTimeout(wordmarkTimer);
       window.clearTimeout(exitTimer);
       window.clearTimeout(doneTimer);
     };
   }, [onComplete, prefersReducedMotion]);
 
-  const isWordmarkVisible = phase === 'wordmark' || phase === 'exiting';
-
   return (
     <motion.div
-      aria-label="Sounway Studio Splash"
+      aria-label="Soundway Studio Splash"
       role="presentation"
       initial={{ opacity: 1 }}
-      animate={{
-        opacity: phase === 'exiting' ? 0 : 1,
-        scale: phase === 'exiting' ? 1.015 : 1,
-      }}
-      transition={{ duration: 0.28, ease: STUDIO_EASE }}
-      className={`fixed inset-0 z-[100] bg-[#0A0A0C] flex items-center justify-center overflow-hidden select-none ${
-        phase === 'exiting' ? 'pointer-events-none' : ''
+      animate={{ opacity: isExiting ? 0 : 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.36, ease: STUDIO_EASE }}
+      className={`fixed inset-0 z-[100] bg-[#0A0A0C] flex items-center justify-center overflow-hidden select-none will-change-[opacity] ${
+        isExiting ? 'pointer-events-none' : ''
       }`}
     >
       {/* Warm Obsidian Studio Ambient Radial Glow */}
       <motion.div
         aria-hidden="true"
-        initial={{ opacity: 0.25, scale: 0.72 }}
+        initial={{ opacity: 0.2, scale: 0.78 }}
         animate={{
-          opacity: phase === 'exiting' ? 0 : isWordmarkVisible ? 0.9 : 0.75,
-          scale: phase === 'exiting' ? 1.28 : isWordmarkVisible ? 1.12 : 0.96,
+          opacity: isExiting ? 0 : 0.88,
+          scale: isExiting ? 1.24 : 1.04,
         }}
-        transition={{ duration: 1.25, ease: STUDIO_EASE }}
-        className="absolute w-[34rem] h-[34rem] max-w-[92vw] max-h-[92vw] rounded-full will-change-transform"
+        transition={{ duration: 1.15, ease: STUDIO_EASE }}
+        className="absolute w-[30rem] h-[30rem] max-w-[90vw] max-h-[90vw] rounded-full will-change-transform"
         style={{
           background:
-            'radial-gradient(circle, rgba(250,247,240,0.13) 0%, rgba(244,240,232,0.045) 38%, rgba(10,10,12,0) 70%)',
+            'radial-gradient(circle, rgba(244,244,245,0.11) 0%, rgba(161,161,170,0.04) 40%, rgba(10,10,12,0) 70%)',
         }}
       />
 
-      {/* Organic Acoustic Pulse -> Wordmark Lockup */}
-      <div className="relative flex items-center justify-center w-full px-6">
-        {/* Acoustic Soundwave Mark: pulses once organically then dissolves into typography */}
-        <motion.div
-          aria-hidden="true"
-          initial={{ opacity: 0.9, scale: 0.92 }}
-          animate={
-            prefersReducedMotion
-              ? { opacity: 0, scale: 0.9 }
-              : isWordmarkVisible
-              ? { opacity: 0, scale: 0.82, filter: 'blur(6px)' }
-              : { opacity: 1, scale: 1.06, filter: 'blur(0px)' }
-          }
-          transition={{ duration: 0.54, ease: STUDIO_EASE }}
-          className="absolute flex items-center justify-center gap-2 will-change-transform"
-        >
-          {WAVE_BARS.map((bar, idx) => (
-            <motion.span
-              key={idx}
-              initial={{ scaleY: 0.55, opacity: 0.7 }}
-              animate={
-                prefersReducedMotion
-                  ? { scaleY: 1, opacity: 0.9 }
-                  : { scaleY: [0.55, bar.peakHeight / bar.restHeight, 0.78], opacity: [0.75, 1, 0.85] }
-              }
-              transition={{
-                duration: 0.62,
-                delay: bar.delay,
-                ease: STUDIO_EASE,
-              }}
-              style={{ height: `${bar.restHeight}px` }}
-              className="w-[3px] rounded-full bg-[#FAF8F4] origin-center will-change-transform"
-            />
-          ))}
-        </motion.div>
+      {/* Centered Soundway Brand Mark + Ambient Soundwave Pulse + Fade-Up Wordmark */}
+      <div className="relative flex flex-col items-center justify-center px-6">
+        <div className="relative flex items-center justify-center w-36 h-36">
+          {/* Minimalist Ambient Soundwave Pulse Rings Behind Logo */}
+          {!prefersReducedMotion && (
+            <>
+              <motion.span
+                aria-hidden="true"
+                initial={{ opacity: 0, scale: 0.72 }}
+                animate={{
+                  opacity: isExiting ? 0 : [0, 0.42, 0],
+                  scale: [0.76, 1.55],
+                }}
+                transition={{
+                  duration: 1.18,
+                  delay: 0.12,
+                  ease: STUDIO_EASE,
+                }}
+                className="absolute w-24 h-24 rounded-[32px] border border-[#F4F4F5]/20 will-change-transform"
+              />
+              <motion.span
+                aria-hidden="true"
+                initial={{ opacity: 0, scale: 0.78 }}
+                animate={{
+                  opacity: isExiting ? 0 : [0, 0.28, 0],
+                  scale: [0.84, 1.82],
+                }}
+                transition={{
+                  duration: 1.26,
+                  delay: 0.28,
+                  ease: STUDIO_EASE,
+                }}
+                className="absolute w-24 h-24 rounded-[34px] border border-[#A1A1AA]/20 will-change-transform"
+              />
+            </>
+          )}
 
-        {/* Sounway Wordmark with Smoothly Tightening Letter-Spacing */}
+          {/* Official Soundway Logo with Smooth Spring Scale-In */}
+          <motion.div
+            initial={
+              prefersReducedMotion
+                ? { opacity: 1, scale: 1 }
+                : { opacity: 0, scale: 0.76 }
+            }
+            animate={
+              isExiting
+                ? { opacity: 0, scale: 1.03 }
+                : { opacity: 1, scale: 1 }
+            }
+            transition={
+              prefersReducedMotion || isExiting
+                ? { duration: 0.32, ease: STUDIO_EASE }
+                : {
+                    type: 'spring',
+                    stiffness: 250,
+                    damping: 22,
+                    mass: 0.9,
+                  }
+            }
+            className="relative z-10 w-24 h-24 rounded-[26px] overflow-hidden border border-white/[0.08] bg-[#0A0A0C] shadow-[0_18px_48px_rgba(0,0,0,0.72)] will-change-transform"
+          >
+            <img
+              src="/logo.png"
+              alt="Soundway"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+          </motion.div>
+        </div>
+
+        {/* Clean Soundway Typography with Soft Fade-Up */}
         <motion.div
           initial={
             prefersReducedMotion
-              ? { opacity: 1, letterSpacing: '-0.025em', scale: 1 }
-              : { opacity: 0, letterSpacing: '0.24em', scale: 0.96, filter: 'blur(4px)' }
+              ? { opacity: 1, y: 0 }
+              : { opacity: 0, y: 12 }
           }
           animate={
-            isWordmarkVisible
-              ? {
-                  opacity: phase === 'exiting' ? 0 : 1,
-                  letterSpacing: '-0.025em',
-                  scale: 1,
-                  filter: 'blur(0px)',
-                }
-              : { opacity: 0, letterSpacing: '0.24em', scale: 0.96, filter: 'blur(4px)' }
+            isExiting
+              ? { opacity: 0, y: -4 }
+              : { opacity: 1, y: 0 }
           }
-          transition={{ duration: 0.68, ease: STUDIO_EASE }}
-          className="text-center will-change-transform"
+          transition={{
+            duration: isExiting ? 0.28 : 0.56,
+            delay: prefersReducedMotion || isExiting ? 0 : 0.22,
+            ease: STUDIO_EASE,
+          }}
+          className="mt-4 text-center will-change-transform"
         >
-          <span
-            className="font-display text-3xl sm:text-4xl font-semibold text-[#FAF8F4] tracking-[inherit] whitespace-nowrap"
-            style={{ textShadow: '0 0 28px rgba(250, 248, 244, 0.14)' }}
-          >
-            Sounway
+          <span className="font-display text-[26px] sm:text-3xl font-semibold tracking-[-0.025em] text-[#F4F4F5] whitespace-nowrap">
+            Soundway
           </span>
         </motion.div>
       </div>

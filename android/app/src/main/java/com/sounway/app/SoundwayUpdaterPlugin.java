@@ -20,8 +20,8 @@ import java.net.URL;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-@CapacitorPlugin(name = "SounwayUpdater")
-public class SounwayUpdaterPlugin extends Plugin {
+@CapacitorPlugin(name = "SoundwayUpdater")
+public class SoundwayUpdaterPlugin extends Plugin {
 
     private static final int MAX_REDIRECTS = 6;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -30,7 +30,7 @@ public class SounwayUpdaterPlugin extends Plugin {
     @PluginMethod
     public void downloadAndInstallApk(PluginCall call) {
         String rawUrl = call.getString("url", "");
-        String rawFileName = call.getString("fileName", "Sounway-update.apk");
+        String rawFileName = call.getString("fileName", "Soundway-update.apk");
 
         if (rawUrl == null || !rawUrl.startsWith("https://")) {
             call.reject("URL pembaruan tidak valid.");
@@ -192,7 +192,7 @@ public class SounwayUpdaterPlugin extends Plugin {
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
             conn.setRequestProperty("Accept", "application/octet-stream, application/vnd.android.package-archive");
-            conn.setRequestProperty("User-Agent", "Sounway-Android-Updater/4.6.1");
+            conn.setRequestProperty("User-Agent", "Soundway-Android-Updater/4.6.2");
 
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_PERM
@@ -215,7 +215,7 @@ public class SounwayUpdaterPlugin extends Plugin {
 
     private static String sanitizeApkFileName(String rawName) {
         String base = rawName == null ? "" : rawName.replaceAll("[^a-zA-Z0-9._-]", "");
-        if (base.isEmpty()) base = "Sounway-update.apk";
+        if (base.isEmpty()) base = "Soundway-update.apk";
         if (!base.toLowerCase().endsWith(".apk")) base = base + ".apk";
         return base;
     }

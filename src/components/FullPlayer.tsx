@@ -644,7 +644,7 @@ export function FullPlayer({
   );
   const [translateIdEnabled, setTranslateIdEnabled] = useState(() => {
     try {
-      return localStorage.getItem('sounway_lyrics_tr_enabled') === 'true';
+      return localStorage.getItem('soundway_lyrics_tr_enabled') === 'true';
     } catch {
       return false;
     }
@@ -684,7 +684,7 @@ export function FullPlayer({
 
   useEffect(() => {
     try {
-      localStorage.setItem('sounway_lyrics_tr_enabled', String(translateIdEnabled));
+      localStorage.setItem('soundway_lyrics_tr_enabled', String(translateIdEnabled));
     } catch {
       // ignore
     }
@@ -1244,7 +1244,7 @@ export function FullPlayer({
               <p className="text-xs font-medium text-[#E4E4E7] truncate">
                 {deviceStatus.twsConnected
                   ? `${deviceStatus.deviceLabel}${deviceStatus.eightDActive ? ' · 8D Audio' : ' · Siap 8D'}`
-                  : 'Pemutar Sounway'}
+                  : 'Pemutar Soundway'}
               </p>
             </div>
             {sleepTimerLabel && (

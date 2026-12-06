@@ -742,7 +742,7 @@ export function DynamicIsland({
               <div
                 role="button"
                 tabIndex={0}
-                aria-label="Perluas Dynamic Island Sounway"
+                aria-label="Perluas Dynamic Island Soundway"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -772,7 +772,7 @@ export function DynamicIsland({
 
                 {!currentTrack ? (
                   <span className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap">
-                    Sounway
+                    Soundway
                   </span>
                 ) : (
                   <FluidSpectrumWaveform
@@ -789,7 +789,7 @@ export function DynamicIsland({
               <div
                 role="button"
                 tabIndex={0}
-                aria-label="Buka panggung lirik live Dynamic Island Sounway"
+                aria-label="Buka panggung lirik live Dynamic Island Soundway"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -841,7 +841,7 @@ export function DynamicIsland({
 
                       <div className="min-w-0 flex-1">
                         <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[180px] sm:max-w-[220px]">
-                          {currentTrack ? currentTrack.title : 'Sounway'}
+                          {currentTrack ? currentTrack.title : 'Soundway'}
                         </p>
                         {hasLiveLyricPreview && (
                           <p className="text-[11px] text-[#D4D4D8] truncate max-w-[215px] sm:max-w-[245px] leading-tight mt-0.5">
@@ -906,14 +906,14 @@ export function DynamicIsland({
                   >
                     <TrackArtwork
                       src={currentTrack?.artworkUrl}
-                      alt={currentTrack?.title || 'Sounway'}
+                      alt={currentTrack?.title || 'Soundway'}
                       className="w-full h-full"
                       iconSize={16}
                     />
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-semibold text-[#F4F4F5] truncate leading-tight">
-                      {currentTrack ? currentTrack.title : 'Sounway'}
+                      {currentTrack ? currentTrack.title : 'Soundway'}
                     </p>
                     <p className="text-xs text-[#A1A1AA] truncate mt-0.5 leading-tight">
                       {currentTrack
