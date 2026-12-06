@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Home, Library, Search } from 'lucide-react';
+import { Headphones, Home, Library, Search } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
   backupPlaylistsToCloud,
@@ -12,6 +12,7 @@ import {
   testFirestoreConnection,
 } from './firebase';
 import { soundclubEngine, type EngineSnapshot } from './audio/soundclubEngine';
+import { useAudioOutputDevice } from './hooks/useAudioOutputDevice';
 import {
   appendRecommendationsToQueueTail,
   buildSmartAutoDjQueue,
@@ -22,6 +23,7 @@ import {
   fetchPersonalizedRecommendations,
   fetchSmartAutoDjExpansion,
   filterUnplayedTracks,
+  getLastViralCacheMeta,
   isCleanQualityTrack,
   normalizeTitleDedupeKey,
   prefetchTracksInBackground,
@@ -29,6 +31,7 @@ import {
   resolvePrevQueueStep,
   resolveTrackPlayable,
   searchAllCatalogs,
+  VIRAL_DATA_VERSION_STORAGE_KEY,
   type HomeEraId,
   type MultiPlatformChartsResult,
 } from './services/musicCatalog';
@@ -38,7 +41,9 @@ import {
   getCachedLyrics,
 } from './services/lyricsService';
 import {
+  getRelatedGenreArtistsAndQueries,
   getTopPreferencesSummary,
+  inferTrackSubVibe,
   readUserTasteProfile,
   recordTrackCompletionOrLike,
   recordTrackQuickSkip,
@@ -46,20 +51,25 @@ import {
 } from './services/preferences';
 import type {
   ActiveTab,
+  LyricsTextSize,
   MoodCategory,
   Playlist,
+  RepeatMode,
+  SleepTimerPreset,
   SoundEffectMode,
   Track,
 } from './types/music';
 import {
   addSearchHistoryItem,
   addTrackToPlaylist,
+  computeSleepTimerVolumeFactor,
   createPlaylistEntry,
   deduplicateTracks,
   deletePlaylistById,
   mergePlaylists,
   removeSearchHistoryItem,
   removeTrackFromPlaylist,
+  sortTracksForAutoDjMix,
 } from './utils/musicHelpers';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DynamicIsland } from './components/DynamicIsland';
@@ -79,11 +89,36 @@ const ProfileModal = lazy(() =>
 const AddToPlaylistModal = lazy(() =>
   import('./components/AddToPlaylistModal').then((m) => ({ default: m.AddToPlaylistModal }))
 );
+const PlayerSettingsSheet = lazy(() =>
+  import('./components/PlayerSettingsSheet').then((m) => ({ default: m.PlayerSettingsSheet }))
+);
 
 const STORAGE_PLAYLISTS_KEY = 'soundclub_playlists_v1';
 const STORAGE_HISTORY_KEY = 'soundclub_search_history_v1';
 const STORAGE_LIKED_KEY = 'soundclub_liked_v1';
 const STORAGE_TASTE_KEY = 'soundclub_user_taste_profile_v1';
+const STORAGE_REPEAT_KEY = 'soundclub_repeat_mode_v1';
+const STORAGE_LYRICS_SIZE_KEY = 'soundclub_lyrics_size_v1';
+
+function readStoredRepeatMode(): RepeatMode {
+  try {
+    const raw = localStorage.getItem(STORAGE_REPEAT_KEY);
+    if (raw === 'off' || raw === 'all' || raw === 'one') return raw;
+  } catch {
+    // ignore
+  }
+  return 'off';
+}
+
+function readStoredLyricsSize(): LyricsTextSize {
+  try {
+    const raw = localStorage.getItem(STORAGE_LYRICS_SIZE_KEY);
+    if (raw === 'small' || raw === 'medium' || raw === 'large') return raw;
+  } catch {
+    // ignore
+  }
+  return 'medium';
+}
 
 function isLegacyOrBlockedTrack(track: unknown): boolean {
   if (!track || typeof track !== 'object') return true;
@@ -175,7 +210,7 @@ export default function App() {
     currentTrackRef.current = currentTrack;
   }, [currentTrack]);
 
-  // Keep refs of Home/YouTube/CrossPlatform/Personalized pools for synchronous Smart Auto-DJ enrichment
+  // Keep refs of Home/Viral/CrossPlatform/Personalized pools for synchronous Smart Auto-DJ enrichment
   const homeTracksRef = useRef<Track[]>(homeTracks);
   const viralTracksRef = useRef<Track[]>(youtubeTrendingTracks);
   const personalizedTracksRef = useRef<Track[]>(personalizedTracks);
@@ -212,7 +247,7 @@ export default function App() {
     ready: false,
   });
 
-  // Purge all legacy soundclub_ localStorage caches on startup (including soundclub_multi_charts_v1)
+  // Purge all legacy soundclub_ localStorage caches on startup (preserving user data & server version key)
   useEffect(() => {
     try {
       const preservedUserKeys = new Set([
@@ -220,11 +255,17 @@ export default function App() {
         STORAGE_HISTORY_KEY,
         STORAGE_LIKED_KEY,
         STORAGE_TASTE_KEY,
+        VIRAL_DATA_VERSION_STORAGE_KEY,
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key && key.startsWith('soundclub_') && !preservedUserKeys.has(key)) {
+        if (
+          key &&
+          key.startsWith('soundclub_') &&
+          !preservedUserKeys.has(key) &&
+          !key.startsWith('soundclub_lyrics_')
+        ) {
           keysToRemove.push(key);
         }
       }
@@ -247,40 +288,62 @@ export default function App() {
     }
   }, []);
 
-  // Load Beranda Viral TikTok chart directly from backend Express (/api/viral-tiktok, 3h server cache)
-  // and fetch Multi-Platform Cross Hits in parallel
+  // Load Beranda Viral TikTok chart directly from backend Express (/api/viral-tiktok, 2h server cache)
+  // and automatically refresh when server cache expires or tab returns after 2+ hours
   useEffect(() => {
     let active = true;
-    fetchBackendViralTikTok()
-      .then((viralTracks) => {
-        if (!active || viralTracks.length === 0) return;
-        setYoutubeTrendingTracks(viralTracks);
-        if (selectedMoodRef.current === 'Viral TikTok') {
-          setHomeTracks(viralTracks);
-          if (!currentTrackRef.current) {
-            currentQueueIndexRef.current = 0;
-            syncQueue(viralTracks);
+    const refreshBerandaCharts = () => {
+      fetchBackendViralTikTok()
+        .then((viralTracks) => {
+          if (!active || viralTracks.length === 0) return;
+          setYoutubeTrendingTracks(viralTracks);
+          if (selectedMoodRef.current === 'Viral TikTok') {
+            setHomeTracks(viralTracks);
+            if (!currentTrackRef.current) {
+              currentQueueIndexRef.current = 0;
+              syncQueue(viralTracks);
+            }
+            prefetchTracksInBackground(viralTracks.slice(0, 3));
           }
-          prefetchTracksInBackground(viralTracks.slice(0, 3));
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active && selectedMoodRef.current === 'Viral TikTok') {
-          setIsHomeLoading(false);
-        }
-      });
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active && selectedMoodRef.current === 'Viral TikTok') {
+            setIsHomeLoading(false);
+          }
+        });
 
-    fetchMultiPlatformCharts()
-      .then((multi) => {
-        if (active) {
-          applyMultiPlatformCharts(multi);
-        }
-      })
-      .catch(() => {});
+      fetchMultiPlatformCharts()
+        .then((multi) => {
+          if (active) {
+            applyMultiPlatformCharts(multi);
+          }
+        })
+        .catch(() => {});
+    };
+
+    refreshBerandaCharts();
+
+    const handleVisibilityOrTimer = () => {
+      if (document.visibilityState === 'hidden') return;
+      const meta = getLastViralCacheMeta();
+      if (meta && Date.now() >= meta.expiresAt) {
+        refreshBerandaCharts();
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      const meta = getLastViralCacheMeta();
+      if (meta && Date.now() >= meta.expiresAt) {
+        refreshBerandaCharts();
+      }
+    }, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', handleVisibilityOrTimer);
 
     return () => {
       active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityOrTimer);
     };
   }, [applyMultiPlatformCharts, syncQueue]);
 
@@ -394,6 +457,12 @@ export default function App() {
       eightDActive: false,
     },
     usingFallbackSynth: false,
+    masterVolume: 1,
+    nightComfortActive: false,
+    autoSkipIntroOutro: true,
+    autoDjMixActive: false,
+    smartHookActive: false,
+    smartHookRemainingSec: null,
   });
 
   // Search state
@@ -406,14 +475,192 @@ export default function App() {
   // Playlists, Liked Songs & Modals
   const [playlists, setPlaylists] = useState<Playlist[]>(readStoredPlaylists);
   const [likedTracks, setLikedTracks] = useState<Track[]>(readStoredLiked);
+  const likedTracksRef = useRef<Track[]>(likedTracks);
+  useEffect(() => {
+    likedTracksRef.current = likedTracks;
+  }, [likedTracks]);
   const [trackToSave, setTrackToSave] = useState<Track | null>(null);
   const [effectsOpen, setEffectsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [playerSettingsOpen, setPlayerSettingsOpen] = useState(false);
+  const [playerSettingsTab, setPlayerSettingsTab] = useState<'settings' | 'sleep'>('settings');
+
+  // Repeat, Lyric Size & Sleep Timer state
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>(readStoredRepeatMode);
+  const repeatModeRef = useRef<RepeatMode>(repeatMode);
+  useEffect(() => {
+    repeatModeRef.current = repeatMode;
+    try {
+      localStorage.setItem(STORAGE_REPEAT_KEY, repeatMode);
+    } catch {
+      // ignore
+    }
+  }, [repeatMode]);
+
+  const [lyricsTextSize, setLyricsTextSize] = useState<LyricsTextSize>(readStoredLyricsSize);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_LYRICS_SIZE_KEY, lyricsTextSize);
+    } catch {
+      // ignore
+    }
+  }, [lyricsTextSize]);
+
+  const [sleepTimerState, setSleepTimerState] = useState<{
+    preset: SleepTimerPreset;
+    totalMs: number;
+    endsAtMs: number;
+    remainingMs: number;
+  } | null>(null);
+  const sleepTimerRef = useRef(sleepTimerState);
+  useEffect(() => {
+    sleepTimerRef.current = sleepTimerState;
+  }, [sleepTimerState]);
+
+  const engineDurationRef = useRef(0);
+  useEffect(() => {
+    engineDurationRef.current = engineState.duration;
+  }, [engineState.duration]);
 
   // Optional Google Auth & Backup
   const [user, setUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [audioToast, setAudioToast] = useState<string | null>(null);
+  const audioToastTimerRef = useRef<number | null>(null);
+  const audioOutputDevice = useAudioOutputDevice();
+
+  const showAudioToast = useCallback((message: string) => {
+    setAudioToast(message);
+    if (audioToastTimerRef.current !== null) {
+      window.clearTimeout(audioToastTimerRef.current);
+    }
+    audioToastTimerRef.current = window.setTimeout(() => {
+      audioToastTimerRef.current = null;
+      setAudioToast(null);
+    }, 3600);
+  }, []);
+
+  const handleToggleEightD = useCallback(() => {
+    const res = soundclubEngine.toggleEightD();
+    if (res.blockedByNoTws) {
+      showAudioToast(
+        'Hubungkan TWS atau headset terlebih dahulu untuk menikmati efek 8D Audio.'
+      );
+    }
+  }, [showAudioToast]);
+
+  const handleCycleRepeat = useCallback(() => {
+    setRepeatMode((prev) => {
+      const next: RepeatMode = prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off';
+      if (next === 'all') showAudioToast('Repeat All · Putar antrean berulang');
+      else if (next === 'one') showAudioToast('Repeat One · Ulangi lagu ini');
+      else showAudioToast('Repeat dimatikan');
+      return next;
+    });
+  }, [showAudioToast]);
+
+  const handleToggleSmartHook = useCallback(() => {
+    const next = !engineState.smartHookActive;
+    soundclubEngine.setSmartHookEnabled(next);
+    showAudioToast(
+      next
+        ? 'Putar Reff Saja aktif · Sorotan 35 detik tiap lagu'
+        : 'Mode Putar Reff Saja dimatikan'
+    );
+  }, [engineState.smartHookActive, showAudioToast]);
+
+  const handleSelectSleepTimer = useCallback(
+    (preset: SleepTimerPreset) => {
+      soundclubEngine.setSleepFadeFactor(1);
+      if (preset === 'end_of_track') {
+        const curDur =
+          engineDurationRef.current > 0
+            ? engineDurationRef.current
+            : currentTrackRef.current?.duration || 210;
+        const curTime = soundclubEngine.getLiveLyricsClock().time;
+        const remMs = Math.max(5000, (curDur - curTime) * 1000);
+        setSleepTimerState({
+          preset: 'end_of_track',
+          totalMs: remMs,
+          endsAtMs: 0,
+          remainingMs: remMs,
+        });
+        showAudioToast('Sleep Timer · Berhenti di akhir lagu ini');
+        return;
+      }
+      const totalMs = preset * 60 * 1000;
+      setSleepTimerState({
+        preset,
+        totalMs,
+        endsAtMs: Date.now() + totalMs,
+        remainingMs: totalMs,
+      });
+      showAudioToast(`Sleep Timer diatur ke ${preset} menit`);
+    },
+    [showAudioToast]
+  );
+
+  const handleCancelSleepTimer = useCallback(() => {
+    setSleepTimerState(null);
+    soundclubEngine.setSleepFadeFactor(1);
+    showAudioToast('Sleep Timer dimatikan');
+  }, [showAudioToast]);
+
+  // 250ms Sleep Timer ticker + smooth 15-second gentle fade-out
+  useEffect(() => {
+    if (!sleepTimerState) {
+      soundclubEngine.setSleepFadeFactor(1);
+      return;
+    }
+
+    const tickSleep = () => {
+      const active = sleepTimerRef.current;
+      if (!active) return;
+
+      if (active.preset === 'end_of_track') {
+        const curDur =
+          engineDurationRef.current > 0
+            ? engineDurationRef.current
+            : currentTrackRef.current?.duration || 210;
+        const curTime = soundclubEngine.getLiveLyricsClock().time;
+        const remMs = Math.max(0, (curDur - curTime) * 1000);
+        soundclubEngine.setSleepFadeFactor(computeSleepTimerVolumeFactor(remMs, 15000));
+        setSleepTimerState((prev) =>
+          prev && prev.preset === 'end_of_track'
+            ? { ...prev, remainingMs: remMs, totalMs: Math.max(prev.totalMs, remMs) }
+            : prev
+        );
+        return;
+      }
+
+      const remMs = Math.max(0, active.endsAtMs - Date.now());
+      if (remMs <= 0) {
+        soundclubEngine.pausePlayback();
+        soundclubEngine.setSleepFadeFactor(1);
+        setSleepTimerState(null);
+        showAudioToast('Sleep Timer selesai · Musik dijeda');
+        return;
+      }
+      soundclubEngine.setSleepFadeFactor(computeSleepTimerVolumeFactor(remMs, 15000));
+      setSleepTimerState((prev) =>
+        prev && prev.preset !== 'end_of_track' ? { ...prev, remainingMs: remMs } : prev
+      );
+    };
+
+    tickSleep();
+    const timerId = window.setInterval(tickSleep, 250);
+    return () => window.clearInterval(timerId);
+  }, [Boolean(sleepTimerState), showAudioToast]);
+
+  const sleepTimerLabel = useMemo(() => {
+    if (!sleepTimerState) return null;
+    if (sleepTimerState.preset === 'end_of_track') return 'Akhir Lagu';
+    const totalSec = Math.max(0, Math.ceil(sleepTimerState.remainingMs / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }, [sleepTimerState]);
 
   const playbackTokenRef = useRef(0);
   const playAbortControllerRef = useRef<AbortController | null>(null);
@@ -430,6 +677,9 @@ export default function App() {
       if (skipDebounceTimerRef.current !== null) {
         window.clearTimeout(skipDebounceTimerRef.current);
       }
+      if (audioToastTimerRef.current !== null) {
+        window.clearTimeout(audioToastTimerRef.current);
+      }
       playAbortControllerRef.current?.abort();
     };
   }, []);
@@ -438,10 +688,32 @@ export default function App() {
     mainScrollRef.current?.scrollTo({ top: 0 });
   }, [activeTab]);
 
-  // Subscribe to Web Audio Engine
+  // Subscribe to Web Audio Engine & TWS auto-disable notifications
   useEffect(() => {
-    return soundclubEngine.subscribe(setEngineState);
-  }, []);
+    const unsubEngine = soundclubEngine.subscribe(setEngineState);
+    const unsubAutoDisable = soundclubEngine.subscribeEightDAutoDisable((msg) => {
+      showAudioToast(msg);
+    });
+    return () => {
+      unsubEngine();
+      unsubAutoDisable();
+    };
+  }, [showAudioToast]);
+
+  // Sync real-time useAudioOutputDevice status with soundclubEngine
+  useEffect(() => {
+    soundclubEngine.syncDetectedAudioDevice({
+      isHeadsetConnected: audioOutputDevice.isHeadsetConnected,
+      deviceLabel: audioOutputDevice.deviceLabel,
+      outputCount: audioOutputDevice.outputCount,
+      hasHiddenLabels: audioOutputDevice.hasHiddenLabels,
+    });
+  }, [
+    audioOutputDevice.isHeadsetConnected,
+    audioOutputDevice.deviceLabel,
+    audioOutputDevice.outputCount,
+    audioOutputDevice.hasHiddenLabels,
+  ]);
 
   // Persist playlists, liked songs, & search history in localStorage
   useEffect(() => {
@@ -545,9 +817,28 @@ export default function App() {
       void fetchSmartAutoDjExpansion(seedTrack, userTasteRef.current, queueRef.current, {
         playedTrackIds: playedTrackIdsRef.current,
         playedNormalizedTitles: playedNormalizedTitlesRef.current,
+        likedTracks: likedTracksRef.current,
       })
         .then((expanded) => {
           if (contextId !== queueContextIdRef.current || expanded.length <= 1) return;
+          const seedSubVibe = inferTrackSubVibe(seedTrack);
+          const curUpcoming = queueRef.current.slice(1);
+          const matchingSubVibeCount = curUpcoming.filter(
+            (t) => inferTrackSubVibe(t) === seedSubVibe
+          ).length;
+
+          if (
+            currentTrackRef.current?.id === seedTrack.id &&
+            currentQueueIndexRef.current === 0 &&
+            matchingSubVibeCount < 4
+          ) {
+            const upcomingList = engineState.autoDjMixActive
+              ? sortTracksForAutoDjMix(seedTrack, expanded.slice(1))
+              : expanded.slice(1);
+            syncQueue([seedTrack, ...upcomingList]);
+            return;
+          }
+
           const appendedQueue = appendRecommendationsToQueueTail(
             queueRef.current,
             expanded.slice(1),
@@ -567,7 +858,7 @@ export default function App() {
           }
         });
     },
-    [syncQueue]
+    [engineState.autoDjMixActive, syncQueue]
   );
 
   const startLockedTrackPlayback = useCallback(
@@ -599,12 +890,12 @@ export default function App() {
       if (prevTrack && prevTrack.id !== track.id) {
         historyStackRef.current = [...historyStackRef.current.slice(-19), prevTrack];
         playedTrackIdsRef.current.add(prevTrack.id);
-        const prevTitleKey = normalizeTitleDedupeKey(prevTrack.title);
+        const prevTitleKey = normalizeTitleDedupeKey(prevTrack.title, prevTrack.artist);
         if (prevTitleKey) playedNormalizedTitlesRef.current.add(prevTitleKey);
       }
 
       playedTrackIdsRef.current.add(track.id);
-      const currentTitleKey = normalizeTitleDedupeKey(track.title);
+      const currentTitleKey = normalizeTitleDedupeKey(track.title, track.artist);
       if (currentTitleKey) {
         playedNormalizedTitlesRef.current.add(currentTitleKey);
       }
@@ -646,14 +937,19 @@ export default function App() {
       const executeResolveAndPlay = async () => {
         if (controller.signal.aborted || token !== playbackTokenRef.current) return;
 
-        // Forward cached or live-fetched LRCLIB boundary times for Smart Intro-Skip & Early Outro detection
+        // Forward cached or live-fetched word-level lyrics boundary times & lock stream duration to lyricTrackDuration
         const cachedLyrics = getCachedLyrics(track.title, track.artist);
-        let lyricsReadyPromise: Promise<void> | null = null;
+        let lockedLyricDuration =
+          cachedLyrics?.matchedDuration && cachedLyrics.matchedDuration > 20
+            ? cachedLyrics.matchedDuration
+            : 0;
+        let lyricsReadyPromise: Promise<number> | null = null;
         if (cachedLyrics && cachedLyrics.syncedLines.length > 0) {
           soundclubEngine.setTrackLyricBounds(
             track.id,
             extractLyricBoundaryTimes(cachedLyrics),
-            token
+            token,
+            cachedLyrics.syncedLines
           );
         } else {
           lyricsReadyPromise = fetchTrackLyrics(
@@ -667,23 +963,33 @@ export default function App() {
                 soundclubEngine.setTrackLyricBounds(
                   track.id,
                   extractLyricBoundaryTimes(res),
-                  token
+                  token,
+                  res.syncedLines
                 );
+                if (res.matchedDuration && res.matchedDuration > 20) {
+                  lockedLyricDuration = res.matchedDuration;
+                  return res.matchedDuration;
+                }
               }
+              return 0;
             })
-            .catch(() => {});
+            .catch(() => 0);
         }
 
         try {
-          const resolved = await resolveTrackPlayable(track, controller.signal);
-          if (controller.signal.aborted || token !== playbackTokenRef.current) return;
-          if (lyricsReadyPromise) {
-            await Promise.race([
+          if (!lockedLyricDuration && lyricsReadyPromise) {
+            const fastDur = await Promise.race([
               lyricsReadyPromise,
-              new Promise<void>((resolve) => window.setTimeout(resolve, 260)),
+              new Promise<number>((resolve) => window.setTimeout(() => resolve(0), 380)),
             ]);
             if (controller.signal.aborted || token !== playbackTokenRef.current) return;
+            if (fastDur > 20) lockedLyricDuration = fastDur;
           }
+
+          const durationLockedTrack =
+            lockedLyricDuration > 20 ? { ...track, duration: lockedLyricDuration } : track;
+          const resolved = await resolveTrackPlayable(durationLockedTrack, controller.signal);
+          if (controller.signal.aborted || token !== playbackTokenRef.current) return;
           currentTrackRef.current = resolved;
           setCurrentTrack(resolved);
           await soundclubEngine.playTrack(resolved, resolvedEffect, token);
@@ -755,16 +1061,28 @@ export default function App() {
           ...viralTracksRef.current,
           ...homeTracksRef.current,
         ];
-        const smartQueue = buildSmartAutoDjQueue(track, rawPool, userTasteRef.current, {
+        const smartQueueRaw = buildSmartAutoDjQueue(track, rawPool, userTasteRef.current, {
           isCustomPlaylist: false,
           playedTrackIds: playedTrackIdsRef.current,
           playedNormalizedTitles: playedNormalizedTitlesRef.current,
+          likedTracks: likedTracksRef.current,
           maxUpcoming: 15,
         });
+        const smartQueue = engineState.autoDjMixActive
+          ? [track, ...sortTracksForAutoDjMix(track, smartQueueRaw.slice(1))]
+          : smartQueueRaw;
         currentQueueIndexRef.current = 0;
         syncQueue(smartQueue);
 
-        if (smartQueue.length - 1 < 3) {
+        const seedSubVibe = inferTrackSubVibe(track);
+        const matchingSubVibeCount = smartQueue
+          .slice(1)
+          .filter((t) => inferTrackSubVibe(t) === seedSubVibe).length;
+        const hasEnoughRadioQueries =
+          getRelatedGenreArtistsAndQueries(track, userTasteRef.current, likedTracksRef.current)
+            .length > 0;
+
+        if (smartQueue.length - 1 < 6 || (hasEnoughRadioQueries && matchingSubVibeCount < 4)) {
           topUpQueueTailInBackground(track, queueContextIdRef.current);
         }
       }
@@ -774,7 +1092,7 @@ export default function App() {
         direction: 1,
       });
     },
-    [startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
+    [engineState.autoDjMixActive, startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
   );
 
   // Smart Background Pre-Fetch: only runs after active track finishes loading and is playing cleanly
@@ -868,10 +1186,66 @@ export default function App() {
     }
   }, [handlePlayTrack]);
 
+  const handleToggleAutoDjMix = useCallback(() => {
+    const next = !engineState.autoDjMixActive;
+    soundclubEngine.setAutoDjMixEnabled(next);
+    if (next && currentTrackRef.current) {
+      const current = currentTrackRef.current;
+      const activeQueue = queueRef.current;
+      const curIdx = currentQueueIndexRef.current;
+      const prefix = curIdx >= 0 ? activeQueue.slice(0, curIdx + 1) : [current];
+      const upcoming = curIdx >= 0 ? activeQueue.slice(curIdx + 1) : activeQueue;
+      const candidatePool = filterUnplayedTracks(
+        current,
+        [
+          ...upcoming,
+          ...personalizedTracksRef.current,
+          ...viralTracksRef.current,
+          ...homeTracksRef.current,
+          ...likedTracksRef.current,
+        ],
+        playedTrackIdsRef.current,
+        playedNormalizedTitlesRef.current
+      );
+      const sortedUpcoming = sortTracksForAutoDjMix(current, candidatePool).slice(0, 18);
+      if (sortedUpcoming.length > 0) {
+        syncQueue([...prefix, ...sortedUpcoming]);
+      }
+    }
+    showAudioToast(
+      next
+        ? 'Mix Lagu aktif · Antrean disesuaikan tempo & crossfade 4 detik'
+        : 'Mode Mix Lagu dimatikan'
+    );
+  }, [engineState.autoDjMixActive, showAudioToast, syncQueue]);
+
   const handleNextTrack = useCallback(
     (fromAutoEnded = false) => {
+      if (fromAutoEnded && sleepTimerRef.current?.preset === 'end_of_track') {
+        soundclubEngine.pausePlayback();
+        soundclubEngine.setSleepFadeFactor(1);
+        setSleepTimerState(null);
+        showAudioToast('Sleep Timer selesai · Musik dijeda');
+        return;
+      }
+
+      if (fromAutoEnded && repeatModeRef.current === 'one') {
+        soundclubEngine.restartCurrentTrack();
+        return;
+      }
+
       const activeQueue = queueRef.current;
       if (activeQueue.length === 0) return;
+
+      if (
+        fromAutoEnded &&
+        repeatModeRef.current === 'off' &&
+        queueIsCustomPlaylistRef.current &&
+        currentQueueIndexRef.current >= activeQueue.length - 1
+      ) {
+        soundclubEngine.pausePlayback();
+        return;
+      }
 
       const step = resolveNextQueueStep({
         queue: activeQueue,
@@ -882,6 +1256,7 @@ export default function App() {
           ...personalizedTracksRef.current,
           ...viralTracksRef.current,
           ...homeTracksRef.current,
+          ...likedTracksRef.current,
         ],
         playedTrackIds: playedTrackIdsRef.current,
         playedNormalizedTitles: playedNormalizedTitlesRef.current,
@@ -894,7 +1269,10 @@ export default function App() {
 
       if (step.didWrapReset && currentTrackRef.current) {
         playedTrackIdsRef.current = new Set([currentTrackRef.current.id]);
-        const curKey = normalizeTitleDedupeKey(currentTrackRef.current.title);
+        const curKey = normalizeTitleDedupeKey(
+          currentTrackRef.current.title,
+          currentTrackRef.current.artist
+        );
         playedNormalizedTitlesRef.current = curKey ? new Set([curKey]) : new Set();
       }
 
@@ -914,7 +1292,7 @@ export default function App() {
         topUpQueueTailInBackground(step.nextTrack, queueContextIdRef.current);
       }
     },
-    [startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
+    [showAudioToast, startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
   );
 
   const handlePrevTrack = useCallback(() => {
@@ -1154,7 +1532,7 @@ export default function App() {
           onTogglePlay={handleTogglePlay}
           onNext={() => handleNextTrack(false)}
           onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
-          onToggleEightD={() => soundclubEngine.toggleEightD()}
+          onToggleEightD={handleToggleEightD}
         />
 
         {/* Main Scrollable Content Area */}
@@ -1346,8 +1724,21 @@ export default function App() {
               effect={engineState.effect}
               deviceStatus={engineState.deviceStatus}
               isLiked={likedTrackIds.has(currentTrack.id)}
+              repeatMode={repeatMode}
+              lyricsTextSize={lyricsTextSize}
+              autoDjMixActive={engineState.autoDjMixActive}
+              smartHookActive={engineState.smartHookActive}
+              smartHookRemainingSec={engineState.smartHookRemainingSec}
+              sleepTimerLabel={sleepTimerLabel}
               onToggleLike={handleToggleLike}
-              onToggleEightD={() => soundclubEngine.toggleEightD()}
+              onToggleEightD={handleToggleEightD}
+              onCycleRepeat={handleCycleRepeat}
+              onToggleAutoDjMix={handleToggleAutoDjMix}
+              onToggleSmartHook={handleToggleSmartHook}
+              onOpenSettings={(tab = 'settings') => {
+                setPlayerSettingsTab(tab);
+                setPlayerSettingsOpen(true);
+              }}
               onClose={() => setFullPlayerOpen(false)}
               onTogglePlay={handleTogglePlay}
               onNext={() => handleNextTrack(false)}
@@ -1361,6 +1752,37 @@ export default function App() {
 
         {/* Lazy-loaded Secondary Modals for smaller APK/initial JS bundle */}
         <Suspense fallback={null}>
+          {playerSettingsOpen && currentTrack && (
+            <PlayerSettingsSheet
+              open={playerSettingsOpen}
+              initialTab={playerSettingsTab}
+              onClose={() => setPlayerSettingsOpen(false)}
+              track={currentTrack}
+              duration={engineState.duration}
+              masterVolume={engineState.masterVolume}
+              onChangeMasterVolume={(vol) => soundclubEngine.setMasterVolume(vol)}
+              lyricsTextSize={lyricsTextSize}
+              onChangeLyricsTextSize={setLyricsTextSize}
+              nightComfortActive={engineState.nightComfortActive}
+              onToggleNightComfort={(enabled) => soundclubEngine.setNightComfortMode(enabled)}
+              autoSkipIntroOutro={engineState.autoSkipIntroOutro}
+              onToggleAutoSkipIntroOutro={(enabled) =>
+                soundclubEngine.setAutoSkipIntroOutroEnabled(enabled)
+              }
+              sleepTimer={
+                sleepTimerState
+                  ? {
+                      preset: sleepTimerState.preset,
+                      totalMs: sleepTimerState.totalMs,
+                      remainingMs: sleepTimerState.remainingMs,
+                    }
+                  : null
+              }
+              onSelectSleepTimer={handleSelectSleepTimer}
+              onCancelSleepTimer={handleCancelSleepTimer}
+            />
+          )}
+
           {effectsOpen && (
             <EffectsModal
               open={effectsOpen}
@@ -1368,7 +1790,7 @@ export default function App() {
               effect={engineState.effect}
               onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
               deviceStatus={engineState.deviceStatus}
-              onToggleEightD={() => soundclubEngine.toggleEightD()}
+              onToggleEightD={handleToggleEightD}
               onToggleTwsDemo={(connected) => soundclubEngine.simulateTwsConnection(connected)}
             />
           )}
@@ -1398,6 +1820,27 @@ export default function App() {
             />
           )}
         </Suspense>
+
+        {/* Floating Audio Device / 8D Gate Toast */}
+        <AnimatePresence>
+          {audioToast && (
+            <motion.div
+              key={audioToast}
+              initial={{ opacity: 0, y: -14, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.96 }}
+              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+              role="status"
+              aria-live="polite"
+              className="fixed top-16 left-0 right-0 z-[80] flex justify-center px-4 pointer-events-none"
+            >
+              <div className="pointer-events-auto max-w-sm w-auto rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-white/15 px-4 py-2.5 shadow-[0_16px_40px_rgba(0,0,0,0.72)] flex items-center gap-2.5 text-xs font-medium text-[#F4F4F5]">
+                <Headphones size={15} className="text-[#E4E4E7] shrink-0" aria-hidden="true" />
+                <span className="leading-snug">{audioToast}</span>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
     </ErrorBoundary>
   );

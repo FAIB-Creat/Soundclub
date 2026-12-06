@@ -4,6 +4,12 @@ export type MoodCategory = 'Viral TikTok' | 'Senang' | 'Bersantai' | 'Jedag-Jedu
 
 export type TrackSource = 'curated' | 'itunes' | 'piped' | 'local';
 
+export type RepeatMode = 'off' | 'all' | 'one';
+
+export type LyricsTextSize = 'small' | 'medium' | 'large';
+
+export type SleepTimerPreset = 15 | 30 | 45 | 60 | 'end_of_track';
+
 export interface Track {
   id: string;
   title: string;
@@ -16,6 +22,8 @@ export interface Track {
   duration: number;
   mood?: MoodCategory;
   genre?: string;
+  album?: string;
+  bpm?: number;
   preferredEffect?: SoundEffectMode;
   releaseDate?: string;
   searchQuery?: string;

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Disc3, Headphones, Pause, Play, SkipForward, X } from 'lucide-react';
+import { Disc3, Headphones, Lock, Pause, Play, SkipForward, X } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
 import type { AudioDeviceStatus, SoundEffectMode, Track } from '../types/music';
 import { TrackArtwork } from './TrackArtwork';
@@ -274,20 +274,41 @@ export function DynamicIsland({
 
               <div className="flex items-center justify-between gap-2 text-xs text-[#F4F4F5] bg-white/[0.06] border border-white/10 rounded-xl px-3 py-1.5">
                 <div className="flex items-center gap-2 min-w-0">
+                  {deviceStatus.twsConnected && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+                  )}
                   <Headphones size={13} className="text-[#D4D4D8] shrink-0" aria-hidden="true" />
                   <span className="truncate">{deviceStatus.deviceLabel}</span>
                 </div>
                 <button
                   type="button"
                   onClick={onToggleEightD}
-                  aria-pressed={deviceStatus.eightDActive}
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors shrink-0 ${
-                    deviceStatus.eightDActive
+                  aria-pressed={deviceStatus.twsConnected && deviceStatus.eightDActive}
+                  aria-label={
+                    !deviceStatus.twsConnected
+                      ? '8D Audio terkunci, hubungkan TWS atau headset terlebih dahulu'
+                      : deviceStatus.eightDActive
+                      ? 'Matikan 8D Audio'
+                      : 'Nyalakan 8D Audio'
+                  }
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all shrink-0 inline-flex items-center gap-1 ${
+                    !deviceStatus.twsConnected
+                      ? 'opacity-50 bg-white/10 text-[#A1A1AA]'
+                      : deviceStatus.eightDActive
                       ? 'bg-[#F4F4F5] text-[#0A0A0C]'
                       : 'bg-white/10 text-[#D4D4D8] hover:bg-white/15'
                   }`}
                 >
-                  {deviceStatus.eightDActive ? '8D ON' : '8D OFF'}
+                  {!deviceStatus.twsConnected ? (
+                    <>
+                      <Lock size={10} aria-hidden="true" />
+                      <span>8D · Pakai TWS</span>
+                    </>
+                  ) : deviceStatus.eightDActive ? (
+                    '8D ON'
+                  ) : (
+                    '8D OFF'
+                  )}
                 </button>
               </div>
 

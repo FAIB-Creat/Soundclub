@@ -3,18 +3,22 @@ import assert from 'node:assert/strict';
 import type { Track } from '../types/music';
 import {
   applyTrackEngagementScore,
+  getRelatedGenreArtistsAndQueries,
   getTopPreferencesSummary,
+  inferTrackSubVibe,
   type UserTasteProfile,
 } from '../services/preferences';
 import {
   appendRecommendationsToQueueTail,
   buildSmartAutoDjQueue,
   cleanPlaylistTrackTitleAndArtist,
+  deduplicateBestStudioByTitle,
   fetchMultiPlatformCharts,
   filterCleanIndonesianTracks,
   filterOutSameTitleTracks,
   filterUnplayedTracks,
   isCleanMultiChartCandidate,
+  isCleanQualityTrack,
   isDemotedNonOriginalTrack,
   mergeAndScoreMultiPlatformCharts,
   MULTI_CHART_CACHE_TTL_MS,
@@ -24,7 +28,10 @@ import {
   resolveNextQueueStep,
   resolvePrevQueueStep,
   saveStoredMultiCharts,
+  syncBrowserViralCacheVersion,
+  VIRAL_DATA_VERSION_STORAGE_KEY,
 } from '../services/musicCatalog';
+import { scoreAndRankViralCandidates } from './viralScoring';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -39,11 +46,28 @@ import {
   pickBestSearchMatch,
 } from '../services/lyricsService';
 import {
+  AUTO_DJ_MIX_CROSSFADE_MS,
+  computeSpatial8DOrbitState,
+  EIGHT_D_BYPASS_FADE_SEC,
+  EIGHT_D_MAX_PAN,
+  EIGHT_D_ORBIT_HZ,
   evaluateIntroSilenceStep,
   evaluateOutroCrossfadeTrigger,
+  soundclubEngine,
 } from '../audio/soundclubEngine';
 import {
+  areTitlesSimilar,
+  computeSleepTimerVolumeFactor,
+  computeSmartHookWindow,
+  computeTempoMatchPlaybackRate,
+  estimateTrackBpm,
+  normalizePipedTrack,
+  normalizeTitle,
+  sortTracksForAutoDjMix,
+} from './musicHelpers';
+import {
   buildStudioStreamSearchQueries,
+  isWithinStrictDurationTolerance,
   scoreAudioSourceAffinity,
   selectStudioAudioCandidates,
 } from './trackMatching';
@@ -724,7 +748,8 @@ test('soundclubEngine exposes 300-3400Hz vocal metrics & outputLatency compensat
   assert.equal(engineSource.includes('baseLatency'), true);
   assert.equal(engineSource.includes('rawTime - outputLatency'), true);
   assert.equal(fullPlayerSource.includes('getVocalBandMetrics'), true);
-  assert.equal(fullPlayerSource.includes('computePrecisionWordProgress'), true);
+  assert.equal(fullPlayerSource.includes('stepKaraokeWordTracker'), true);
+  assert.equal(fullPlayerSource.includes('getHardwareOutputLatency'), true);
   assert.equal(fullPlayerSource.includes('clock.playbackRate'), true);
   assert.equal(helpersSource.includes('1.18'), true);
   assert.equal(helpersSource.includes('0.85'), true);
@@ -902,20 +927,22 @@ test('Multi-Platform Chart Engine enforces 4h localStorage cache, parallel Promi
   assert.equal(serverSource.includes('itunes.apple.com/id/rss/topsongs/limit=30/json'), true);
 
   assert.equal(homeViewSource.includes('Grid Utama 9 Kotak Cepat'), true);
+  assert.equal(homeViewSource.includes('Viral TikTok Hari Ini'), true);
   assert.equal(homeViewSource.includes('Sedang Viral di TikTok'), true);
   assert.equal(homeViewSource.includes('Soundclub Top Hits'), true);
-  assert.equal(homeViewSource.includes('Lagu terpopuler yang paling banyak diputar saat ini'), true);
   assert.equal(homeViewSource.includes('Pilihan Teratas · Diperbarui Otomatis'), true);
 
   const uiFiles = [
     'src/components/HomeView.tsx',
     'src/components/SearchView.tsx',
+    'src/components/FullPlayer.tsx',
     'src/components/LibraryView.tsx',
     'src/components/MiniPlayer.tsx',
     'src/components/DynamicIsland.tsx',
     'src/components/EffectsModal.tsx',
     'src/components/ProfileModal.tsx',
     'src/components/AddToPlaylistModal.tsx',
+    'src/components/PlayerSettingsSheet.tsx',
     'src/version.ts',
   ];
   const forbiddenUiTerms = [
@@ -998,7 +1025,7 @@ test('evaluateLyricsTimeline caps active line duration at <=3.5s before >4s melo
   assert.equal(afterCap.lineProgress, 1);
 });
 
-test('FullPlayer renders Apple Music Karaoke 60fps CSS gradient sweep (--p) directly from audioElement.currentTime', () => {
+test('FullPlayer renders Apple Music Karaoke 60fps CSS gradient sweep (--word-progress) directly from audioElement.currentTime - hardwareLatency', () => {
   const fullPlayerSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
     'utf8'
@@ -1009,17 +1036,19 @@ test('FullPlayer renders Apple Music Karaoke 60fps CSS gradient sweep (--p) dire
   );
 
   assert.equal(engineSource.includes('getActiveAudioElement'), true);
+  assert.equal(engineSource.includes('fftSize = 2048'), true);
   assert.equal(fullPlayerSource.includes('getActiveAudioElement'), true);
-  assert.equal(fullPlayerSource.includes('audioEl.currentTime'), true);
-  assert.equal(fullPlayerSource.includes("span.style.setProperty('--p'"), true);
+  assert.equal(fullPlayerSource.includes('audioEl.currentTime - hardwareLatency'), true);
+  assert.equal(fullPlayerSource.includes("span.style.setProperty('--word-progress'"), true);
   assert.equal(
     fullPlayerSource.includes(
-      'linear-gradient(90deg, #ffffff var(--p), rgba(255,255,255,0.32) calc(var(--p) + 8%))'
+      'linear-gradient(90deg, #ffffff calc(var(--word-progress, 0%) * 1.12 - 12%), var(--word-rest, rgba(255,255,255,0.32)) calc(var(--word-progress, 0%) * 1.12))'
     ),
     true
   );
   assert.equal(fullPlayerSource.includes("color: 'transparent'"), true);
-  assert.equal(fullPlayerSource.includes('Instrumental · Melodi'), true);
+  assert.equal(fullPlayerSource.includes('Instrumental · Melodi'), false);
+  assert.equal(fullPlayerSource.includes('Instrumental · Menunggu Vokal'), false);
 });
 
 test('extractLyricBoundaryTimes and computeSmartIntroTarget jump >6s lyric intros to firstLyricTime - 2.0s', () => {
@@ -1189,7 +1218,7 @@ test('Smart Intro-Skip, RMS monitor, crossfadeToNextTrack, and background lyric 
   assert.equal(appSource.includes('extractLyricBoundaryTimes'), true);
 });
 
-test('Zero audius.co calls remain and Beranda uses GET /api/viral-tiktok with 3h server cache & stale soundclub_ cleanup', () => {
+test('Zero audius.co calls remain and Beranda uses GET /api/viral-tiktok with 2h server cache, dynamic currentYear playlists & dataVersion cleanup', () => {
   const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
   const catalogSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/services/musicCatalog.ts'),
@@ -1206,21 +1235,120 @@ test('Zero audius.co calls remain and Beranda uses GET /api/viral-tiktok with 3h
   assert.equal(catalogSource.includes('audius.co'), false);
   assert.equal(helpersSource.includes('normalizeAudiusTrack'), false);
 
-  // 2. Backend /api/viral-tiktok endpoint with 3h cache and official chart sources + iTunes ID enrichment
+  // 2. Backend /api/viral-tiktok endpoint with 2h cache, dynamic currentYear Piped playlists, live ID RSS/Shazam & iTunes enrichment
   assert.equal(serverSource.includes("app.get('/api/viral-tiktok'"), true);
-  assert.equal(serverSource.includes('VIRAL_TIKTOK_CACHE_TTL_MS = 3 * 60 * 60 * 1000'), true);
+  assert.equal(serverSource.includes('VIRAL_TIKTOK_CACHE_TTL_MS = 2 * 60 * 60 * 1000'), true);
+  assert.equal(serverSource.includes('const currentYear = new Date().getFullYear()'), true);
+  assert.equal(serverSource.includes('Viral TikTok Indonesia Terbaru '), true);
+  assert.equal(serverSource.includes('Top 50 Indonesia Hits '), true);
   assert.equal(serverSource.includes('shazam.com/services/charts/locations/country/id/tracks'), true);
-  assert.equal(serverSource.includes('shazam.com/services/charts/world/tracks'), true);
   assert.equal(serverSource.includes('itunes.apple.com/id/rss/topsongs/limit=35/json'), true);
-  assert.equal(serverSource.includes('api.deezer.com/chart/0/tracks?limit=35'), true);
   assert.equal(serverSource.includes('itunes.apple.com/search?term='), true);
   assert.equal(serverSource.includes('&country=ID&entity=song&limit='), true);
+  assert.equal(serverSource.includes('dataVersion'), true);
 
-  // 3. Frontend connects Beranda directly to /api/viral-tiktok and clears stale soundclub_ caches without static Viral TikTok fallback
+  // 3. Frontend connects Beranda directly to /api/viral-tiktok, cleans stale caches on dataVersion change, without static Viral TikTok fallback
   assert.equal(catalogSource.includes('/api/viral-tiktok'), true);
+  assert.equal(catalogSource.includes('syncBrowserViralCacheVersion'), true);
   assert.equal(appSource.includes('fetchBackendViralTikTok'), true);
   assert.equal(appSource.includes("STARTER_TRACKS_BY_MOOD['Viral TikTok']"), false);
   assert.equal(appSource.includes("key.startsWith('soundclub_')"), true);
+});
+
+test('scoreAndRankViralCandidates awards +60 multi-source, +40 Top-15 Indonesia, +25 90-day release & syncBrowserViralCacheVersion purges stale caches', () => {
+  const fixedNow = Date.parse('2026-12-05T12:00:00Z');
+  const ranked = scoreAndRankViralCandidates(
+    [
+      // Song A: multi-source (apple_id_rss #3 + shazam_id #2 + piped_viral_tiktok #1) & recent release within 90 days -> +60(+14) + 40 + 25
+      {
+        sourceKey: 'apple_id_rss',
+        title: 'Meledak Di FYP',
+        artist: 'Artis Viral ID',
+        duration: 195,
+        rank: 3,
+        releaseDate: '2026-10-20T00:00:00Z',
+      },
+      {
+        sourceKey: 'shazam_id',
+        title: 'Meledak Di FYP',
+        artist: 'Artis Viral ID',
+        duration: 195,
+        rank: 2,
+      },
+      {
+        sourceKey: 'piped_viral_tiktok',
+        title: 'Meledak Di FYP',
+        artist: 'Artis Viral ID',
+        duration: 195,
+        rank: 1,
+      },
+      // Song B: single source rank #20 from 2022 (no +60, no +40, no +25)
+      {
+        sourceKey: 'apple_id_rss',
+        title: 'Lagu Lama Biasa',
+        artist: 'Artis Lama',
+        duration: 210,
+        rank: 20,
+        releaseDate: '2022-03-01T00:00:00Z',
+      },
+      // Song C: short audio <= 90s must be excluded
+      {
+        sourceKey: 'shazam_id',
+        title: 'Cuplikan Pendek',
+        artist: 'Sound',
+        duration: 45,
+        rank: 1,
+      },
+    ],
+    fixedNow
+  );
+
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].title, 'Meledak Di FYP');
+  assert.equal(ranked[0].hasRecentOrSurgeBoost, true);
+  assert.ok(ranked[0].finalScore >= ranked[1].finalScore + 125);
+
+  // Verify browser localStorage cache auto-cleanup on dataVersion change
+  const store = new Map<string, string>([
+    ['soundclub_multi_charts_v1', '{"stale":true}'],
+    ['soundclub_old_chart_cache', '1'],
+    ['soundclub_playlists_v1', '[{"id":"pl1"}]'],
+    ['soundclub_liked_v1', '[]'],
+    [VIRAL_DATA_VERSION_STORAGE_KEY, 'v2026_1000'],
+  ]);
+  const prevStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      get length() {
+        return store.size;
+      },
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  });
+
+  try {
+    const purged = syncBrowserViralCacheVersion('v2026_2000');
+    assert.equal(purged, true);
+    assert.equal(store.get(VIRAL_DATA_VERSION_STORAGE_KEY), 'v2026_2000');
+    assert.equal(store.has('soundclub_multi_charts_v1'), false);
+    assert.equal(store.has('soundclub_old_chart_cache'), false);
+    assert.equal(store.get('soundclub_playlists_v1'), '[{"id":"pl1"}]');
+    assert.equal(store.get('soundclub_liked_v1'), '[]');
+    assert.equal(syncBrowserViralCacheVersion('v2026_2000'), false);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevStorage,
+    });
+  }
 });
 
 test('computeDurationDeltaOffset calibrates audio vs LRCLIB duration offset and FullPlayer + soundclubEngine wire strict sync', () => {
@@ -1239,12 +1367,494 @@ test('computeDurationDeltaOffset calibrates audio vs LRCLIB duration offset and 
   );
   assert.equal(engineSource.includes('awaitingMetadataIntroCheck'), true);
   assert.equal(fullPlayerSource.includes('computeDurationDeltaOffset'), true);
-  assert.equal(fullPlayerSource.includes('lineVocalActiveRef'), true);
+  assert.equal(fullPlayerSource.includes('karaokeTrackerRef'), true);
 });
 
+test('Psychoacoustic 8D Audio Engine maintains 14-16s slow orbit (0.065 Hz), <=0.65 pan width, air absorption (14kHz->5.5kHz, -12%), Center-Vocal Anchor, warm reverb, 90Hz warm bass & 400ms zero-pop crossfade', () => {
+  // 1. Orbit frequency 0.065 Hz -> 15.38s per full revolution (within 14-16s anti-dizziness window)
+  const revolutionSec = 1 / EIGHT_D_ORBIT_HZ;
+  assert.ok(revolutionSec >= 14 && revolutionSec <= 16);
+  assert.equal(EIGHT_D_MAX_PAN, 0.65);
+  assert.equal(EIGHT_D_BYPASS_FADE_SEC, 0.4);
 
+  // 2. Max pan strictly bounded within [-0.65, +0.65] across entire 360-deg cycle
+  for (let deg = 0; deg <= 360; deg += 15) {
+    const rad = (deg * Math.PI) / 180;
+    const state = computeSpatial8DOrbitState(rad);
+    assert.ok(
+      Math.abs(state.pan) <= 0.65 + 1e-9,
+      `pan ${state.pan} exceeded ±0.65 at ${deg}deg`
+    );
+  }
 
+  // 3. Front (phase = 0) vs Behind Head (phase = PI) air absorption & -12% attenuation
+  const front = computeSpatial8DOrbitState(0);
+  assert.equal(front.backFactor, 0);
+  assert.equal(front.airLowpassHz, 14000);
+  assert.equal(front.orbitGainScale, 1);
 
+  const behind = computeSpatial8DOrbitState(Math.PI);
+  assert.ok(Math.abs(behind.backFactor - 1) < 1e-9);
+  assert.ok(Math.abs(behind.airLowpassHz - 5500) < 1e-6);
+  assert.ok(Math.abs(behind.orbitGainScale - 0.88) < 1e-9);
 
+  // 4. Verify Web Audio DSP architecture in soundclubEngine.ts
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  assert.equal(engineSource.includes('EIGHT_D_ORBIT_HZ = 0.065'), true);
+  assert.equal(engineSource.includes('EIGHT_D_VOCAL_ANCHOR_GAIN = 0.45'), true);
+  assert.equal(engineSource.includes('EIGHT_D_REVERB_WET_GAIN = 0.18'), true);
+  assert.equal(engineSource.includes('EIGHT_D_REVERB_HIGHCUT_HZ = 4500'), true);
+  assert.equal(engineSource.includes('EIGHT_D_WARM_LOWSHELF_HZ = 90'), true);
+  assert.equal(engineSource.includes('EIGHT_D_WARM_LOWSHELF_DB = 2.5'), true);
+  assert.equal(engineSource.includes("spatialVocalAnchorFilter.type = 'peaking'"), true);
+  assert.equal(engineSource.includes('createWarmRoomImpulseResponse'), true);
+  assert.equal(engineSource.includes('createDynamicsCompressor'), true);
+  assert.equal(engineSource.includes('crossfadeSpatialBypass'), true);
+  assert.equal(engineSource.includes('linearRampToValueAtTime(targetSpatial, now + fadeSec)'), true);
+  assert.equal(engineSource.includes('linearRampToValueAtTime(targetOriginal, now + fadeSec)'), true);
+});
 
+test('Auto TWS/Headset Detection locks 8D without TWS, unlocks on connect, and smoothly auto-disables 8D on mid-song disconnect', () => {
+  // Ensure baseline disconnected state
+  soundclubEngine.simulateTwsConnection(false);
 
+  // 1. Tapping 8D while TWS is disconnected must be blocked
+  const blocked = soundclubEngine.toggleEightD();
+  assert.equal(blocked.blockedByNoTws, true);
+  assert.equal(blocked.active, false);
+
+  // 2. Connect TWS -> 8D can now be toggled ON
+  soundclubEngine.syncDetectedAudioDevice({
+    isHeadsetConnected: true,
+    deviceLabel: 'Earbuds Pro',
+    outputCount: 2,
+    hasHiddenLabels: false,
+  });
+  const enabled = soundclubEngine.toggleEightD();
+  assert.equal(enabled.blockedByNoTws, false);
+  assert.equal(enabled.active, true);
+
+  // 3. Disconnect TWS mid-song -> 8D auto-disables smoothly and fires notification
+  let autoDisableMessage = '';
+  const unsub = soundclubEngine.subscribeEightDAutoDisable((msg) => {
+    autoDisableMessage = msg;
+  });
+  try {
+    soundclubEngine.syncDetectedAudioDevice({
+      isHeadsetConnected: false,
+      deviceLabel: 'Speaker Perangkat',
+      outputCount: 1,
+      hasHiddenLabels: false,
+    });
+  } finally {
+    unsub();
+  }
+
+  assert.equal(autoDisableMessage, 'TWS terputus · Mode 8D dinonaktifkan');
+  const blockedAgain = soundclubEngine.toggleEightD();
+  assert.equal(blockedAgain.blockedByNoTws, true);
+  assert.equal(blockedAgain.active, false);
+
+  // Verify hook and locked UI labels + toasts are wired
+  const hookSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/hooks/useAudioOutputDevice.ts'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const fullPlayerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
+    'utf8'
+  );
+  const effectsModalSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/EffectsModal.tsx'),
+    'utf8'
+  );
+  const dynamicIslandSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/DynamicIsland.tsx'),
+    'utf8'
+  );
+
+  assert.equal(hookSource.includes('useAudioOutputDevice'), true);
+  assert.equal(hookSource.includes('enumerateDevices'), true);
+  assert.equal(hookSource.includes("'devicechange'"), true);
+  assert.equal(
+    appSource.includes(
+      'Hubungkan TWS atau headset terlebih dahulu untuk menikmati efek 8D Audio.'
+    ),
+    true
+  );
+  assert.equal(fullPlayerSource.includes('8D · Pakai TWS'), true);
+  assert.equal(fullPlayerSource.includes('opacity-50'), true);
+  assert.equal(effectsModalSource.includes('8D · Pakai TWS'), true);
+  assert.equal(dynamicIslandSource.includes('8D · Pakai TWS'), true);
+});
+
+test('Auto-DJ Mix Lagu sorts queue by matching BPM/vibe, uses 4s crossfade, and clamps tempo-match rate safely', () => {
+  assert.equal(AUTO_DJ_MIX_CROSSFADE_MS, 4000);
+
+  const current = makeTrack({
+    id: 'cur_pop',
+    title: 'Midnight Pop',
+    artist: 'Artist A',
+    mood: 'Senang',
+    genre: 'Pop',
+    bpm: 116,
+  });
+  const closeMatch = makeTrack({
+    id: 'match_pop',
+    title: 'Daylight Pop',
+    artist: 'Artist B',
+    mood: 'Senang',
+    genre: 'Pop',
+    bpm: 118,
+  });
+  const farMatch = makeTrack({
+    id: 'far_ballad',
+    title: 'Slow Acoustic Rain',
+    artist: 'Artist C',
+    mood: 'Bersantai',
+    genre: 'Acoustic',
+    bpm: 76,
+  });
+
+  const sorted = sortTracksForAutoDjMix(current, [farMatch, closeMatch, current]);
+  assert.equal(sorted.length, 2);
+  assert.equal(sorted[0].id, 'match_pop');
+  assert.equal(sorted[1].id, 'far_ballad');
+
+  assert.equal(estimateTrackBpm(closeMatch), 118);
+  assert.equal(computeTempoMatchPlaybackRate(116, 118) < 1, true);
+  assert.equal(computeTempoMatchPlaybackRate(140, 80), 1.05);
+  assert.equal(computeTempoMatchPlaybackRate(75, 140), 0.95);
+});
+
+test('Smart Hook Player (Putar Reff Saja) selects repeated chorus window <= 35s inside 35%-65% of song', () => {
+  const repeatedChorusLyrics = [
+    { time: 12, text: 'Verse satu yang tenang sekali' },
+    { time: 28, text: 'Menuju pra reff pelan' },
+    { time: 78, text: 'Ini bagian reff utama lagu ini' },
+    { time: 84, text: 'Melodi memuncak bersama' },
+    { time: 118, text: 'Verse kedua kembali hadir' },
+    { time: 152, text: 'Ini bagian reff utama lagu ini' },
+  ];
+
+  const hookWithLyrics = computeSmartHookWindow(210, repeatedChorusLyrics);
+  assert.ok(hookWithLyrics.startTime >= 70 && hookWithLyrics.startTime <= 137);
+  assert.ok(hookWithLyrics.durationSec <= 35);
+  assert.ok(hookWithLyrics.endTime <= 208.5);
+
+  const hookFallback = computeSmartHookWindow(200);
+  assert.ok(hookFallback.startTime >= 60 && hookFallback.startTime <= 130);
+  assert.equal(hookFallback.durationSec, 35);
+});
+
+test('Sleep Timer 15-second cosine fade-out reaches 0 smoothly and PlayerSettingsSheet/FullPlayer/App wire all player package features', () => {
+  assert.equal(computeSleepTimerVolumeFactor(25000, 15000), 1);
+  assert.equal(computeSleepTimerVolumeFactor(15000, 15000), 1);
+  const midFade = computeSleepTimerVolumeFactor(7500, 15000);
+  assert.ok(midFade > 0.45 && midFade < 0.55);
+  assert.equal(computeSleepTimerVolumeFactor(0, 15000), 0);
+
+  soundclubEngine.setMasterVolume(0.72);
+  soundclubEngine.setNightComfortMode(true);
+  soundclubEngine.setAutoSkipIntroOutroEnabled(false);
+  soundclubEngine.setAutoDjMixEnabled(true);
+  soundclubEngine.setSmartHookEnabled(true);
+
+  const snapshots: Array<{
+    masterVolume: number;
+    nightComfortActive: boolean;
+    autoSkipIntroOutro: boolean;
+    autoDjMixActive: boolean;
+    smartHookActive: boolean;
+  }> = [];
+  const unsub = soundclubEngine.subscribe((snap) => {
+    snapshots.push(snap);
+  });
+  unsub();
+
+  const latestSnapshot = snapshots[snapshots.length - 1];
+  assert.ok(latestSnapshot);
+  assert.equal(latestSnapshot.masterVolume, 0.72);
+  assert.equal(latestSnapshot.nightComfortActive, true);
+  assert.equal(latestSnapshot.autoSkipIntroOutro, false);
+  assert.equal(latestSnapshot.autoDjMixActive, true);
+  assert.equal(latestSnapshot.smartHookActive, true);
+
+  // Restore defaults cleanly
+  soundclubEngine.setMasterVolume(1);
+  soundclubEngine.setNightComfortMode(false);
+  soundclubEngine.setAutoSkipIntroOutroEnabled(true);
+  soundclubEngine.setAutoDjMixEnabled(false);
+  soundclubEngine.setSmartHookEnabled(false);
+
+  const sheetSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PlayerSettingsSheet.tsx'),
+    'utf8'
+  );
+  const fullPlayerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  assert.equal(sheetSource.includes('Pengatur Volume Presisi'), true);
+  assert.equal(sheetSource.includes('Detail Lengkap Lagu'), true);
+  assert.equal(sheetSource.includes('Lossless Spatial Ready'), true);
+  assert.equal(sheetSource.includes('Night Comfort Mode'), true);
+  assert.equal(sheetSource.includes('Auto-Skip Intro'), true);
+  assert.equal(sheetSource.includes('Akhir Lagu Ini'), true);
+  assert.equal(sheetSource.includes('strokeDashoffset'), true);
+
+  assert.equal(fullPlayerSource.includes('Mix Lagu'), true);
+  assert.equal(fullPlayerSource.includes('Putar Reff Saja'), true);
+  assert.equal(fullPlayerSource.includes('Repeat1'), true);
+  assert.equal(appSource.includes('restartCurrentTrack'), true);
+  assert.equal(appSource.includes('computeSleepTimerVolumeFactor'), true);
+});
+
+test('normalizeTitle, areTitlesSimilar (>80%), and deduplicateBestStudioByTitle keep only 1 official studio track across variants', () => {
+  assert.equal(
+    normalizeTitle('Jason Ranti - Lagunya Begini Nadanya Begitu (Official Video) [Lirik]', 'Jason Ranti'),
+    'lagunya begini nadanya begitu'
+  );
+  assert.equal(
+    normalizeTitle('Lagunya Begini Nadanya Begitu (Aransemen Baru) Cover Live', 'Indie Channel'),
+    'lagunya begini nadanya begitu'
+  );
+  assert.equal(
+    areTitlesSimilar(
+      'Lagunya Begini Nadanya Begitu',
+      'Jason Ranti - Lagunya Begini Nadanya Begitu (Lyrics) [Cover]',
+      0.8,
+      'Jason Ranti',
+      'Cover Channel'
+    ),
+    true
+  );
+
+  const searchVariants: Track[] = [
+    makeTrack({
+      id: 'piped_cover',
+      title: 'Lagunya Begini Nadanya Begitu (Cover Live)',
+      artist: 'Channel Cover',
+      source: 'piped',
+      duration: 215,
+    }),
+    makeTrack({
+      id: 'itunes_studio',
+      title: 'Lagunya Begini Nadanya Begitu',
+      artist: 'Jason Ranti',
+      source: 'itunes',
+      duration: 238,
+    }),
+    makeTrack({
+      id: 'piped_aransemen',
+      title: 'Lagunya Begini Nadanya Begitu [Lirik] Aransemen Baru',
+      artist: 'Lirik Musik ID',
+      source: 'piped',
+      duration: 242,
+    }),
+    makeTrack({
+      id: 'hindia_other',
+      title: 'Evaluasi',
+      artist: 'Hindia',
+      source: 'itunes',
+      duration: 194,
+    }),
+  ];
+
+  const deduped = deduplicateBestStudioByTitle(searchVariants);
+  assert.deepEqual(
+    deduped.map((t) => t.id),
+    ['itunes_studio', 'hindia_other']
+  );
+});
+
+test('isCleanQualityTrack and normalizePipedTrack block <90s, >480s, Siaran Ulang, Podcast, Full Album, Mixtape, Kompilasi, Reaction, and Karaoke', () => {
+  const blockedItems = [
+    makeTrack({ id: 'b1', title: 'Short Clip', duration: 85 }),
+    makeTrack({ id: 'b2', title: 'Extended Set', duration: 520 }),
+    makeTrack({ id: 'b3', title: 'Siaran Ulang Konser Indie', duration: 240 }),
+    makeTrack({ id: 'b4', title: 'Podcast Santai Malam', duration: 240 }),
+    makeTrack({ id: 'b5', title: 'Full Album Sekilas Info', duration: 240 }),
+    makeTrack({ id: 'b6', title: 'Mixtape Indie 2026', duration: 240 }),
+    makeTrack({ id: 'b7', title: 'Kompilasi Lagu Galau', duration: 240 }),
+    makeTrack({ id: 'b8', title: 'Reaction Lagu Baru', duration: 240 }),
+    makeTrack({ id: 'b9', title: 'Evaluasi Karaoke', duration: 240 }),
+  ];
+
+  for (const item of blockedItems) {
+    assert.equal(isCleanQualityTrack(item), false, `Expected blocked: ${item.title}`);
+  }
+  assert.equal(
+    isCleanQualityTrack(makeTrack({ id: 'ok1', title: 'Evaluasi', artist: 'Hindia', duration: 194 })),
+    true
+  );
+
+  assert.equal(
+    normalizePipedTrack({
+      url: '/watch?v=abc123',
+      title: 'Siaran Ulang Podcast Musik',
+      uploaderName: 'Radio',
+      duration: 210,
+    }),
+    null
+  );
+  assert.equal(
+    normalizePipedTrack({
+      url: '/watch?v=short99',
+      title: 'Lagu Pendek',
+      uploaderName: 'Artist',
+      duration: 88,
+    }),
+    null
+  );
+  assert.equal(
+    normalizePipedTrack({
+      url: '/watch?v=long99',
+      title: 'Kompilasi Santai',
+      uploaderName: 'Artist',
+      duration: 490,
+    }),
+    null
+  );
+});
+
+test('Smart Sub-Vibe Radio, Liked Tracks blending, anti-same-title Next, and FullPlayer clean lyric reload wiring', () => {
+  const jasonSeed = makeTrack({
+    id: 'jr_1',
+    title: 'Lagunya Begini Nadanya Begitu',
+    artist: 'Jason Ranti',
+    duration: 238,
+  });
+  assert.equal(inferTrackSubVibe(jasonSeed), 'indie_folk_id');
+
+  const bernadyaSeed = makeTrack({
+    id: 'bn_1',
+    title: 'Satu Bulan',
+    artist: 'Bernadya',
+    duration: 200,
+  });
+  assert.equal(inferTrackSubVibe(bernadyaSeed), 'pop_galau_id');
+
+  const likedHindia = makeTrack({
+    id: 'liked_hindia',
+    title: 'Secukupnya',
+    artist: 'Hindia',
+    duration: 205,
+  });
+
+  const indieQueries = getRelatedGenreArtistsAndQueries(jasonSeed, EMPTY_TASTE, [likedHindia]);
+  assert.ok(indieQueries.some((q) => /Hindia|Fourtwnty|Nadin Amizah|\.feast/i.test(q)));
+
+  const mixedPool: Track[] = [
+    makeTrack({ id: 'jr_dup', title: 'Lagunya Begini Nadanya Begitu (Lyrics)', artist: 'Channel X' }),
+    makeTrack({ id: 'ft_1', title: 'Zona Nyaman', artist: 'Fourtwnty' }),
+    makeTrack({ id: 'nadin_1', title: 'Bertaut', artist: 'Nadin Amizah' }),
+    makeTrack({ id: 'feast_1', title: 'Peradaban', artist: '.feast' }),
+    makeTrack({ id: 'dj_1', title: 'Jedag Jedug Full Bass', artist: 'DJ Viral', genre: 'DJ Remix' }),
+  ];
+
+  const radioQueue = buildSmartAutoDjQueue(jasonSeed, mixedPool, EMPTY_TASTE, {
+    isCustomPlaylist: false,
+    likedTracks: [likedHindia],
+    maxUpcoming: 15,
+  });
+
+  // Never contains duplicate/similar title
+  assert.equal(radioQueue.some((t) => t.id === 'jr_dup'), false);
+  // Same sub-vibe indie tracks + liked same-vibe track outrank unrelated DJ Remix
+  const djIdx = radioQueue.findIndex((t) => t.id === 'dj_1');
+  const hindiaIdx = radioQueue.findIndex((t) => t.id === 'liked_hindia');
+  assert.ok(hindiaIdx > 0 && (djIdx < 0 || hindiaIdx < djIdx));
+
+  // resolveNextQueueStep skips any >80% similar title sitting ahead in queue
+  const queueWithSneakyDup = [
+    jasonSeed,
+    makeTrack({ id: 'sneaky_dup', title: 'Lagunya Begini Nadanya Begitu (Aransemen Baru)', artist: 'Cover' }),
+    mixedPool[1],
+  ];
+  const nextStep = resolveNextQueueStep({
+    queue: queueWithSneakyDup,
+    currentTrack: jasonSeed,
+    currentIndex: 0,
+    isCustomPlaylist: false,
+  });
+  assert.ok(nextStep);
+  assert.equal(nextStep.nextTrack.id, 'ft_1');
+
+  // Verify FullPlayer keys lyrics DOM by track.id & decouples duration from fetchTrackLyrics effect, and App wires likedTracksRef
+  const fullPlayerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.equal(fullPlayerSource.includes('key={track.id}'), true);
+  assert.equal(fullPlayerSource.includes('expectedDurationRef'), true);
+  assert.equal(
+    fullPlayerSource.includes('[lyricsOpen, track.id, track.title, track.artist]'),
+    true
+  );
+  assert.equal(appSource.includes('likedTracks: likedTracksRef.current'), true);
+});
+
+test('100% Automatic Source-Locking enforces <=1.5s stream-to-lyric tolerance, /api/lyrics-sync YRC+LRCLIB, and Auto-Sync Anchor with zero manual controls', () => {
+  assert.equal(isWithinStrictDurationTolerance(201, 200, 1.5), true);
+  assert.equal(isWithinStrictDurationTolerance(201.5, 200, 1.5), true);
+  assert.equal(isWithinStrictDurationTolerance(202, 200, 1.5), false);
+
+  const strictCands = selectStudioAudioCandidates(
+    [
+      {
+        vid: 'intro_2s_diff',
+        title: 'Blinding Lights',
+        uploader: 'The Weeknd - Topic',
+        rawDuration: 202,
+      },
+      {
+        vid: 'exact_topic',
+        title: 'Blinding Lights',
+        uploader: 'The Weeknd - Topic',
+        rawDuration: 201,
+      },
+    ],
+    'Blinding Lights',
+    'The Weeknd',
+    200
+  );
+  assert.deepEqual(
+    strictCands.map((c) => c.videoId),
+    ['exact_topic']
+  );
+
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const fullPlayerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const lyricsServiceSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/lyricsService.ts'),
+    'utf8'
+  );
+
+  assert.equal(serverSource.includes("app.get('/api/lyrics-sync'"), true);
+  assert.equal(serverSource.includes('music.163.com/api/song/lyric'), true);
+  assert.equal(serverSource.includes('lrclib.net/api/search'), true);
+  assert.equal(serverSource.includes('buildServerWordTimeline'), true);
+  assert.equal(serverSource.includes('isWithinStrictDurationTolerance('), true);
+
+  assert.equal(lyricsServiceSource.includes('/api/lyrics-sync?'), true);
+  assert.equal(appSource.includes('lockedLyricDuration'), true);
+
+  assert.equal(fullPlayerSource.includes('stepAutoVocalOnsetAlignment'), true);
+  assert.equal(fullPlayerSource.includes('autoSyncAnchorRef'), true);
+  assert.equal(fullPlayerSource.includes('--word-progress'), true);
+  assert.equal(fullPlayerSource.includes('-0.5s'), false);
+  assert.equal(fullPlayerSource.includes('+0.5s'), false);
+  assert.equal(fullPlayerSource.includes('adjustSyncOffset'), false);
+});

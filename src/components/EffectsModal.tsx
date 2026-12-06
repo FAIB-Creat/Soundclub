@@ -1,4 +1,4 @@
-import { Headphones, SlidersHorizontal, X } from 'lucide-react';
+import { Headphones, Lock, SlidersHorizontal, X } from 'lucide-react';
 import type { AudioDeviceStatus, SoundEffectMode } from '../types/music';
 
 interface EffectsModalProps {
@@ -106,40 +106,74 @@ export function EffectsModal({
           })}
         </div>
 
-        {/* Manual Permanent 8D Spatial Audio & Connected Device Status */}
+        {/* TWS-Gated 8D Spatial Audio & Connected Device Status */}
         <div className="p-4 rounded-2xl bg-[#18181D] border border-white/8 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <Headphones size={20} className="text-[#F4F4F5] shrink-0" />
+              <Headphones
+                size={20}
+                className={deviceStatus.twsConnected ? 'text-[#F4F4F5] shrink-0' : 'text-[#71717A] shrink-0'}
+              />
               <div className="min-w-0">
-                <p className="text-sm font-medium text-[#F4F4F5] truncate">
-                  8D Spatial Audio
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <p className="text-sm font-medium text-[#F4F4F5] truncate">
+                    8D Spatial Audio
+                  </p>
+                  {deviceStatus.twsConnected && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                </div>
                 <p className="text-xs text-[#A1A1AA] truncate">
-                  {deviceStatus.eightDActive
-                    ? 'Aktif permanen hingga dimatikan manual'
-                    : 'Nonaktif · Nyalakan manual sesuai selera'}
+                  {!deviceStatus.twsConnected
+                    ? 'Terkunci · Hubungkan TWS atau headset'
+                    : deviceStatus.eightDActive
+                    ? 'Aktif · Putaran nyaman anti-pusing'
+                    : 'Perangkat siap · Ketuk untuk mengaktifkan'}
                 </p>
               </div>
             </div>
             <button
               type="button"
               onClick={onToggleEightD}
-              aria-pressed={deviceStatus.eightDActive}
-              aria-label="Aktifkan atau matikan 8D Spatial Audio"
-              className={`px-3.5 py-1.5 rounded-full text-xs font-semibold shrink-0 transition-colors min-h-[36px] ${
-                deviceStatus.eightDActive
+              aria-pressed={deviceStatus.twsConnected && deviceStatus.eightDActive}
+              aria-label={
+                !deviceStatus.twsConnected
+                  ? '8D Audio terkunci, hubungkan TWS atau headset terlebih dahulu'
+                  : 'Aktifkan atau matikan 8D Spatial Audio'
+              }
+              className={`px-3.5 py-1.5 rounded-full text-xs font-semibold shrink-0 transition-all min-h-[36px] inline-flex items-center gap-1.5 ${
+                !deviceStatus.twsConnected
+                  ? 'opacity-50 bg-white/10 text-[#A1A1AA]'
+                  : deviceStatus.eightDActive
                   ? 'bg-[#F4F4F5] text-[#0A0A0C]'
                   : 'bg-white/10 text-[#E4E4E7] hover:bg-white/15'
               }`}
             >
-              {deviceStatus.eightDActive ? 'Aktif' : 'Mati'}
+              {!deviceStatus.twsConnected ? (
+                <>
+                  <Lock size={12} aria-hidden="true" />
+                  <span>8D · Pakai TWS</span>
+                </>
+              ) : deviceStatus.eightDActive ? (
+                'Aktif'
+              ) : (
+                'Mati'
+              )}
             </button>
           </div>
 
           <div className="pt-2.5 border-t border-white/8 flex items-center justify-between gap-2 text-xs">
-            <span className="text-[#A1A1AA] truncate">
-              Perangkat: <span className="text-[#F4F4F5] font-medium">{deviceStatus.deviceLabel}</span>
+            <span className="text-[#A1A1AA] truncate flex items-center gap-1.5">
+              {deviceStatus.twsConnected && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+              )}
+              <span className="truncate">
+                Perangkat:{' '}
+                <span className="text-[#F4F4F5] font-medium">{deviceStatus.deviceLabel}</span>
+              </span>
             </span>
             <button
               type="button"

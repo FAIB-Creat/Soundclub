@@ -4,15 +4,84 @@ import {
   type LyricBoundaryTimes,
 } from '../services/lyricsService';
 import {
-  formatAudioDeviceLabel,
+  computeSmartHookWindow,
+  computeTempoMatchPlaybackRate,
+  detectAudioOutputFromDevices,
+  estimateTrackBpm,
   getPlaybackRateForEffect,
-  isHeadsetDeviceLabel,
+  type DetectedAudioOutputState,
 } from '../utils/musicHelpers';
 
 const STORAGE_8D_KEY = 'soundclub_8d_enabled';
+const STORAGE_VOLUME_KEY = 'soundclub_master_volume';
+const STORAGE_NIGHT_COMFORT_KEY = 'soundclub_night_comfort';
+const STORAGE_AUTO_SKIP_KEY = 'soundclub_auto_skip';
 const AUTO_CROSSFADE_MS = 2500;
+export const AUTO_DJ_MIX_CROSSFADE_MS = 4000;
 const MANUAL_MICRO_FADEOUT_MS = 120;
 const MANUAL_ATTACK_FADEIN_MS = 250;
+
+function readStoredVolume(): number {
+  if (typeof window === 'undefined') return 1;
+  try {
+    const raw = Number(localStorage.getItem(STORAGE_VOLUME_KEY));
+    if (Number.isFinite(raw) && raw >= 0 && raw <= 1) return raw;
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+function readStoredFlag(key: string, fallback: boolean): boolean {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const val = localStorage.getItem(key);
+    if (val === 'true') return true;
+    if (val === 'false') return false;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+export const EIGHT_D_ORBIT_HZ = 0.065; // ~15.38s per full revolution (14-16s anti-dizziness range)
+export const EIGHT_D_MAX_PAN = 0.65; // Max 65% panning width -> guarantees >= 35% cross-ear bleed
+export const EIGHT_D_BYPASS_FADE_SEC = 0.4; // 400ms zero-pop crossfade
+export const EIGHT_D_FRONT_LP_HZ = 14000;
+export const EIGHT_D_BACK_LP_HZ = 5500;
+export const EIGHT_D_BACK_ATTENUATION = 0.12; // -12% volume behind head
+export const EIGHT_D_ORBIT_BASE_GAIN = 0.54;
+export const EIGHT_D_CROSS_BLEED_GAIN = 0.22;
+export const EIGHT_D_VOCAL_ANCHOR_GAIN = 0.45;
+export const EIGHT_D_REVERB_WET_GAIN = 0.18;
+export const EIGHT_D_REVERB_HIGHCUT_HZ = 4500;
+export const EIGHT_D_WARM_LOWSHELF_HZ = 90;
+export const EIGHT_D_WARM_LOWSHELF_DB = 2.5;
+
+export interface Spatial8DOrbitState {
+  pan: number;
+  backFactor: number;
+  airLowpassHz: number;
+  orbitGainScale: number;
+  orbitGain: number;
+}
+
+export function computeSpatial8DOrbitState(phaseRad: number): Spatial8DOrbitState {
+  const rawPan = Math.sin(phaseRad) * EIGHT_D_MAX_PAN;
+  const pan = Math.max(-EIGHT_D_MAX_PAN, Math.min(EIGHT_D_MAX_PAN, rawPan));
+  // phase = 0 -> front (cos = 1 -> backFactor = 0); phase = PI -> back (cos = -1 -> backFactor = 1)
+  const backFactor = Math.max(0, Math.min(1, (1 - Math.cos(phaseRad)) * 0.5));
+  const airLowpassHz =
+    EIGHT_D_FRONT_LP_HZ - backFactor * (EIGHT_D_FRONT_LP_HZ - EIGHT_D_BACK_LP_HZ);
+  const orbitGainScale = 1 - backFactor * EIGHT_D_BACK_ATTENUATION;
+  return {
+    pan,
+    backFactor,
+    airLowpassHz,
+    orbitGainScale,
+    orbitGain: EIGHT_D_ORBIT_BASE_GAIN * orbitGainScale,
+  };
+}
 
 export const INTRO_LRC_THRESHOLD_SEC = 6;
 export const INTRO_LEAD_IN_SEC = 2.0;
@@ -188,15 +257,6 @@ export function evaluateOutroCrossfadeTrigger(
 
 export type PlaybackTransitionMode = 'manual' | 'auto_crossfade';
 
-function readStoredEightDEnabled(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return localStorage.getItem(STORAGE_8D_KEY) === 'true';
-  } catch {
-    return false;
-  }
-}
-
 export interface EngineSnapshot {
   isPlaying: boolean;
   isLoading: boolean;
@@ -205,13 +265,24 @@ export interface EngineSnapshot {
   effect: SoundEffectMode;
   deviceStatus: AudioDeviceStatus;
   usingFallbackSynth: boolean;
+  masterVolume: number;
+  nightComfortActive: boolean;
+  autoSkipIntroOutro: boolean;
+  autoDjMixActive: boolean;
+  smartHookActive: boolean;
+  smartHookRemainingSec: number | null;
 }
 
 export interface VocalBandMetrics {
   energy: number;
   peak: number;
   bassEnergy: number;
+  vocalDelta: number;
+  spectralFlux: number;
+  ambientFloor: number;
   isVocalActive: boolean;
+  isVocalBurst: boolean;
+  sustainedIntensity: number;
   hasLiveAudioData: boolean;
 }
 
@@ -293,14 +364,44 @@ class SoundclubAudioEngine {
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
   private convolverNode: ConvolverNode | null = null;
-  private pannerNode: StereoPannerNode | null = null;
+  private originalBusGain: GainNode | null = null;
+  private spatialBusGain: GainNode | null = null;
+  private spatialWarmLowNode: BiquadFilterNode | null = null;
+  private spatialVocalAnchorFilter: BiquadFilterNode | null = null;
+  private spatialVocalAnchorGain: GainNode | null = null;
+  private spatialOrbitFilter: BiquadFilterNode | null = null;
+  private spatialOrbitDepthGain: GainNode | null = null;
+  private spatialOrbitPanner: StereoPannerNode | null = null;
+  private spatialCrossBleedGain: GainNode | null = null;
+  private spatialReverbHighCut: BiquadFilterNode | null = null;
+  private spatialConvolverNode: ConvolverNode | null = null;
+  private spatialReverbWetGain: GainNode | null = null;
+  private nightComfortFilterNode: BiquadFilterNode | null = null;
   private masterGain: GainNode | null = null;
   private analyserNode: AnalyserNode | null = null;
   private freqBuffer: Uint8Array<ArrayBuffer> | null = null;
   private timeDomainBuffer: Uint8Array<ArrayBuffer> | null = null;
+  private prevVocalBins: Float32Array | null = null;
+  private prevVocalEnergy = 0;
+  private vocalAmbientFloor = 0.06;
+  private lastVocalSampleAt = 0;
+  private cachedVocalMetrics: VocalBandMetrics = {
+    energy: 0,
+    peak: 0,
+    bassEnergy: 0,
+    vocalDelta: 0,
+    spectralFlux: 0,
+    ambientFloor: 0.06,
+    isVocalActive: false,
+    isVocalBurst: false,
+    sustainedIntensity: 0,
+    hasLiveAudioData: false,
+  };
 
   private panRafId: number | null = null;
   private panPhase = 0;
+  private lastPanPerfAt = 0;
+  private eightDFadeOutTimer: number | null = null;
   private trimMonitorRafId: number | null = null;
   private lastTrimMonitorAt = 0;
 
@@ -323,15 +424,30 @@ class SoundclubAudioEngine {
   private ytActiveToken = -1;
   private wantsPlay = false;
   private listeners = new Set<Listener>();
+  private eightDAutoDisableListeners = new Set<(message: string) => void>();
   private onEndedCallback: (() => void) | null = null;
   private manualTwsOverride: boolean | null = null;
   private hardwareTwsConnected = false;
+  private hardwareDeviceLabel = 'Speaker Perangkat';
   private isFadingOutForEnd = false;
   private transitionMode: PlaybackTransitionMode = 'manual';
   private needsFadeIn = false;
   private fadeInDurationMs = MANUAL_ATTACK_FADEIN_MS;
   private fadeInCurve: 'linear' | 'exponential' = 'exponential';
   private ytVolumeRafId: number | null = null;
+
+  // Master Volume, Sleep Fade, Night Comfort, Auto-DJ Mix & Smart Hook (Reff Only) state
+  private userMasterVolume = readStoredVolume();
+  private sleepFadeFactor = 1.0;
+  private outgoingTrackBpm: number | null = null;
+  private activeTrackBpm = 108;
+  private tempoBlendFactor = 1.0;
+  private tempoBlendRafId: number | null = null;
+  private trackLyricLines: Array<{ time: number; text: string }> = [];
+  private smartHookStartTime: number | null = null;
+  private smartHookEndTime: number | null = null;
+  private smartHookHandledForTrack = false;
+  private lastHookTickEmitAt = 0;
 
   // Smart Intro-Skip & Seamless Early Outro Crossfade state
   private lyricBounds: LyricBoundaryTimes = {};
@@ -352,9 +468,15 @@ class SoundclubAudioEngine {
     deviceStatus: {
       twsConnected: false,
       deviceLabel: 'Speaker Perangkat',
-      eightDActive: readStoredEightDEnabled(),
+      eightDActive: false,
     },
     usingFallbackSynth: false,
+    masterVolume: readStoredVolume(),
+    nightComfortActive: readStoredFlag(STORAGE_NIGHT_COMFORT_KEY, false),
+    autoSkipIntroOutro: readStoredFlag(STORAGE_AUTO_SKIP_KEY, true),
+    autoDjMixActive: false,
+    smartHookActive: false,
+    smartHookRemainingSec: null,
   };
 
   constructor() {
@@ -368,6 +490,13 @@ class SoundclubAudioEngine {
     listener({ ...this.state, deviceStatus: { ...this.state.deviceStatus } });
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  public subscribeEightDAutoDisable(cb: (message: string) => void): () => void {
+    this.eightDAutoDisableListeners.add(cb);
+    return () => {
+      this.eightDAutoDisableListeners.delete(cb);
     };
   }
 
@@ -560,6 +689,36 @@ class SoundclubAudioEngine {
     return impulse;
   }
 
+  private createWarmRoomImpulseResponse(
+    ctx: AudioContext,
+    seconds = 1.55,
+    decay = 3.1
+  ): AudioBuffer {
+    const rate = ctx.sampleRate;
+    const length = Math.floor(rate * seconds);
+    const impulse = ctx.createBuffer(2, length, rate);
+    const preDelaySamples = Math.floor(rate * 0.014);
+    for (let ch = 0; ch < 2; ch++) {
+      const channelData = impulse.getChannelData(ch);
+      let lp1 = 0;
+      let lp2 = 0;
+      for (let i = 0; i < length; i++) {
+        if (i < preDelaySamples) {
+          channelData[i] = 0;
+          continue;
+        }
+        const t = (i - preDelaySamples) / Math.max(1, length - preDelaySamples);
+        const white = Math.random() * 2 - 1;
+        lp1 = lp1 * 0.8 + white * 0.2;
+        lp2 = lp2 * 0.65 + lp1 * 0.35;
+        const attack = Math.min(1, (i - preDelaySamples) / Math.max(1, rate * 0.025));
+        const env = Math.pow(1 - t, decay) * attack;
+        channelData[i] = lp2 * env * 0.24;
+      }
+    }
+    return impulse;
+  }
+
   private connectSlotToGraph(slot: AudioChannelSlot): void {
     if (!this.ctx || !this.eqLowNode) return;
     if (slot.sourceNode && slot.gainNode) return;
@@ -626,30 +785,114 @@ class SoundclubAudioEngine {
         this.wetGain = ctx.createGain();
         this.wetGain.gain.value = 0;
 
-        this.pannerNode = ctx.createStereoPanner();
-        this.pannerNode.pan.value = 0;
+        // Parallel Original vs Psychoacoustic 8D Warm Spatial Engine buses (400ms zero-pop crossfade)
+        const initialEightD = this.state.deviceStatus.eightDActive;
+        this.originalBusGain = ctx.createGain();
+        this.originalBusGain.gain.value = initialEightD ? 0 : 1;
+
+        this.spatialBusGain = ctx.createGain();
+        this.spatialBusGain.gain.value = initialEightD ? 1 : 0;
+
+        // 8D Warm Bass Low-Shelf (+2.5 dB @ 90 Hz)
+        this.spatialWarmLowNode = ctx.createBiquadFilter();
+        this.spatialWarmLowNode.type = 'lowshelf';
+        this.spatialWarmLowNode.frequency.value = EIGHT_D_WARM_LOWSHELF_HZ;
+        this.spatialWarmLowNode.gain.value = EIGHT_D_WARM_LOWSHELF_DB;
+
+        // Center-Vocal Anchor (Dry Center Vocal Bus: gentle 1.5kHz-3kHz peaking @ 0.45 gain, centered)
+        this.spatialVocalAnchorFilter = ctx.createBiquadFilter();
+        this.spatialVocalAnchorFilter.type = 'peaking';
+        this.spatialVocalAnchorFilter.frequency.value = 2200;
+        this.spatialVocalAnchorFilter.Q.value = 0.85;
+        this.spatialVocalAnchorFilter.gain.value = 4.2;
+
+        this.spatialVocalAnchorGain = ctx.createGain();
+        this.spatialVocalAnchorGain.gain.value = EIGHT_D_VOCAL_ANCHOR_GAIN;
+
+        // Air Absorption Lowpass (14,000 Hz front <-> 5,500 Hz behind head) & Orbit Depth (-12% behind)
+        this.spatialOrbitFilter = ctx.createBiquadFilter();
+        this.spatialOrbitFilter.type = 'lowpass';
+        this.spatialOrbitFilter.frequency.value = EIGHT_D_FRONT_LP_HZ;
+        this.spatialOrbitFilter.Q.value = 0.7;
+
+        this.spatialOrbitDepthGain = ctx.createGain();
+        this.spatialOrbitDepthGain.gain.value = EIGHT_D_ORBIT_BASE_GAIN;
+
+        this.spatialOrbitPanner = ctx.createStereoPanner();
+        this.spatialOrbitPanner.pan.value = 0;
+
+        // Cross-Ear Bleed centered bed (>= 35% opposite-ear signal even at max +/-0.65 pan)
+        this.spatialCrossBleedGain = ctx.createGain();
+        this.spatialCrossBleedGain.gain.value = EIGHT_D_CROSS_BLEED_GAIN;
+
+        // Warm Acoustic Room Reverb (high-cut 4,500 Hz + smooth studio impulse + wet gain 0.18)
+        this.spatialReverbHighCut = ctx.createBiquadFilter();
+        this.spatialReverbHighCut.type = 'lowpass';
+        this.spatialReverbHighCut.frequency.value = EIGHT_D_REVERB_HIGHCUT_HZ;
+        this.spatialReverbHighCut.Q.value = 0.7;
+
+        this.spatialConvolverNode = ctx.createConvolver();
+        this.spatialConvolverNode.normalize = true;
+        this.spatialConvolverNode.buffer = this.createWarmRoomImpulseResponse(ctx, 1.55, 3.1);
+
+        this.spatialReverbWetGain = ctx.createGain();
+        this.spatialReverbWetGain.gain.value = EIGHT_D_REVERB_WET_GAIN;
+
+        this.nightComfortFilterNode = ctx.createBiquadFilter();
+        this.nightComfortFilterNode.type = 'lowpass';
+        this.nightComfortFilterNode.frequency.value = this.state.nightComfortActive ? 4800 : 20000;
+        this.nightComfortFilterNode.Q.value = 0.55;
 
         this.masterGain = ctx.createGain();
-        this.masterGain.gain.value = 0.88;
+        this.masterGain.gain.value = 0.88 * this.userMasterVolume * this.sleepFadeFactor;
 
         this.analyserNode = ctx.createAnalyser();
-        this.analyserNode.fftSize = 256;
-        this.analyserNode.smoothingTimeConstant = 0.78;
+        this.analyserNode.fftSize = 2048;
+        this.analyserNode.smoothingTimeConstant = 0.42;
         this.freqBuffer = new Uint8Array(new ArrayBuffer(this.analyserNode.frequencyBinCount));
         this.timeDomainBuffer = new Uint8Array(new ArrayBuffer(this.analyserNode.fftSize));
+        this.prevVocalBins = new Float32Array(this.analyserNode.frequencyBinCount);
 
+        // Pre-EQ chain
         this.eqLowNode.connect(this.eqClarityNode);
         this.eqClarityNode.connect(this.eqHighNode);
 
+        // Original Bus (Dry + Slowed/Effect Reverb)
         this.eqHighNode.connect(this.dryGain);
-        this.dryGain.connect(this.compressorNode);
-
+        this.dryGain.connect(this.originalBusGain);
         this.eqHighNode.connect(this.convolverNode);
         this.convolverNode.connect(this.wetGain);
-        this.wetGain.connect(this.compressorNode);
+        this.wetGain.connect(this.originalBusGain);
+        this.originalBusGain.connect(this.compressorNode);
 
-        this.compressorNode.connect(this.pannerNode);
-        this.pannerNode.connect(this.masterGain);
+        // 8D Psychoacoustic Warm Spatial Bus
+        this.eqHighNode.connect(this.spatialWarmLowNode);
+
+        // Path A: Center-Vocal Anchor (stays crystal-clear & centered)
+        this.spatialWarmLowNode.connect(this.spatialVocalAnchorFilter);
+        this.spatialVocalAnchorFilter.connect(this.spatialVocalAnchorGain);
+        this.spatialVocalAnchorGain.connect(this.spatialBusGain);
+
+        // Path B: Slow Orbiting Instruments + Front/Back Air Absorption + Cross-Ear Bleed
+        this.spatialWarmLowNode.connect(this.spatialOrbitFilter);
+        this.spatialOrbitFilter.connect(this.spatialOrbitDepthGain);
+        this.spatialOrbitDepthGain.connect(this.spatialOrbitPanner);
+        this.spatialOrbitPanner.connect(this.spatialBusGain);
+
+        this.spatialOrbitFilter.connect(this.spatialCrossBleedGain);
+        this.spatialCrossBleedGain.connect(this.spatialBusGain);
+
+        // Path C: Warm Acoustic Room Reverb (4,500 Hz high-cut, 0.18 wet)
+        this.spatialOrbitFilter.connect(this.spatialReverbHighCut);
+        this.spatialReverbHighCut.connect(this.spatialConvolverNode);
+        this.spatialConvolverNode.connect(this.spatialReverbWetGain);
+        this.spatialReverbWetGain.connect(this.spatialBusGain);
+
+        this.spatialBusGain.connect(this.compressorNode);
+
+        // Shared Smooth Limiting, Night Comfort Filter & Output Analyser
+        this.compressorNode.connect(this.nightComfortFilterNode);
+        this.nightComfortFilterNode.connect(this.masterGain);
         this.masterGain.connect(this.analyserNode);
         this.analyserNode.connect(ctx.destination);
 
@@ -672,11 +915,11 @@ class SoundclubAudioEngine {
   }
 
   private applyPlaybackRateToSlot(slot: AudioChannelSlot): void {
-    const rate = getPlaybackRateForEffect(this.state.effect);
+    const rate = getPlaybackRateForEffect(this.state.effect) * this.tempoBlendFactor;
     const preservesPitch =
       this.state.effect === 'original' || this.state.effect === 'bass_boost';
     try {
-      slot.el.playbackRate = rate;
+      slot.el.playbackRate = Math.max(0.65, Math.min(1.5, rate));
       const anyEl = slot.el as HTMLAudioElement & {
         preservesPitch?: boolean;
         mozPreservesPitch?: boolean;
@@ -934,6 +1177,36 @@ class SoundclubAudioEngine {
     }
   }
 
+  private getEffectiveBaseMasterGain(): number {
+    if (this.state.effect === 'slowed_reverb') return 0.86;
+    if (this.state.effect === 'bass_boost') return 0.82;
+    return 0.88;
+  }
+
+  private syncMasterOutputVolume(): void {
+    const combinedScale = Math.max(0, Math.min(1, this.userMasterVolume * this.sleepFadeFactor));
+    if (this.ctx && this.masterGain) {
+      try {
+        const target = this.getEffectiveBaseMasterGain() * combinedScale;
+        this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.04);
+      } catch {
+        // ignore
+      }
+    } else {
+      const slot = this.getActiveSlot();
+      if (slot) {
+        slot.el.volume = Math.max(0, Math.min(1, slot.currentGain * combinedScale));
+      }
+    }
+    if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
+      try {
+        this.ytPlayer.setVolume?.(Math.round(combinedScale * 100));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private applyEffectGraph(): void {
     this.applyPlaybackRateToElement();
     if (
@@ -951,47 +1224,58 @@ class SoundclubAudioEngine {
 
     const now = this.ctx.currentTime;
     const tau = 0.05;
+    const nightMode = this.state.nightComfortActive;
+    const volScale = Math.max(0, Math.min(1, this.userMasterVolume * this.sleepFadeFactor));
     try {
+      if (this.nightComfortFilterNode) {
+        this.nightComfortFilterNode.frequency.setTargetAtTime(nightMode ? 4800 : 20000, now, tau);
+        this.nightComfortFilterNode.Q.setTargetAtTime(nightMode ? 0.55 : 0.7, now, tau);
+      }
+
       if (this.state.effect === 'slowed_reverb') {
         this.eqLowNode.frequency.setTargetAtTime(75, now, tau);
         this.eqLowNode.gain.setTargetAtTime(2.8, now, tau);
-        this.eqClarityNode.gain.setTargetAtTime(-1.5, now, tau);
+        this.eqClarityNode.gain.setTargetAtTime(nightMode ? -2.2 : -1.5, now, tau);
         this.eqHighNode.frequency.setTargetAtTime(6200, now, tau);
         this.dryGain.gain.setTargetAtTime(0.82, now, tau);
         this.wetGain.gain.setTargetAtTime(0.36, now, tau);
-        this.compressorNode.threshold.setTargetAtTime(-14, now, tau);
-        this.compressorNode.ratio.setTargetAtTime(4, now, tau);
-        this.masterGain.gain.setTargetAtTime(0.86, now, tau);
+        this.compressorNode.threshold.setTargetAtTime(nightMode ? -22 : -14, now, tau);
+        this.compressorNode.ratio.setTargetAtTime(nightMode ? 5.5 : 4, now, tau);
+        this.compressorNode.knee.setTargetAtTime(nightMode ? 24 : 12, now, tau);
+        this.masterGain.gain.setTargetAtTime((nightMode ? 0.74 : 0.86) * volScale, now, tau);
       } else if (this.state.effect === 'sped_up') {
         this.eqLowNode.frequency.setTargetAtTime(85, now, tau);
         this.eqLowNode.gain.setTargetAtTime(3.2, now, tau);
-        this.eqClarityNode.gain.setTargetAtTime(1.2, now, tau);
+        this.eqClarityNode.gain.setTargetAtTime(nightMode ? -1.0 : 1.2, now, tau);
         this.eqHighNode.frequency.setTargetAtTime(19000, now, tau);
         this.dryGain.gain.setTargetAtTime(0.98, now, tau);
         this.wetGain.gain.setTargetAtTime(0.04, now, tau);
-        this.compressorNode.threshold.setTargetAtTime(-15, now, tau);
-        this.compressorNode.ratio.setTargetAtTime(4.5, now, tau);
-        this.masterGain.gain.setTargetAtTime(0.88, now, tau);
+        this.compressorNode.threshold.setTargetAtTime(nightMode ? -22 : -15, now, tau);
+        this.compressorNode.ratio.setTargetAtTime(nightMode ? 5.5 : 4.5, now, tau);
+        this.compressorNode.knee.setTargetAtTime(nightMode ? 24 : 12, now, tau);
+        this.masterGain.gain.setTargetAtTime((nightMode ? 0.76 : 0.88) * volScale, now, tau);
       } else if (this.state.effect === 'bass_boost') {
         this.eqLowNode.frequency.setTargetAtTime(65, now, tau);
-        this.eqLowNode.gain.setTargetAtTime(7.0, now, tau);
-        this.eqClarityNode.gain.setTargetAtTime(1.8, now, tau);
+        this.eqLowNode.gain.setTargetAtTime(nightMode ? 4.5 : 7.0, now, tau);
+        this.eqClarityNode.gain.setTargetAtTime(nightMode ? -0.5 : 1.8, now, tau);
         this.eqHighNode.frequency.setTargetAtTime(18000, now, tau);
         this.dryGain.gain.setTargetAtTime(0.98, now, tau);
         this.wetGain.gain.setTargetAtTime(0.02, now, tau);
-        this.compressorNode.threshold.setTargetAtTime(-18, now, tau);
-        this.compressorNode.ratio.setTargetAtTime(6.5, now, tau);
-        this.masterGain.gain.setTargetAtTime(0.82, now, tau);
+        this.compressorNode.threshold.setTargetAtTime(nightMode ? -24 : -18, now, tau);
+        this.compressorNode.ratio.setTargetAtTime(nightMode ? 6.5 : 6.5, now, tau);
+        this.compressorNode.knee.setTargetAtTime(nightMode ? 24 : 12, now, tau);
+        this.masterGain.gain.setTargetAtTime((nightMode ? 0.72 : 0.82) * volScale, now, tau);
       } else {
         this.eqLowNode.frequency.setTargetAtTime(75, now, tau);
         this.eqLowNode.gain.setTargetAtTime(3.5, now, tau);
-        this.eqClarityNode.gain.setTargetAtTime(2.0, now, tau);
+        this.eqClarityNode.gain.setTargetAtTime(nightMode ? -1.2 : 2.0, now, tau);
         this.eqHighNode.frequency.setTargetAtTime(19000, now, tau);
         this.dryGain.gain.setTargetAtTime(1.0, now, tau);
         this.wetGain.gain.setTargetAtTime(0, now, tau);
-        this.compressorNode.threshold.setTargetAtTime(-14, now, tau);
-        this.compressorNode.ratio.setTargetAtTime(4, now, tau);
-        this.masterGain.gain.setTargetAtTime(0.88, now, tau);
+        this.compressorNode.threshold.setTargetAtTime(nightMode ? -22 : -14, now, tau);
+        this.compressorNode.ratio.setTargetAtTime(nightMode ? 5.5 : 4, now, tau);
+        this.compressorNode.knee.setTargetAtTime(nightMode ? 24 : 12, now, tau);
+        this.masterGain.gain.setTargetAtTime((nightMode ? 0.76 : 0.88) * volScale, now, tau);
       }
     } catch {
       // ignore
@@ -1022,6 +1306,27 @@ class SoundclubAudioEngine {
     return [];
   }
 
+  private resetVocalOnsetMetrics(): void {
+    this.prevVocalEnergy = 0;
+    this.vocalAmbientFloor = 0.06;
+    this.lastVocalSampleAt = 0;
+    if (this.prevVocalBins) {
+      this.prevVocalBins.fill(0);
+    }
+    this.cachedVocalMetrics = {
+      energy: 0,
+      peak: 0,
+      bassEnergy: 0,
+      vocalDelta: 0,
+      spectralFlux: 0,
+      ambientFloor: 0.06,
+      isVocalActive: false,
+      isVocalBurst: false,
+      sustainedIntensity: 0,
+      hasLiveAudioData: false,
+    };
+  }
+
   public getVocalBandMetrics(): VocalBandMetrics {
     if (
       this.activeBackend !== 'html_audio' ||
@@ -1035,21 +1340,25 @@ class SoundclubAudioEngine {
         energy: 0,
         peak: 0,
         bassEnergy: 0,
+        vocalDelta: 0,
+        spectralFlux: 0,
+        ambientFloor: this.vocalAmbientFloor,
         isVocalActive: false,
+        isVocalBurst: false,
+        sustainedIntensity: 0,
         hasLiveAudioData: false,
       };
+    }
+
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (this.lastVocalSampleAt > 0 && nowMs - this.lastVocalSampleAt < 8) {
+      return this.cachedVocalMetrics;
     }
 
     this.analyserNode.getByteFrequencyData(this.freqBuffer);
     const binCount = this.freqBuffer.length;
     if (binCount === 0) {
-      return {
-        energy: 0,
-        peak: 0,
-        bassEnergy: 0,
-        isVocalActive: false,
-        hasLiveAudioData: false,
-      };
+      return this.cachedVocalMetrics;
     }
 
     const nyquist = (this.ctx.sampleRate || 48000) / 2;
@@ -1063,43 +1372,82 @@ class SoundclubAudioEngine {
     }
     const bassEnergy = bassEnd >= bassStart ? bassSum / (bassEnd - bassStart + 1) : 0;
 
+    // Human vocal formant & fundamental band: 300 Hz - 3,400 Hz
     const startBin = Math.max(1, Math.floor(300 / hzPerBin));
     const endBin = Math.min(binCount - 1, Math.ceil(3400 / hzPerBin));
     if (endBin < startBin) {
-      return {
-        energy: 0,
-        peak: 0,
-        bassEnergy,
-        isVocalActive: false,
-        hasLiveAudioData: false,
-      };
+      return this.cachedVocalMetrics;
+    }
+
+    if (!this.prevVocalBins || this.prevVocalBins.length !== binCount) {
+      this.prevVocalBins = new Float32Array(binCount);
     }
 
     let sum = 0;
     let peak = 0;
+    let positiveFluxSum = 0;
+    const vocalBinSpan = endBin - startBin + 1;
+
     for (let i = startBin; i <= endBin; i++) {
       const val = this.freqBuffer[i] / 255;
       sum += val;
       if (val > peak) peak = val;
+      const diff = val - this.prevVocalBins[i];
+      if (diff > 0) {
+        positiveFluxSum += diff;
+      }
+      this.prevVocalBins[i] = val;
     }
-    const energy = Math.max(0, Math.min(1, sum / (endBin - startBin + 1)));
+
+    const energy = Math.max(0, Math.min(1, sum / vocalBinSpan));
+    const spectralFlux = Math.max(0, Math.min(1, (positiveFluxSum / vocalBinSpan) * 4.5));
+    const vocalDelta = energy - this.prevVocalEnergy;
+    this.prevVocalEnergy = energy;
 
     let fullSpectrumSum = 0;
-    for (let i = 0; i < binCount; i++) {
+    // Sample every 2nd bin across full spectrum for ultra-fast silence detection
+    for (let i = 0; i < binCount; i += 2) {
       fullSpectrumSum += this.freqBuffer[i];
     }
     const hasLiveAudioData = fullSpectrumSum > 8;
+
+    if (hasLiveAudioData) {
+      // Adaptive ambient noise floor: drops quickly during breaths, rises slowly during beds
+      const floorRate = energy < this.vocalAmbientFloor ? 0.08 : 0.015;
+      this.vocalAmbientFloor += (energy - this.vocalAmbientFloor) * floorRate;
+      this.vocalAmbientFloor = Math.max(0.035, Math.min(0.45, this.vocalAmbientFloor));
+    }
+
+    const activeGateThreshold = Math.max(0.065, this.vocalAmbientFloor * 1.16);
     const isVocalActive =
       hasLiveAudioData &&
-      ((energy >= 0.085 && energy >= bassEnergy * 0.28) || peak >= 0.25);
+      ((energy >= activeGateThreshold && energy >= bassEnergy * 0.24) || peak >= 0.24);
 
-    return {
+    const isVocalBurst =
+      hasLiveAudioData &&
+      (vocalDelta >= 0.022 || spectralFlux >= 0.085) &&
+      energy >= this.vocalAmbientFloor * 0.95;
+
+    const sustainedIntensity =
+      isVocalActive && !isVocalBurst && Math.abs(vocalDelta) < 0.025
+        ? Math.max(0, Math.min(1, (energy - this.vocalAmbientFloor) * 2.4))
+        : 0;
+
+    this.lastVocalSampleAt = nowMs;
+    this.cachedVocalMetrics = {
       energy,
       peak,
       bassEnergy,
+      vocalDelta,
+      spectralFlux,
+      ambientFloor: this.vocalAmbientFloor,
       isVocalActive,
+      isVocalBurst,
+      sustainedIntensity,
       hasLiveAudioData,
     };
+
+    return this.cachedVocalMetrics;
   }
 
   public getVocalBandEnergy(): number {
@@ -1167,13 +1515,20 @@ class SoundclubAudioEngine {
 
   private resetIntroOutroTrimState(): void {
     this.stopTrimAndOutroMonitor();
+    this.resetVocalOnsetMetrics();
     this.lyricBounds = {};
+    this.trackLyricLines = [];
     this.introTrimApplied = false;
     this.introMusicDetected = false;
     this.userSeekedManually = false;
     this.introSilenceMs = 0;
     this.lastIntroSeekAt = 0;
     this.outroSilenceMs = 0;
+    this.smartHookStartTime = null;
+    this.smartHookEndTime = null;
+    this.smartHookHandledForTrack = false;
+    this.lastHookTickEmitAt = 0;
+    this.state.smartHookRemainingSec = null;
     this.hasObservedWebAudioSignal = false;
     this.lastTrimMonitorAt = 0;
   }
@@ -1185,8 +1540,63 @@ class SoundclubAudioEngine {
     this.onEndedCallback?.();
   }
 
+  private tryApplySmartHookForActiveTrack(): boolean {
+    if (!this.state.smartHookActive || this.smartHookHandledForTrack || this.userSeekedManually) {
+      return false;
+    }
+
+    if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
+      try {
+        const dur = this.ytPlayer.getDuration() || this.state.duration;
+        const win = computeSmartHookWindow(dur, this.trackLyricLines);
+        this.smartHookStartTime = win.startTime;
+        this.smartHookEndTime = win.endTime;
+        this.smartHookHandledForTrack = true;
+        const cur = this.ytPlayer.getCurrentTime();
+        if (Math.abs(cur - win.startTime) > 1.2) {
+          this.ytPlayer.seekTo(win.startTime, true);
+          this.state.currentTime = win.startTime;
+        }
+        this.state.smartHookRemainingSec = Math.ceil(Math.max(0, win.endTime - win.startTime));
+        this.emit();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    const slot = this.getActiveSlot();
+    if (!slot || !slot.el.getAttribute('src') || slot.el.readyState < 1) return false;
+    const dur =
+      Number.isFinite(slot.el.duration) && slot.el.duration > 0
+        ? slot.el.duration
+        : this.state.duration;
+    const win = computeSmartHookWindow(dur, this.trackLyricLines);
+    this.smartHookStartTime = win.startTime;
+    this.smartHookEndTime = win.endTime;
+    this.smartHookHandledForTrack = true;
+    try {
+      if (Math.abs((slot.el.currentTime || 0) - win.startTime) > 1.2) {
+        slot.el.currentTime = win.startTime;
+        this.state.currentTime = win.startTime;
+      }
+      this.state.smartHookRemainingSec = Math.ceil(
+        Math.max(0, win.endTime - (slot.el.currentTime || win.startTime))
+      );
+      this.emit();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private tryApplyLrcIntroSkipForActiveTrack(): void {
-    if (this.introTrimApplied || this.userSeekedManually) return;
+    if (this.state.smartHookActive) {
+      if (this.tryApplySmartHookForActiveTrack()) {
+        return;
+      }
+    }
+    if (!this.state.autoSkipIntroOutro || this.introTrimApplied || this.userSeekedManually) return;
     const firstLyricTime = this.lyricBounds.firstLyricTime;
     if (typeof firstLyricTime !== 'number') return;
 
@@ -1238,11 +1648,15 @@ class SoundclubAudioEngine {
   public setTrackLyricBounds(
     trackId: string,
     bounds: LyricBoundaryTimes,
-    expectedToken?: number
+    expectedToken?: number,
+    lyricLines?: Array<{ time: number; text: string }>
   ): void {
     if (this.loadedTrackId !== trackId) return;
     if (typeof expectedToken === 'number' && expectedToken !== this.activePlaybackToken) return;
     this.lyricBounds = { ...bounds };
+    if (lyricLines && lyricLines.length > 0) {
+      this.trackLyricLines = lyricLines;
+    }
     this.tryApplyLrcIntroSkipForActiveTrack();
   }
 
@@ -1288,12 +1702,40 @@ class SoundclubAudioEngine {
         Number.isFinite(slot.el.duration) && slot.el.duration > 0
           ? slot.el.duration
           : this.state.duration;
+
+      // Smart Hook Mode ("Putar Reff Saja"): 35-second climax window then smooth crossfade to next song's Reff
+      if (this.state.smartHookActive) {
+        if (!this.smartHookHandledForTrack && !this.userSeekedManually) {
+          this.tryApplySmartHookForActiveTrack();
+        }
+        if (typeof this.smartHookEndTime === 'number') {
+          const remaining = Math.max(0, this.smartHookEndTime - cur);
+          const ceilRem = Math.ceil(remaining);
+          if (
+            ceilRem !== this.state.smartHookRemainingSec &&
+            now - this.lastHookTickEmitAt >= 200
+          ) {
+            this.lastHookTickEmitAt = now;
+            this.state.smartHookRemainingSec = ceilRem;
+            this.emit();
+          }
+          if (cur >= this.smartHookEndTime) {
+            this.state.smartHookRemainingSec = 0;
+            this.crossfadeToNextTrack();
+            return;
+          }
+        }
+        this.trimMonitorRafId = requestAnimationFrame(step);
+        return;
+      }
+
       const rms = this.getRmsAmplitude();
       const hasSignal = this.hasSignalObservationForSlot(slot);
 
       // Layer 2: Real-Time Intro Spectral Scan in first 10s when lyrics unavailable (+1.5s steps past low noise/rain)
       const hasLyricsIntroBound = typeof this.lyricBounds.firstLyricTime === 'number';
       if (
+        this.state.autoSkipIntroOutro &&
         !hasLyricsIntroBound &&
         !this.introTrimApplied &&
         !this.introMusicDetected &&
@@ -1327,21 +1769,27 @@ class SoundclubAudioEngine {
         }
       }
 
-      // Layer 3: Real-Time Early Outro Crossfade (RMS < 0.018 for 1.2s at >=75% or lastLyric+3s, or <=3.0s remaining)
-      const outroDecision = evaluateOutroCrossfadeTrigger({
-        currentTime: cur,
-        duration: dur,
-        lastLyricTime: this.lyricBounds.lastLyricTime,
-        rms,
-        hasSignalObservation: hasSignal,
-        outroSilenceMs: this.outroSilenceMs,
-        dtMs,
-        alreadyTriggered: this.isFadingOutForEnd,
-      });
-      this.outroSilenceMs = outroDecision.nextSilenceMs;
-      if (outroDecision.shouldTrigger) {
-        this.crossfadeToNextTrack();
-        return;
+      // Layer 3: Real-Time Early Outro Crossfade (when autoSkipIntroOutro ON or Auto-DJ Mix ON)
+      if (this.state.autoSkipIntroOutro || this.state.autoDjMixActive) {
+        const outroDecision = evaluateOutroCrossfadeTrigger({
+          currentTime: cur,
+          duration: dur,
+          lastLyricTime: this.lyricBounds.lastLyricTime,
+          rms,
+          hasSignalObservation: hasSignal,
+          outroSilenceMs: this.outroSilenceMs,
+          dtMs,
+          alreadyTriggered: this.isFadingOutForEnd,
+        });
+        this.outroSilenceMs = outroDecision.nextSilenceMs;
+        const allowTrigger =
+          outroDecision.shouldTrigger &&
+          (this.state.autoSkipIntroOutro ||
+            (this.state.autoDjMixActive && outroDecision.reason === 'remaining_time'));
+        if (allowTrigger) {
+          this.crossfadeToNextTrack();
+          return;
+        }
       }
 
       this.trimMonitorRafId = requestAnimationFrame(step);
@@ -1357,6 +1805,13 @@ class SoundclubAudioEngine {
     return slot.el;
   }
 
+  public getHardwareOutputLatency(): number {
+    const ctxWithLatency = this.ctx as (AudioContext & { outputLatency?: number }) | null;
+    if (!ctxWithLatency) return 0;
+    const rawLatency = ctxWithLatency.outputLatency || ctxWithLatency.baseLatency || 0;
+    return Math.max(0, Math.min(0.6, Number.isFinite(rawLatency) ? rawLatency : 0));
+  }
+
   public getLiveLyricsClock(): {
     time: number;
     playbackRate: number;
@@ -1365,13 +1820,7 @@ class SoundclubAudioEngine {
     outputLatency: number;
   } {
     const rate = getPlaybackRateForEffect(this.state.effect);
-    const ctxWithLatency = this.ctx as (AudioContext & { outputLatency?: number }) | null;
-    const rawLatency = ctxWithLatency
-      ? typeof ctxWithLatency.outputLatency === 'number' && ctxWithLatency.outputLatency > 0
-        ? ctxWithLatency.outputLatency
-        : ctxWithLatency.baseLatency || 0
-      : 0;
-    const outputLatency = Math.max(0, Math.min(0.35, Number.isFinite(rawLatency) ? rawLatency : 0));
+    const outputLatency = this.getHardwareOutputLatency();
 
     if (this.activeBackend === 'html_audio') {
       const slot = this.channels[this.activeChannelId];
@@ -1420,39 +1869,111 @@ class SoundclubAudioEngine {
     };
   }
 
-  private update8DLoop(): void {
-    if (this.panRafId !== null) {
-      cancelAnimationFrame(this.panRafId);
-      this.panRafId = null;
-    }
+  private crossfadeSpatialBypass(enabled: boolean, fadeSec = EIGHT_D_BYPASS_FADE_SEC): void {
+    if (!this.ctx || !this.originalBusGain || !this.spatialBusGain) return;
+    try {
+      const now = this.ctx.currentTime;
+      const targetOriginal = enabled ? 0 : 1;
+      const targetSpatial = enabled ? 1 : 0;
 
-    if (!this.state.deviceStatus.eightDActive) {
-      this.panPhase = 0;
-      if (this.pannerNode && this.ctx) {
-        try {
-          const now = this.ctx.currentTime;
-          this.pannerNode.pan.cancelScheduledValues(now);
-          this.pannerNode.pan.setValueAtTime(this.pannerNode.pan.value, now);
-          this.pannerNode.pan.linearRampToValueAtTime(0, now + 0.08);
-        } catch {
-          // ignore
-        }
+      const origParam = this.originalBusGain.gain;
+      origParam.cancelScheduledValues(now);
+      origParam.setValueAtTime(origParam.value, now);
+      origParam.linearRampToValueAtTime(targetOriginal, now + fadeSec);
+
+      const spatialParam = this.spatialBusGain.gain;
+      spatialParam.cancelScheduledValues(now);
+      spatialParam.setValueAtTime(spatialParam.value, now);
+      spatialParam.linearRampToValueAtTime(targetSpatial, now + fadeSec);
+    } catch {
+      // ignore Web Audio automation edge errors
+    }
+  }
+
+  private parkSpatialOrbitCenter(): void {
+    this.panPhase = 0;
+    this.lastPanPerfAt = 0;
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    try {
+      if (this.spatialOrbitPanner) {
+        this.spatialOrbitPanner.pan.cancelScheduledValues(now);
+        this.spatialOrbitPanner.pan.setValueAtTime(0, now);
+      }
+      if (this.spatialOrbitFilter) {
+        this.spatialOrbitFilter.frequency.setTargetAtTime(EIGHT_D_FRONT_LP_HZ, now, 0.05);
+      }
+      if (this.spatialOrbitDepthGain) {
+        this.spatialOrbitDepthGain.gain.setTargetAtTime(EIGHT_D_ORBIT_BASE_GAIN, now, 0.05);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private update8DLoop(): void {
+    if (typeof window === 'undefined' || typeof requestAnimationFrame === 'undefined') {
+      if (!this.state.deviceStatus.eightDActive) {
+        this.parkSpatialOrbitCenter();
       }
       return;
     }
 
-    const tick = () => {
-      if (!this.state.deviceStatus.eightDActive) return;
+    if (this.eightDFadeOutTimer !== null) {
+      window.clearTimeout(this.eightDFadeOutTimer);
+      this.eightDFadeOutTimer = null;
+    }
+
+    if (!this.state.deviceStatus.eightDActive) {
+      // Keep spatial nodes running gently during the 400ms zero-pop fade-out, then stop rAF & park at center
+      this.eightDFadeOutTimer = window.setTimeout(() => {
+        this.eightDFadeOutTimer = null;
+        if (this.state.deviceStatus.eightDActive) return;
+        if (this.panRafId !== null) {
+          cancelAnimationFrame(this.panRafId);
+          this.panRafId = null;
+        }
+        this.parkSpatialOrbitCenter();
+      }, Math.round(EIGHT_D_BYPASS_FADE_SEC * 1000) + 40);
+      return;
+    }
+
+    if (this.panRafId !== null) {
+      return;
+    }
+
+    this.lastPanPerfAt = performance.now();
+
+    const tick = (nowMs: number) => {
+      if (!this.state.deviceStatus.eightDActive && this.eightDFadeOutTimer === null) {
+        this.panRafId = null;
+        return;
+      }
+
+      const dtSec =
+        this.lastPanPerfAt > 0
+          ? Math.min(0.1, Math.max(0.001, (nowMs - this.lastPanPerfAt) / 1000))
+          : 0.016;
+      this.lastPanPerfAt = nowMs;
+
       if (
         this.activeBackend === 'html_audio' &&
         this.state.isPlaying &&
-        this.pannerNode &&
+        this.spatialOrbitPanner &&
         this.ctx
       ) {
-        this.panPhase += 0.018;
-        const pan = Math.sin(this.panPhase) * 0.72;
+        this.panPhase =
+          (this.panPhase + 2 * Math.PI * EIGHT_D_ORBIT_HZ * dtSec) % (Math.PI * 2);
+        const orbit = computeSpatial8DOrbitState(this.panPhase);
+        const now = this.ctx.currentTime;
         try {
-          this.pannerNode.pan.setValueAtTime(pan, this.ctx.currentTime);
+          this.spatialOrbitPanner.pan.setValueAtTime(orbit.pan, now);
+          if (this.spatialOrbitFilter) {
+            this.spatialOrbitFilter.frequency.setValueAtTime(orbit.airLowpassHz, now);
+          }
+          if (this.spatialOrbitDepthGain) {
+            this.spatialOrbitDepthGain.gain.setValueAtTime(orbit.orbitGain, now);
+          }
         } catch {
           // ignore
         }
@@ -1974,6 +2495,44 @@ class SoundclubAudioEngine {
     this.emit();
   }
 
+  private startAutoDjTempoMatchGlide(
+    outgoingBpm: number,
+    incomingBpm: number,
+    glideDurationMs = AUTO_DJ_MIX_CROSSFADE_MS
+  ): void {
+    if (this.tempoBlendRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(this.tempoBlendRafId);
+      this.tempoBlendRafId = null;
+    }
+    const startRate = computeTempoMatchPlaybackRate(outgoingBpm, incomingBpm);
+    if (Math.abs(startRate - 1) < 0.004 || typeof performance === 'undefined') {
+      this.tempoBlendFactor = 1.0;
+      return;
+    }
+    this.tempoBlendFactor = startRate;
+    this.applyPlaybackRateToElement();
+
+    const startPerf = performance.now();
+    const glide = (now: number) => {
+      const progress = Math.min(1, (now - startPerf) / Math.max(500, glideDurationMs));
+      const eased = 1 - Math.pow(1 - progress, 2);
+      this.tempoBlendFactor = startRate + (1.0 - startRate) * eased;
+      this.applyPlaybackRateToElement();
+      if (progress < 1) {
+        this.tempoBlendRafId = requestAnimationFrame(glide);
+      } else {
+        this.tempoBlendFactor = 1.0;
+        this.tempoBlendRafId = null;
+        this.applyPlaybackRateToElement();
+      }
+    };
+    if (typeof requestAnimationFrame !== 'undefined') {
+      this.tempoBlendRafId = requestAnimationFrame(glide);
+    } else {
+      this.tempoBlendFactor = 1.0;
+    }
+  }
+
   public prepareUiForPendingTrack(
     track: Track,
     token: number,
@@ -1981,6 +2540,8 @@ class SoundclubAudioEngine {
   ): void {
     this.ensureAudioContext();
     this.stopAllChannelsWithMicroFade(token);
+    this.tempoBlendFactor = 1.0;
+    this.activeTrackBpm = estimateTrackBpm(track);
     if (effectOverride) {
       this.state.effect = effectOverride;
       this.applyEffectGraph();
@@ -2006,6 +2567,8 @@ class SoundclubAudioEngine {
     this.ensureAudioContext();
     this.activePlaybackToken = token;
     this.ytActiveToken = -1;
+    this.outgoingTrackBpm = this.activeTrackBpm;
+    this.activeTrackBpm = estimateTrackBpm(track);
 
     if (this.ytStopCleanupTimer !== null) {
       window.clearTimeout(this.ytStopCleanupTimer);
@@ -2037,11 +2600,18 @@ class SoundclubAudioEngine {
       this.applyEffectGraph();
     }
 
+    const mixMs = this.state.autoDjMixActive ? AUTO_DJ_MIX_CROSSFADE_MS : AUTO_CROSSFADE_MS;
+    if (this.state.autoDjMixActive && this.outgoingTrackBpm) {
+      this.startAutoDjTempoMatchGlide(this.outgoingTrackBpm, this.activeTrackBpm, mixMs);
+    } else {
+      this.tempoBlendFactor = 1.0;
+    }
+
     this.loadedTrackId = track.id;
     this.wantsPlay = true;
     this.transitionMode = 'auto_crossfade';
     this.needsFadeIn = true;
-    this.fadeInDurationMs = AUTO_CROSSFADE_MS;
+    this.fadeInDurationMs = mixMs;
     this.fadeInCurve = 'exponential';
     this.isFadingOutForEnd = false;
     this.resetIntroOutroTrimState();
@@ -2374,10 +2944,169 @@ class SoundclubAudioEngine {
     }
   }
 
+  public pausePlayback(): void {
+    this.wantsPlay = false;
+    if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
+      try {
+        this.ytPlayer.pauseVideo();
+      } catch {
+        // ignore
+      }
+    }
+    const slot = this.getActiveSlot();
+    if (slot && !slot.el.paused) {
+      try {
+        slot.el.pause();
+      } catch {
+        // ignore
+      }
+    }
+    this.state.isPlaying = false;
+    this.emit();
+  }
+
+  public restartCurrentTrack(): void {
+    this.isFadingOutForEnd = false;
+    this.outroSilenceMs = 0;
+    this.userSeekedManually = false;
+    this.smartHookHandledForTrack = false;
+    this.seekTo(0);
+    if (this.state.smartHookActive) {
+      this.tryApplySmartHookForActiveTrack();
+    }
+    this.resumeActiveSource();
+    this.startTrimAndOutroMonitor();
+  }
+
+  public setMasterVolume(volume: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+    this.userMasterVolume = clamped;
+    this.state.masterVolume = clamped;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_VOLUME_KEY, String(clamped));
+      }
+    } catch {
+      // ignore
+    }
+    this.syncMasterOutputVolume();
+    this.emit();
+  }
+
+  public setSleepFadeFactor(factor: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(factor) ? factor : 1));
+    this.sleepFadeFactor = clamped;
+    this.syncMasterOutputVolume();
+  }
+
+  public setNightComfortMode(enabled: boolean): void {
+    this.ensureAudioContext();
+    this.state.nightComfortActive = enabled;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_NIGHT_COMFORT_KEY, String(enabled));
+      }
+    } catch {
+      // ignore
+    }
+    this.applyEffectGraph();
+    this.emit();
+  }
+
+  public setAutoSkipIntroOutroEnabled(enabled: boolean): void {
+    this.state.autoSkipIntroOutro = enabled;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_AUTO_SKIP_KEY, String(enabled));
+      }
+    } catch {
+      // ignore
+    }
+    this.emit();
+  }
+
+  public setAutoDjMixEnabled(enabled: boolean): void {
+    this.state.autoDjMixActive = enabled;
+    if (!enabled) {
+      this.tempoBlendFactor = 1.0;
+      this.applyPlaybackRateToElement();
+    }
+    this.emit();
+  }
+
+  public setSmartHookEnabled(enabled: boolean): void {
+    this.state.smartHookActive = enabled;
+    this.smartHookHandledForTrack = false;
+    if (enabled) {
+      this.userSeekedManually = false;
+      this.tryApplySmartHookForActiveTrack();
+      this.startTrimAndOutroMonitor();
+    } else {
+      this.smartHookStartTime = null;
+      this.smartHookEndTime = null;
+      this.state.smartHookRemainingSec = null;
+    }
+    this.emit();
+  }
+
   public setEffect(effect: SoundEffectMode): void {
     this.state.effect = effect;
     this.applyEffectGraph();
     this.emit();
+  }
+
+  private applyEffectiveDeviceStatus(effectiveConnected: boolean, label: string): void {
+    const wasEightDActive = this.state.deviceStatus.eightDActive;
+    const shouldAutoDisable = !effectiveConnected && wasEightDActive;
+    const nextEightDActive = effectiveConnected ? wasEightDActive : false;
+
+    if (shouldAutoDisable) {
+      try {
+        localStorage.setItem(STORAGE_8D_KEY, 'false');
+      } catch {
+        // ignore storage errors
+      }
+      this.crossfadeSpatialBypass(false, EIGHT_D_BYPASS_FADE_SEC);
+    }
+
+    this.state.deviceStatus = {
+      twsConnected: effectiveConnected,
+      deviceLabel: label,
+      eightDActive: nextEightDActive,
+    };
+
+    this.update8DLoop();
+    this.emit();
+
+    if (shouldAutoDisable) {
+      const msg = 'TWS terputus · Mode 8D dinonaktifkan';
+      this.eightDAutoDisableListeners.forEach((cb) => cb(msg));
+    }
+  }
+
+  public syncDetectedAudioDevice(detected: DetectedAudioOutputState): void {
+    if (detected.isHeadsetConnected !== this.hardwareTwsConnected) {
+      this.hardwareTwsConnected = detected.isHeadsetConnected;
+      this.manualTwsOverride = null;
+    }
+    this.hardwareDeviceLabel = detected.deviceLabel;
+
+    const effectiveConnected =
+      this.manualTwsOverride !== null ? this.manualTwsOverride : detected.isHeadsetConnected;
+    const label = effectiveConnected
+      ? detected.isHeadsetConnected
+        ? detected.deviceLabel
+        : 'TWS Bluetooth'
+      : 'Speaker Perangkat';
+
+    if (
+      this.state.deviceStatus.twsConnected === effectiveConnected &&
+      this.state.deviceStatus.deviceLabel === label &&
+      (!this.state.deviceStatus.eightDActive || effectiveConnected)
+    ) {
+      return;
+    }
+    this.applyEffectiveDeviceStatus(effectiveConnected, label);
   }
 
   private setupDeviceDetection(): void {
@@ -2385,36 +3114,8 @@ class SoundclubAudioEngine {
       try {
         if (!navigator.mediaDevices?.enumerateDevices) return;
         const devices = await navigator.mediaDevices.enumerateDevices();
-        const outputDevices = devices.filter((d) => d.kind === 'audiooutput');
-        const inputDevices = devices.filter((d) => d.kind === 'audioinput');
-
-        const headsetOutput = outputDevices.find((d) => isHeadsetDeviceLabel(d.label));
-        const headsetInput = !headsetOutput
-          ? inputDevices.find((d) => isHeadsetDeviceLabel(d.label))
-          : undefined;
-        const headset = headsetOutput || headsetInput;
-        const detected = Boolean(headset);
-
-        if (detected !== this.hardwareTwsConnected) {
-          this.hardwareTwsConnected = detected;
-          this.manualTwsOverride = null;
-        }
-
-        const effectiveConnected =
-          this.manualTwsOverride !== null ? this.manualTwsOverride : detected;
-        const label = effectiveConnected
-          ? headset?.label
-            ? formatAudioDeviceLabel(headset.label)
-            : 'TWS Bluetooth'
-          : 'Speaker Perangkat';
-
-        this.state.deviceStatus = {
-          twsConnected: effectiveConnected,
-          deviceLabel: label,
-          eightDActive: this.state.deviceStatus.eightDActive,
-        };
-        this.update8DLoop();
-        this.emit();
+        const detected = detectAudioOutputFromDevices(devices);
+        this.syncDetectedAudioDevice(detected);
       } catch {
         // ignore permission/device errors safely
       }
@@ -2432,7 +3133,14 @@ class SoundclubAudioEngine {
     });
   }
 
-  public setEightDEnabled(enabled: boolean): void {
+  public setEightDEnabled(enabled: boolean): boolean {
+    if (enabled && !this.state.deviceStatus.twsConnected) {
+      if (this.state.deviceStatus.eightDActive) {
+        this.applyEffectiveDeviceStatus(false, this.state.deviceStatus.deviceLabel);
+      }
+      return false;
+    }
+
     this.ensureAudioContext();
     try {
       localStorage.setItem(STORAGE_8D_KEY, String(enabled));
@@ -2443,22 +3151,36 @@ class SoundclubAudioEngine {
       ...this.state.deviceStatus,
       eightDActive: enabled,
     };
+    this.crossfadeSpatialBypass(enabled, EIGHT_D_BYPASS_FADE_SEC);
     this.update8DLoop();
     this.emit();
+    return true;
   }
 
-  public toggleEightD(): void {
-    this.setEightDEnabled(!this.state.deviceStatus.eightDActive);
+  public toggleEightD(): { toggled: boolean; active: boolean; blockedByNoTws: boolean } {
+    if (!this.state.deviceStatus.twsConnected) {
+      if (this.state.deviceStatus.eightDActive) {
+        this.setEightDEnabled(false);
+      }
+      return { toggled: false, active: false, blockedByNoTws: true };
+    }
+    const next = !this.state.deviceStatus.eightDActive;
+    const ok = this.setEightDEnabled(next);
+    return {
+      toggled: ok,
+      active: this.state.deviceStatus.eightDActive,
+      blockedByNoTws: !ok,
+    };
   }
 
   public simulateTwsConnection(connected: boolean): void {
     this.manualTwsOverride = connected;
-    this.state.deviceStatus = {
-      ...this.state.deviceStatus,
-      twsConnected: connected,
-      deviceLabel: connected ? 'TWS Bluetooth' : 'Speaker Perangkat',
-    };
-    this.emit();
+    const label = connected
+      ? this.hardwareTwsConnected
+        ? this.hardwareDeviceLabel
+        : 'TWS Bluetooth'
+      : 'Speaker Perangkat';
+    this.applyEffectiveDeviceStatus(connected, label);
   }
 }
 

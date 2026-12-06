@@ -50,6 +50,26 @@ const INDONESIAN_ARTISTS_AND_HINTS = [
   'happy asmara',
   'gildcoustic',
   'omwawes',
+  'jason ranti',
+  '.feast',
+  'feast',
+  'nadin amizah',
+  'payung teduh',
+  'efek rumah kaca',
+  'danilla',
+  'fiersa besari',
+  'kunto aji',
+  'pamungkas',
+  'barasuara',
+  'febby putri',
+  'soegi bornean',
+  'fabio asher',
+  'virgoun',
+  'budi doremi',
+  'andmesh',
+  'raisa',
+  'afgan',
+  'yura yunita',
   'indonesian',
   'indonesia',
   'indo',
@@ -66,6 +86,53 @@ const INDONESIAN_ARTISTS_AND_HINTS = [
   'lantas',
 ];
 
+export type TrackSubVibe =
+  | 'indie_folk_id'
+  | 'pop_galau_id'
+  | 'koplo_jawa'
+  | 'hiphop_viral_id'
+  | 'nostalgia_id'
+  | 'dj_remix'
+  | 'kpop_asia'
+  | 'indie_global'
+  | 'pop_global';
+
+const SUB_VIBE_RELATED_ARTISTS: Record<TrackSubVibe, string[]> = {
+  indie_folk_id: [
+    'Hindia',
+    'Fourtwnty',
+    'Jason Ranti',
+    'Nadin Amizah',
+    'Payung Teduh',
+    'Efek Rumah Kaca',
+    'Kunto Aji',
+    'Fiersa Besari',
+  ],
+  pop_galau_id: [
+    'Tulus',
+    'Raim Laode',
+    'Bernadya',
+    'Juicy Luicy',
+    'Mahalini',
+    'Sal Priadi',
+    'Fabio Asher',
+    'Tiara Andini',
+  ],
+  koplo_jawa: [
+    'Denny Caknan',
+    'Happy Asmara',
+    'Guyon Waton',
+    'GildCoustic',
+    'Ndarboy Genk',
+  ],
+  hiphop_viral_id: ['Tenxi', 'Naykilla', 'Jemsii', 'Ramengvrl', 'Basboi'],
+  nostalgia_id: ['Sheila On 7', 'Dewa 19', 'Peterpan', 'NOAH', 'Chrisye'],
+  dj_remix: ['DJ Remix Viral Indonesia', 'Jedag Jedug Terbaru', 'Breakbeat Indo'],
+  kpop_asia: ['Jung Kook', 'ROSÉ', 'BLACKPINK', 'NewJeans', 'BTS'],
+  indie_global: ['Coldplay', 'yung kai', 'Joji', 'Mitski', 'Cigarettes After Sex'],
+  pop_global: ['Billie Eilish', 'Sabrina Carpenter', 'Bruno Mars', 'Ed Sheeran', 'SZA'],
+};
+
 export function splitCleanArtists(artistRaw: string): string[] {
   return artistRaw
     .split(/,|&|\/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b/gi)
@@ -79,6 +146,106 @@ export function inferTrackRegion(track: Track): TrackRegion {
     return 'id';
   }
   return 'global';
+}
+
+export function inferTrackSubVibe(track: Track): TrackSubVibe {
+  const combined = `${track.title} ${track.artist} ${track.genre || ''} ${track.mood || ''}`.toLowerCase();
+
+  if (
+    /\b(dj|remix|jedag|funkot|bass boost|breakbeat)\b/.test(combined)
+  ) {
+    return 'dj_remix';
+  }
+
+  if (
+    /\b(denny caknan|happy asmara|guyon waton|gildcoustic|ndarboy|omwawes|masdddho|koplo|campursari)\b/.test(
+      combined
+    )
+  ) {
+    return 'koplo_jawa';
+  }
+
+  if (
+    /\b(jason ranti|hindia|fourtwnty|\.feast|feast|nadin amizah|payung teduh|bandaneira|efek rumah kaca|dialog dini hari|danilla|nosstress|senar senja|fiersa besari|kunto aji|barasuara|febby putri|soegi bornean|stars and rabbit|folk|indie folk)\b/.test(
+      combined
+    )
+  ) {
+    return 'indie_folk_id';
+  }
+
+  if (
+    /\b(tenxi|naykilla|jemsii|ramengvrl|tuan tigabelas|laze|basboi|hip-hop|rap)\b/.test(
+      combined
+    ) &&
+    inferTrackRegion(track) === 'id'
+  ) {
+    return 'hiphop_viral_id';
+  }
+
+  if (
+    /\b(sheila on 7|dewa 19|peterpan|noah|chrisye|padi|ung[uv]|slank)\b/.test(combined) ||
+    (inferTrackRegion(track) === 'id' &&
+      track.releaseDate &&
+      Number(track.releaseDate.slice(0, 4)) > 0 &&
+      Number(track.releaseDate.slice(0, 4)) <= 2012)
+  ) {
+    return 'nostalgia_id';
+  }
+
+  if (
+    /\b(k-pop|kpop|jung kook|rosé|bts|blackpink|bigbang|newjeans|aespa|tomorrow x together)\b/.test(
+      combined
+    )
+  ) {
+    return 'kpop_asia';
+  }
+
+  if (inferTrackRegion(track) === 'id') {
+    return 'pop_galau_id';
+  }
+
+  if (/\b(indie|alternative|folk|joji|yung kai|mitski|coldplay|cigarettes after sex)\b/.test(combined)) {
+    return 'indie_global';
+  }
+
+  return 'pop_global';
+}
+
+export function getRelatedGenreArtistsAndQueries(
+  track: Track,
+  tasteProfile: UserTasteProfile,
+  likedTracks: Track[] = []
+): string[] {
+  const subVibe = inferTrackSubVibe(track);
+  const primaryArtist = splitCleanArtists(track.artist)[0] || track.artist.trim();
+  const primaryLower = primaryArtist.toLowerCase();
+
+  const relatedPool = SUB_VIBE_RELATED_ARTISTS[subVibe].filter(
+    (name) => name.toLowerCase() !== primaryLower
+  );
+
+  // Pull user's liked/favorite artists matching the same region/vibe first
+  const likedSameVibeArtists = likedTracks
+    .filter((t) => inferTrackSubVibe(t) === subVibe || inferTrackRegion(t) === inferTrackRegion(track))
+    .flatMap((t) => splitCleanArtists(t.artist))
+    .filter((a) => a.toLowerCase() !== primaryLower);
+
+  const topTasteArtists = Object.entries(tasteProfile.artistScores)
+    .filter(([name, sc]) => sc > 0 && name.toLowerCase() !== primaryLower)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([name]) => name);
+
+  return Array.from(
+    new Set(
+      [
+        primaryArtist,
+        ...relatedPool.slice(0, 4),
+        ...likedSameVibeArtists.slice(0, 2),
+        ...topTasteArtists.slice(0, 2),
+      ].filter((q) => q && q.length >= 2)
+    )
+  );
 }
 
 export function inferTrackGenreBucket(track: Track): string {

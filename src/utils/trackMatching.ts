@@ -368,11 +368,28 @@ export interface RankedStudioCandidate {
   score: number;
 }
 
+export function isWithinStrictDurationTolerance(
+  streamDuration: number,
+  referenceDuration: number,
+  maxToleranceSec = 1.5
+): boolean {
+  if (
+    !Number.isFinite(streamDuration) ||
+    streamDuration <= 20 ||
+    !Number.isFinite(referenceDuration) ||
+    referenceDuration <= 20
+  ) {
+    return true;
+  }
+  return Math.abs(streamDuration - referenceDuration) <= maxToleranceSec;
+}
+
 export function selectStudioAudioCandidates(
   rawItems: StudioCandidateInput[],
   expectedTitle: string,
   expectedArtist: string,
-  expectedDuration = 0
+  expectedDuration = 0,
+  maxDurationDiffSec = 1.5
 ): RankedStudioCandidate[] {
   const studioPool: RankedStudioCandidate[] = [];
 
@@ -399,14 +416,14 @@ export function selectStudioAudioCandidates(
       continue;
     }
 
-    // Strict Studio Duration Matching: reject candidates whose duration differs > 3s from studio metadata
+    // Strict Studio Duration Matching: reject candidates whose duration differs > 1.5s from official/lyric metadata
     let durationBonus = 0;
     if (expectedDuration > 20 && item.rawDuration > 0) {
       const diff = Math.abs(item.rawDuration - expectedDuration);
-      if (diff > 3) {
+      if (diff > maxDurationDiffSec) {
         continue;
       }
-      durationBonus = diff <= 1 ? 45 : 35;
+      durationBonus = diff <= 0.5 ? 60 : diff <= 1.0 ? 50 : 40;
     }
 
     const affinity = scoreAudioSourceAffinity(

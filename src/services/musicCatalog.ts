@@ -1,20 +1,25 @@
 import type { MoodCategory, Track } from '../types/music';
 import { STARTER_TRACKS_BY_MOOD } from '../data/starterTracks';
 import {
+  areTitlesSimilar,
   deduplicateTracks,
   normalizeItunesTrack,
   normalizePipedTrack,
+  normalizeTitle,
   upgradeItunesArtwork,
 } from '../utils/musicHelpers';
 import {
   buildStudioStreamSearchQueries,
+  isWithinStrictDurationTolerance,
   normalizeMatchText,
   scoreStrictTrackMatch,
   selectStudioAudioCandidates,
 } from '../utils/trackMatching';
 import {
+  getRelatedGenreArtistsAndQueries,
   inferTrackGenreBucket,
   inferTrackRegion,
+  inferTrackSubVibe,
   splitCleanArtists,
   type UserTasteProfile,
 } from './preferences';
@@ -32,8 +37,10 @@ export interface HomeEraOption {
   subtitle: string;
 }
 
+const CURRENT_YEAR = new Date().getFullYear();
+
 export const HOME_ERA_OPTIONS: HomeEraOption[] = [
-  { id: 'terkini_2026', label: 'Terkini 2026', subtitle: 'Chart rilis terbaru & viral saat ini' },
+  { id: 'terkini_2026', label: `Terkini ${CURRENT_YEAR}`, subtitle: 'Chart rilis terbaru & viral saat ini' },
   { id: 'pop_indo', label: 'Pop Indo Hits', subtitle: 'Bernadya, Tulus, Hindia, Mahalini' },
   { id: 'barat_populer', label: 'Barat Populer', subtitle: 'Ed Sheeran, Coldplay, Bruno Mars, Billie' },
   { id: 'nostalgia_90_2000', label: '90s–2000s Nostalgia', subtitle: 'Sheila On 7, Dewa 19, Simple Plan, Westlife' },
@@ -81,15 +88,8 @@ function getTrackCacheKey(track: Pick<Track, 'title' | 'artist'>): string {
     .trim()}`;
 }
 
-export function normalizeTitleDedupeKey(title: string): string {
-  const base = title
-    .toLowerCase()
-    .replace(/\(.*?\)|\[.*?\]/g, ' ')
-    .replace(/\s*[-–—]\s*(single|ep|remix|live|acoustic|akustik|sped up|slowed).*$/i, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return base || title.toLowerCase().trim();
+export function normalizeTitleDedupeKey(title: string, artist?: string): string {
+  return normalizeTitle(title, artist);
 }
 
 function extractPrimaryArtistKey(artist: string): string {
@@ -99,16 +99,105 @@ function extractPrimaryArtistKey(artist: string): string {
   return normalizeMatchText(first) || normalizeMatchText(artist);
 }
 
+function isSimilarToAnyTitle(
+  cand: Pick<Track, 'title' | 'artist'>,
+  existingEntries: Array<{ title: string; artist: string; key: string }>,
+  threshold = 0.8
+): boolean {
+  const candKey = normalizeTitleDedupeKey(cand.title, cand.artist);
+  if (!candKey) return true;
+  for (const ex of existingEntries) {
+    if (ex.key === candKey) return true;
+    if (areTitlesSimilar(ex.title, cand.title, threshold, ex.artist, cand.artist)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function deduplicateTracksByTitle(tracks: Track[]): Track[] {
-  const seen = new Set<string>();
+  const accepted: Array<{ title: string; artist: string; key: string }> = [];
   const out: Track[] = [];
   for (const track of tracks) {
-    const key = normalizeTitleDedupeKey(track.title);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
+    const key = normalizeTitleDedupeKey(track.title, track.artist);
+    if (!key) continue;
+    if (isSimilarToAnyTitle(track, accepted, 0.8)) continue;
+    accepted.push({ title: track.title, artist: track.artist, key });
     out.push(track);
   }
   return out;
+}
+
+const NON_STUDIO_VARIANT_RE =
+  /\b(cover|cover by|live|aransemen(?:\s+baru)?|lirik|lyrics?|karaoke|remix|sped up|slowed|reverb|acoustic|akustik|tribute|instrumental)\b/i;
+
+function scoreStudioVersionPriority(track: Track): number {
+  let score = 0;
+  if (track.source === 'itunes' || track.source === 'local') {
+    score += 60;
+  } else {
+    score += 10;
+  }
+  if (NON_STUDIO_VARIANT_RE.test(track.title)) {
+    score -= 80;
+  }
+  if (/\b(cover|lirik|lyrics|karaoke)\b/i.test(track.artist)) {
+    score -= 35;
+  }
+  if (/\btopic\b/i.test(track.artist) || /\bofficial audio\b/i.test(track.title)) {
+    score += 15;
+  }
+  if (track.artworkUrl && track.artworkUrl.startsWith('https://')) {
+    score += 8;
+    if (track.artworkUrl.includes('mzstatic.com')) score += 8;
+  }
+  if (track.listeners && track.listeners > 0) {
+    score += Math.min(20, Math.log10(track.listeners + 1) * 3);
+  }
+  return score;
+}
+
+/**
+ * Groups tracks by normalized/fuzzy (>80%) song title and keeps only the single
+ * best official studio master per title group, preserving order.
+ */
+export function deduplicateBestStudioByTitle(rankedTracks: Track[]): Track[] {
+  const clusters: Array<{
+    rep: Track;
+    repKey: string;
+    best: Track;
+    bestScore: number;
+    firstIndex: number;
+  }> = [];
+
+  rankedTracks.forEach((track, idx) => {
+    const key = normalizeTitleDedupeKey(track.title, track.artist);
+    if (!key) return;
+    const score = scoreStudioVersionPriority(track);
+
+    const existingCluster = clusters.find(
+      (c) =>
+        c.repKey === key ||
+        areTitlesSimilar(c.rep.title, track.title, 0.8, c.rep.artist, track.artist)
+    );
+
+    if (!existingCluster) {
+      clusters.push({
+        rep: track,
+        repKey: key,
+        best: track,
+        bestScore: score,
+        firstIndex: idx,
+      });
+    } else if (score > existingCluster.bestScore) {
+      existingCluster.best = track;
+      existingCluster.bestScore = score;
+    }
+  });
+
+  return clusters
+    .sort((a, b) => a.firstIndex - b.firstIndex)
+    .map((c) => c.best);
 }
 
 const RACE_TIMEOUT_MS = 2500;
@@ -682,10 +771,10 @@ export async function searchPiped(
   }
 }
 
-export async function resolvePipedStream(
+export async function resolvePipedStreamWithMeta(
   videoId: string,
   signal?: AbortSignal
-): Promise<string[]> {
+): Promise<{ urls: string[]; duration: number }> {
   if (isWebServerOrigin()) {
     try {
       const res = await fetchWithTimeout(
@@ -695,18 +784,24 @@ export async function resolvePipedStream(
       );
       if (res.ok) {
         const json = (await res.json()) as {
+          duration?: number;
           audioStreams?: Array<{ url?: string; bitrate?: number }>;
         };
         const streams = Array.isArray(json.audioStreams) ? json.audioStreams : [];
         const sorted = streams
           .filter((s) => typeof s.url === 'string' && s.url.startsWith('https://'))
           .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        if (sorted.length > 0) return sorted.map((s) => s.url as string).slice(0, 3);
+        if (sorted.length > 0) {
+          return {
+            urls: sorted.map((s) => s.url as string).slice(0, 3),
+            duration: typeof json.duration === 'number' ? Math.round(json.duration) : 0,
+          };
+        }
       }
     } catch {
       // ignore
     }
-    return [];
+    return { urls: [], duration: 0 };
   }
 
   try {
@@ -719,6 +814,7 @@ export async function resolvePipedStream(
         );
         if (!res.ok) throw new Error('Piped stream failed');
         const json = (await res.json()) as {
+          duration?: number;
           audioStreams?: Array<{ url?: string; bitrate?: number }>;
         };
         const streams = Array.isArray(json.audioStreams) ? json.audioStreams : [];
@@ -726,7 +822,10 @@ export async function resolvePipedStream(
           .filter((s) => typeof s.url === 'string' && s.url.startsWith('https://'))
           .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
         if (sorted.length === 0) throw new Error('No audio streams');
-        return sorted.map((s) => s.url as string).slice(0, 3);
+        return {
+          urls: sorted.map((s) => s.url as string).slice(0, 3),
+          duration: typeof json.duration === 'number' ? Math.round(json.duration) : 0,
+        };
       }),
       ...INVIDIOUS_INSTANCES.map(async (instance) => {
         const res = await fetchWithTimeout(
@@ -736,6 +835,7 @@ export async function resolvePipedStream(
         );
         if (!res.ok) throw new Error('Invidious stream failed');
         const json = (await res.json()) as {
+          lengthSeconds?: number;
           adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string }>;
         };
         const streams = Array.isArray(json.adaptiveFormats) ? json.adaptiveFormats : [];
@@ -749,12 +849,23 @@ export async function resolvePipedStream(
           )
           .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
         if (sorted.length === 0) throw new Error('No audio formats');
-        return sorted.map((s) => s.url as string).slice(0, 3);
+        return {
+          urls: sorted.map((s) => s.url as string).slice(0, 3),
+          duration: typeof json.lengthSeconds === 'number' ? Math.round(json.lengthSeconds) : 0,
+        };
       }),
     ]);
   } catch {
-    return [];
+    return { urls: [], duration: 0 };
   }
+}
+
+export async function resolvePipedStream(
+  videoId: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const res = await resolvePipedStreamWithMeta(videoId, signal);
+  return res.urls;
 }
 
 const CHART_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -771,6 +882,14 @@ const BLOCKED_SPAM_KEYWORDS = [
   'prankstar',
   'ringtone',
   'karaoke',
+  'siaran ulang',
+  'siaran langsung',
+  'podcast',
+  'mixtape',
+  'kompilasi',
+  'compilation',
+  'reaction',
+  'live streaming',
   'kumpulan lagu',
   'seruni vela',
   'akustik minimal',
@@ -781,14 +900,21 @@ const BLOCKED_SPAM_KEYWORDS = [
   '1 jam',
   'nonstop',
   'full album',
+  'medley',
 ];
+
+const BLOCKED_NON_MUSIC_WORD_RE =
+  /\b(siaran\s*ulang|siaran\s*langsung|podcast|full\s*album|mixtape|kompilasi|compilation|reaction|karaoke|replay)\b/i;
 
 export function isCleanQualityTrack(track: Track): boolean {
   const combined = `${track.title} ${track.artist}`.toLowerCase();
-  if (BLOCKED_SPAM_KEYWORDS.some((kw) => combined.includes(kw))) {
+  if (
+    BLOCKED_SPAM_KEYWORDS.some((kw) => combined.includes(kw)) ||
+    BLOCKED_NON_MUSIC_WORD_RE.test(combined)
+  ) {
     return false;
   }
-  if (typeof track.duration !== 'number' || track.duration <= 90 || track.duration > 600) {
+  if (typeof track.duration !== 'number' || track.duration <= 90 || track.duration > 480) {
     return false;
   }
   if (!track.artworkUrl || !track.artworkUrl.startsWith('https://')) {
@@ -1505,8 +1631,58 @@ async function enrichTracksWithItunesHdMetadata(
     });
 }
 
+export const VIRAL_DATA_VERSION_STORAGE_KEY = 'soundclub_viral_data_version_v1';
+
+const PRESERVED_USER_STORAGE_KEYS = new Set([
+  'soundclub_playlists_v1',
+  'soundclub_search_history_v1',
+  'soundclub_liked_v1',
+  'soundclub_user_taste_profile_v1',
+  VIRAL_DATA_VERSION_STORAGE_KEY,
+]);
+
 let inFlightMultiCharts: Promise<MultiPlatformChartsResult> | null = null;
 let inFlightViralTikTok: Promise<Track[]> | null = null;
+let lastViralCacheMeta: { updatedAt: number; expiresAt: number; dataVersion: string } | null = null;
+
+export function getLastViralCacheMeta(): {
+  updatedAt: number;
+  expiresAt: number;
+  dataVersion: string;
+} | null {
+  return lastViralCacheMeta;
+}
+
+export function syncBrowserViralCacheVersion(dataVersion?: string): boolean {
+  if (!dataVersion || typeof localStorage === 'undefined') return false;
+  try {
+    const prevVersion = localStorage.getItem(VIRAL_DATA_VERSION_STORAGE_KEY);
+    if (prevVersion === dataVersion) return false;
+
+    const keysToDelete: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (
+        key &&
+        key.startsWith('soundclub_') &&
+        !PRESERVED_USER_STORAGE_KEYS.has(key) &&
+        !key.startsWith('soundclub_lyrics_')
+      ) {
+        keysToDelete.push(key);
+      }
+    }
+    for (const k of keysToDelete) {
+      localStorage.removeItem(k);
+    }
+
+    moodChartCache.clear();
+    eraChartCache.clear();
+    localStorage.setItem(VIRAL_DATA_VERSION_STORAGE_KEY, dataVersion);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function fetchBackendViralTikTok(forceRefresh = false): Promise<Track[]> {
   if (isWebServerOrigin()) {
@@ -1517,7 +1693,22 @@ export async function fetchBackendViralTikTok(forceRefresh = false): Promise<Tra
           9000
         );
         if (!res.ok) return [];
-        const json = (await res.json()) as { tracks?: Track[] };
+        const json = (await res.json()) as {
+          tracks?: Track[];
+          updatedAt?: number;
+          expiresAt?: number;
+          dataVersion?: string;
+        };
+        if (json.dataVersion) {
+          syncBrowserViralCacheVersion(json.dataVersion);
+        }
+        if (typeof json.expiresAt === 'number' && typeof json.updatedAt === 'number') {
+          lastViralCacheMeta = {
+            updatedAt: json.updatedAt,
+            expiresAt: json.expiresAt,
+            dataVersion: json.dataVersion || '',
+          };
+        }
         const raw = Array.isArray(json.tracks) ? json.tracks : [];
         return deduplicateTracksByTitle(raw.filter(isCleanQualityTrack));
       } catch {
@@ -1697,10 +1888,11 @@ export async function fetchExploreEraOrGenre(eraId: HomeEraId): Promise<Track[]>
 
   let tracks: Track[] = [];
   if (eraId === 'terkini_2026') {
+    const yearNow = new Date().getFullYear();
     const [lastFmRes, pipedChartRes] = await Promise.allSettled([
       fetchLastFmTopTracksIndonesia(15),
       fetchPipedChartPlaylistTracks(
-        ['Top 50 Indonesia Viral TikTok'],
+        [`Viral TikTok Indonesia Terbaru ${yearNow}`, `Top 50 Indonesia Hits ${yearNow}`],
         [YOUTUBE_TOP_100_INDONESIA_PLAYLIST_ID]
       ),
     ]);
@@ -1798,22 +1990,41 @@ export async function fetchPersonalizedRecommendations(
 }
 
 /**
- * Filter out any track sharing the same normalized base title as `currentTrack`.
+ * Filter out any track sharing the same or >80% similar normalized base title as `currentTrack`.
  * Used for Search / Home Auto-DJ Next transitions (never inside user-created playlists).
  */
 export function filterOutSameTitleTracks(currentTrack: Track, candidates: Track[]): Track[] {
-  const currentKey = normalizeTitleDedupeKey(currentTrack.title);
+  const currentKey = normalizeTitleDedupeKey(currentTrack.title, currentTrack.artist);
   return candidates.filter((cand) => {
     if (cand.id === currentTrack.id) return false;
-    const candKey = normalizeTitleDedupeKey(cand.title);
+    const candKey = normalizeTitleDedupeKey(cand.title, cand.artist);
     if (!candKey || candKey === currentKey) return false;
+    if (areTitlesSimilar(currentTrack.title, cand.title, 0.8, currentTrack.artist, cand.artist)) {
+      return false;
+    }
     return true;
   });
 }
 
+function matchesPlayedTitle(
+  cand: Pick<Track, 'title' | 'artist'>,
+  playedNormalizedTitles?: Set<string>
+): boolean {
+  if (!playedNormalizedTitles || playedNormalizedTitles.size === 0) return false;
+  const candKey = normalizeTitleDedupeKey(cand.title, cand.artist);
+  if (!candKey) return true;
+  if (playedNormalizedTitles.has(candKey)) return true;
+  for (const playedKey of playedNormalizedTitles) {
+    if (areTitlesSimilar(playedKey, cand.title, 0.8, undefined, cand.artist)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Strictly excludes 100% of already-played track IDs AND already-played normalized base titles
- * (plus the currently playing track) to eliminate 2-song loops across Next transitions.
+ * Strictly excludes 100% of already-played track IDs AND already-played/similar (>80%) titles
+ * (plus the currently playing track) to eliminate 2-song loops and same-title re-uploads across Next transitions.
  */
 export function filterUnplayedTracks(
   currentTrack: Track,
@@ -1821,13 +2032,16 @@ export function filterUnplayedTracks(
   playedTrackIds?: Set<string>,
   playedNormalizedTitles?: Set<string>
 ): Track[] {
-  const currentKey = normalizeTitleDedupeKey(currentTrack.title);
+  const currentKey = normalizeTitleDedupeKey(currentTrack.title, currentTrack.artist);
   return candidates.filter((cand) => {
     if (cand.id === currentTrack.id) return false;
     if (playedTrackIds && playedTrackIds.has(cand.id)) return false;
-    const candKey = normalizeTitleDedupeKey(cand.title);
+    const candKey = normalizeTitleDedupeKey(cand.title, cand.artist);
     if (!candKey || candKey === currentKey) return false;
-    if (playedNormalizedTitles && playedNormalizedTitles.has(candKey)) return false;
+    if (areTitlesSimilar(currentTrack.title, cand.title, 0.8, currentTrack.artist, cand.artist)) {
+      return false;
+    }
+    if (matchesPlayedTitle(cand, playedNormalizedTitles)) return false;
     return true;
   });
 }
@@ -1853,8 +2067,9 @@ function diversifyVibeOrder(tracks: Track[]): Track[] {
 /**
  * Smart Auto-DJ Queue Builder (1 + 4 Mix, up to 15 upcoming unplayed tracks):
  * - For user playlists (`isCustomPlaylist = true`), preserves playlist order faithfully.
- * - For Search / Beranda (`isCustomPlaylist = false`), excludes 100% of played IDs & normalized base titles,
- *   then mixes 1 unplayed track from current/favorite artist + 4 unplayed tracks from varied artists in the same vibe,
+ * - For Search / Beranda (`isCustomPlaylist = false`), excludes 100% of played IDs & >80% similar titles,
+ *   incorporates user's Liked Tracks matching the same genre/vibe,
+ *   then mixes 1 unplayed track from current/favorite artist + 4 unplayed tracks from varied artists in the same genre/vibe,
  *   repeating up to `maxUpcoming` (15) tracks.
  */
 export function buildSmartAutoDjQueue(
@@ -1865,6 +2080,7 @@ export function buildSmartAutoDjQueue(
     isCustomPlaylist?: boolean;
     playedTrackIds?: Set<string>;
     playedNormalizedTitles?: Set<string>;
+    likedTracks?: Track[];
     maxUpcoming?: number;
   }
 ): Track[] {
@@ -1877,11 +2093,15 @@ export function buildSmartAutoDjQueue(
 
   const maxUpcoming = options?.maxUpcoming ?? 15;
   const currentGenre = inferTrackGenreBucket(currentTrack);
+  const currentSubVibe = inferTrackSubVibe(currentTrack);
   const currentRegion = inferTrackRegion(currentTrack);
+  const likedTracks = options?.likedTracks || [];
+  const likedIdSet = new Set(likedTracks.map((t) => t.id));
 
+  const mergedPool = [...rawCandidates, ...likedTracks];
   const unplayedCandidates = filterUnplayedTracks(
     currentTrack,
-    rawCandidates,
+    mergedPool,
     options?.playedTrackIds,
     options?.playedNormalizedTitles
   );
@@ -1903,11 +2123,16 @@ export function buildSmartAutoDjQueue(
       topFavoriteArtists.has(a)
     );
     const candGenre = inferTrackGenreBucket(cand);
+    const candSubVibe = inferTrackSubVibe(cand);
     const candRegion = inferTrackRegion(cand);
 
     let vibeScore = 0;
-    if (candGenre === currentGenre) vibeScore += 32;
+    if (candSubVibe === currentSubVibe) vibeScore += 42;
+    if (candGenre === currentGenre) vibeScore += 28;
     if (candRegion === currentRegion) vibeScore += 18;
+    if (likedIdSet.has(cand.id)) {
+      vibeScore += candSubVibe === currentSubVibe || candGenre === currentGenre ? 28 : 10;
+    }
 
     for (const artist of splitCleanArtists(cand.artist)) {
       const aScore = tasteProfile.artistScores[artist] || 0;
@@ -1946,15 +2171,22 @@ export function buildSmartAutoDjQueue(
 
   // Interleave strictly: 1 from artistPool + 4 from vibePool per cycle, up to 15 upcoming tracks
   const upcoming: Track[] = [];
-  const usedKeys = new Set<string>();
+  const usedEntries: Array<{ title: string; artist: string; key: string }> = [
+    {
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      key: normalizeTitleDedupeKey(currentTrack.title, currentTrack.artist),
+    },
+  ];
   let aIdx = 0;
   let vIdx = 0;
 
   const pushIfUnused = (cand: Track | undefined): boolean => {
     if (!cand) return false;
-    const key = normalizeTitleDedupeKey(cand.title);
-    if (!key || usedKeys.has(key)) return false;
-    usedKeys.add(key);
+    const key = normalizeTitleDedupeKey(cand.title, cand.artist);
+    if (!key) return false;
+    if (isSimilarToAnyTitle(cand, usedEntries, 0.8)) return false;
+    usedEntries.push({ title: cand.title, artist: cand.artist, key });
     upcoming.push(cand);
     return true;
   };
@@ -1986,8 +2218,8 @@ export function buildSmartAutoDjQueue(
 }
 
 /**
- * Fetches fresh Smart Auto-DJ candidates from iTunes Indonesia (`country=ID`)
- * matching same artist (different unplayed song title!) + same genre/vibe varied artists (up to 15 tracks).
+ * Fetches fresh Smart Auto-DJ Radio candidates from iTunes Related Artists / Genre Top Tracks
+ * AND Piped Music Mix matching the current song's exact sub-vibe (different unplayed song titles!) + user's liked taste.
  */
 export async function fetchSmartAutoDjExpansion(
   currentTrack: Track,
@@ -1996,53 +2228,45 @@ export async function fetchSmartAutoDjExpansion(
   options?: {
     playedTrackIds?: Set<string>;
     playedNormalizedTitles?: Set<string>;
+    likedTracks?: Track[];
   }
 ): Promise<Track[]> {
-  const primaryArtist = currentTrack.artist
-    .split(/,|&|\/|\bfeat\.?\b|\bft\.?\b|\bx\b/i)[0]
-    .trim();
-  const genre = inferTrackGenreBucket(currentTrack);
-  const region = inferTrackRegion(currentTrack);
-  const topTasteArtists = Object.entries(tasteProfile.artistScores)
-    .filter(([, sc]) => sc > 0)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 2)
-    .map(([name]) => name);
-
-  const vibeQueries =
-    region === 'global'
-      ? ['Billie Eilish', 'Sabrina Carpenter', 'Bruno Mars', 'Ed Sheeran']
-      : ['Bernadya', 'Juicy Luicy', 'Mahalini', 'Hindia', 'Sal Priadi'];
-
-  const queries = Array.from(
-    new Set(
-      [
-        primaryArtist,
-        ...topTasteArtists,
-        genre !== 'Barat Populer' ? genre : 'Top Hits Pop',
-        ...vibeQueries,
-      ].filter((q) => q && q.length >= 2)
-    )
-  ).slice(0, 6);
+  const likedTracks = options?.likedTracks || [];
+  const queries = getRelatedGenreArtistsAndQueries(currentTrack, tasteProfile, likedTracks).slice(
+    0,
+    6
+  );
 
   if (queries.length === 0) return [];
 
-  const settled = await Promise.allSettled(
-    queries.map((q) => searchItunesMetadata(q, 10))
-  );
+  const primaryArtist = splitCleanArtists(currentTrack.artist)[0] || currentTrack.artist.trim();
+  const mixQuery = primaryArtist ? `${primaryArtist} lagu mix` : '';
 
-  const gathered = settled
+  const [itunesSettled, pipedMixRes] = await Promise.all([
+    Promise.allSettled(queries.map((q) => searchItunesMetadata(q, 10))),
+    mixQuery ? searchPiped(mixQuery, 8).catch(() => [] as Track[]) : Promise.resolve([] as Track[]),
+  ]);
+
+  const itunesTracks = itunesSettled
     .filter((r): r is PromiseFulfilledResult<Track[]> => r.status === 'fulfilled')
     .flatMap((r) => filterCleanIndonesianTracks(r.value, 2005));
 
+  const cleanedPipedMix = pipedMixRes
+    .map((t) => {
+      const parsed = cleanPlaylistTrackTitleAndArtist(t.title, t.artist);
+      return { ...t, title: parsed.title, artist: parsed.artist };
+    })
+    .filter((t) => isCleanQualityTrack(t));
+
   return buildSmartAutoDjQueue(
     currentTrack,
-    [...existingQueue, ...gathered],
+    [...existingQueue, ...itunesTracks, ...cleanedPipedMix],
     tasteProfile,
     {
       isCustomPlaylist: false,
       playedTrackIds: options?.playedTrackIds,
       playedNormalizedTitles: options?.playedNormalizedTitles,
+      likedTracks,
       maxUpcoming: 15,
     }
   );
@@ -2094,19 +2318,16 @@ export function resolveNextQueueStep(params: {
     resolvedCurIdx = queue.findIndex((t) => t.id === currentTrack.id);
   }
 
-  const candidateNextIdx = resolvedCurIdx >= 0 ? resolvedCurIdx + 1 : 0;
-
-  if (candidateNextIdx < queue.length) {
-    const nextTrack = queue[candidateNextIdx];
-    const remainingUpcoming = queue.length - 1 - candidateNextIdx;
-    return {
-      nextIndex: candidateNextIdx,
-      nextTrack,
-      shouldTopUpTail: !isCustomPlaylist && remainingUpcoming < 3,
-    };
-  }
+  const candidateStartIdx = resolvedCurIdx >= 0 ? resolvedCurIdx + 1 : 0;
 
   if (isCustomPlaylist) {
+    if (candidateStartIdx < queue.length) {
+      return {
+        nextIndex: candidateStartIdx,
+        nextTrack: queue[candidateStartIdx],
+        shouldTopUpTail: false,
+      };
+    }
     return {
       nextIndex: 0,
       nextTrack: queue[0],
@@ -2114,10 +2335,30 @@ export function resolveNextQueueStep(params: {
     };
   }
 
+  // Non-playlist mode: skip over any queued track that shares a played ID or >80% similar title
+  for (let i = candidateStartIdx; i < queue.length; i++) {
+    const cand = queue[i];
+    if (!cand || cand.id === currentTrack.id) continue;
+    if (playedTrackIds && playedTrackIds.has(cand.id)) continue;
+    if (areTitlesSimilar(currentTrack.title, cand.title, 0.8, currentTrack.artist, cand.artist)) {
+      continue;
+    }
+    if (matchesPlayedTitle(cand, playedNormalizedTitles)) continue;
+
+    const remainingUpcoming = queue.length - 1 - i;
+    return {
+      nextIndex: i,
+      nextTrack: cand,
+      shouldTopUpTail: remainingUpcoming < 3,
+    };
+  }
+
   const existingIds = new Set(queue.map((t) => t.id));
-  const existingTitles = new Set(
-    queue.map((t) => normalizeTitleDedupeKey(t.title)).filter(Boolean)
-  );
+  const existingEntries = queue.map((t) => ({
+    title: t.title,
+    artist: t.artist,
+    key: normalizeTitleDedupeKey(t.title, t.artist),
+  }));
   const freshFallback = filterUnplayedTracks(
     currentTrack,
     fallbackPool,
@@ -2125,8 +2366,7 @@ export function resolveNextQueueStep(params: {
     playedNormalizedTitles
   ).filter((cand) => {
     if (existingIds.has(cand.id)) return false;
-    const key = normalizeTitleDedupeKey(cand.title);
-    return !key || !existingTitles.has(key);
+    return !isSimilarToAnyTitle(cand, existingEntries, 0.8);
   });
 
   if (freshFallback.length > 0) {
@@ -2141,10 +2381,18 @@ export function resolveNextQueueStep(params: {
     };
   }
 
+  const nonSameTitleFallback = queue.find(
+    (t) =>
+      t.id !== currentTrack.id &&
+      !areTitlesSimilar(currentTrack.title, t.title, 0.8, currentTrack.artist, t.artist)
+  );
+  const resetTrack = nonSameTitleFallback || queue[0];
+  const resetIdx = queue.findIndex((t) => t.id === resetTrack.id);
+
   return {
-    nextIndex: 0,
-    nextTrack: queue[0],
-    shouldTopUpTail: queue.length - 1 < 3,
+    nextIndex: resetIdx >= 0 ? resetIdx : 0,
+    nextTrack: resetTrack,
+    shouldTopUpTail: true,
     didWrapReset: true,
   };
 }
@@ -2194,20 +2442,23 @@ export function appendRecommendationsToQueueTail(
   }
 
   const existingIds = new Set(currentQueue.map((t) => t.id));
-  const existingTitles = new Set(
-    currentQueue.map((t) => normalizeTitleDedupeKey(t.title)).filter(Boolean)
-  );
+  const existingEntries = currentQueue.map((t) => ({
+    title: t.title,
+    artist: t.artist,
+    key: normalizeTitleDedupeKey(t.title, t.artist),
+  }));
 
   const additions: Track[] = [];
   for (const cand of recommendations) {
     if (currentQueue.length + additions.length >= maxTotal) break;
     if (existingIds.has(cand.id)) continue;
     if (options?.playedTrackIds?.has(cand.id)) continue;
-    const titleKey = normalizeTitleDedupeKey(cand.title);
-    if (!titleKey || existingTitles.has(titleKey)) continue;
-    if (options?.playedNormalizedTitles?.has(titleKey)) continue;
+    if (matchesPlayedTitle(cand, options?.playedNormalizedTitles)) continue;
+    const titleKey = normalizeTitleDedupeKey(cand.title, cand.artist);
+    if (!titleKey) continue;
+    if (isSimilarToAnyTitle(cand, existingEntries, 0.8)) continue;
     existingIds.add(cand.id);
-    existingTitles.add(titleKey);
+    existingEntries.push({ title: cand.title, artist: cand.artist, key: titleKey });
     additions.push(cand);
   }
 
@@ -2510,27 +2761,38 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
     }
   }
 
-  // Enrich Piped tracks ONLY when BOTH title AND artist match an iTunes track (never overwrite iTunes tracks or swap covers across different artists!)
-  const enriched = combined.map((t) => {
+  // Filter out podcasts, siaran ulang, compilations, karaoke, <90s and >480s items,
+  // clean Piped upload titles, enrich HD artwork when iTunes matches, then rank & deduplicate (>80% title similarity -> keep 1 best studio master)
+  const cleanCandidates = combined.filter((t) => isCleanQualityTrack(t));
+
+  const enriched = cleanCandidates.map((t) => {
     if (t.source === 'itunes') return t;
-    const tTitleNorm = normalizeTitleDedupeKey(t.title);
+    const parsed = cleanPlaylistTrackTitleAndArtist(t.title, t.artist);
+    const cleanedTrack: Track = {
+      ...t,
+      title: parsed.title || t.title,
+      artist: parsed.artist || t.artist,
+    };
+    const tTitleNorm = normalizeTitleDedupeKey(cleanedTrack.title, cleanedTrack.artist);
     const matchingItunes = allItunesTracks.find(
       (it) =>
         it.artworkUrl &&
-        normalizeTitleDedupeKey(it.title) === tTitleNorm &&
-        artistsOverlap(t.artist, it.artist)
+        normalizeTitleDedupeKey(it.title, it.artist) === tTitleNorm &&
+        artistsOverlap(cleanedTrack.artist, it.artist)
     );
     if (matchingItunes?.artworkUrl) {
-      return { ...t, artworkUrl: matchingItunes.artworkUrl };
+      return { ...cleanedTrack, artworkUrl: matchingItunes.artworkUrl };
     }
-    return t;
+    return cleanedTrack;
   });
 
-  return rankSearchResults(enriched, clean, {
+  const ranked = rankSearchResults(enriched, clean, {
     lastFmMatches,
     idRanks,
     usRanks,
   });
+
+  return deduplicateBestStudioByTitle(ranked);
 }
 
 function mergeVideoIds(...lists: Array<Array<string | undefined> | undefined>): string[] {
@@ -2628,10 +2890,11 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
           })),
         track.title,
         track.artist,
-        track.duration
+        track.duration,
+        1.5
       );
 
-      for (const entry of strictStudio.slice(0, 4)) {
+      for (const entry of strictStudio.slice(0, 6)) {
         if (!collectedVideoIds.includes(entry.videoId)) {
           collectedVideoIds.push(entry.videoId);
         }
@@ -2642,19 +2905,41 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
     }
 
     if (collectedVideoIds.length > 0) {
-      try {
-        const fastestStreams = await Promise.any(
-          collectedVideoIds.slice(0, 2).map(async (vid) => {
-            const list = await resolvePipedStream(vid);
-            if (list.length === 0) throw new Error('No stream');
-            return list;
-          })
+      let fallbackMeta: { urls: string[]; duration: number } | null = null;
+      for (let i = 0; i < Math.min(collectedVideoIds.length, 6); i += 2) {
+        const batch = collectedVideoIds.slice(i, i + 2);
+        const settled = await Promise.allSettled(
+          batch.map((vid) => resolvePipedStreamWithMeta(vid))
         );
-        for (const u of fastestStreams) {
+        let matchedStrict: { urls: string[]; duration: number } | null = null;
+        for (const res of settled) {
+          if (res.status !== 'fulfilled' || res.value.urls.length === 0) continue;
+          const candidate = res.value;
+          if (isWithinStrictDurationTolerance(candidate.duration, track.duration, 1.5)) {
+            if (!matchedStrict) matchedStrict = candidate;
+          } else if (
+            !fallbackMeta ||
+            (track.duration > 20 &&
+              candidate.duration > 20 &&
+              Math.abs(candidate.duration - track.duration) <
+                Math.abs((fallbackMeta.duration || 0) - track.duration))
+          ) {
+            fallbackMeta = candidate;
+          }
+        }
+        if (matchedStrict) {
+          for (const u of matchedStrict.urls) {
+            if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
+          }
+          if (matchedStrict.duration >= 50) resolvedDuration = matchedStrict.duration;
+          break;
+        }
+      }
+      if (collectedUrls.length === 0 && fallbackMeta) {
+        for (const u of fallbackMeta.urls) {
           if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
         }
-      } catch {
-        // fall through to YouTube videoId fallback
+        if (fallbackMeta.duration >= 50) resolvedDuration = fallbackMeta.duration;
       }
     }
   }

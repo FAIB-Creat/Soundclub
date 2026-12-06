@@ -6,6 +6,7 @@ import {
   createPlaylistEntry,
   deduplicateTracks,
   deletePlaylistById,
+  detectAudioOutputFromDevices,
   formatAudioDeviceLabel,
   formatDuration,
   getEffectLabel,
@@ -144,4 +145,45 @@ test('isHeadsetDeviceLabel and formatAudioDeviceLabel handle TWS and wired heads
   assert.equal(formatAudioDeviceLabel('Headphones (Realtek High Definition Audio)'), 'Wired Headset');
   assert.equal(formatAudioDeviceLabel('Redmi Buds 4 (Hands-Free AG Audio)'), 'Redmi Buds 4');
   assert.equal(formatAudioDeviceLabel('Bluetooth Audio'), 'TWS Bluetooth');
+});
+
+test('detectAudioOutputFromDevices handles output keywords, audioinput Hands-Free fallback, external deviceIds, and privacy blank-label multi-output', () => {
+  // 1. Blank labels with only 1 internal output -> NOT connected
+  const singleBlank = detectAudioOutputFromDevices([
+    { kind: 'audiooutput', deviceId: 'default', label: '' },
+  ]);
+  assert.equal(singleBlank.isHeadsetConnected, false);
+  assert.equal(singleBlank.deviceLabel, 'Speaker Perangkat');
+
+  // 2. Browser privacy mode: blank labels with > 1 audiooutput -> connected!
+  const multiBlank = detectAudioOutputFromDevices([
+    { kind: 'audiooutput', deviceId: 'default', label: '' },
+    { kind: 'audiooutput', deviceId: 'ext_9988', label: '' },
+  ]);
+  assert.equal(multiBlank.isHeadsetConnected, true);
+  assert.equal(multiBlank.outputCount, 2);
+  assert.equal(multiBlank.hasHiddenLabels, true);
+
+  // 3. audiooutput label blank, but audioinput exposes Bluetooth Hands-Free -> connected!
+  const inputFallback = detectAudioOutputFromDevices([
+    { kind: 'audiooutput', deviceId: 'default', label: '' },
+    { kind: 'audioinput', deviceId: 'bt_mic', label: 'Galaxy Buds3 (Hands-Free)' },
+  ]);
+  assert.equal(inputFallback.isHeadsetConnected, true);
+  assert.equal(inputFallback.deviceLabel, 'Galaxy Buds3');
+
+  // 4. Desktop internal speaker listed twice (default + hardware ID) -> NOT connected
+  const internalOnly = detectAudioOutputFromDevices([
+    { kind: 'audiooutput', deviceId: 'default', label: 'Default - MacBook Pro Speakers' },
+    { kind: 'audiooutput', deviceId: 'hw_internal', label: 'MacBook Pro Speakers' },
+  ]);
+  assert.equal(internalOnly.isHeadsetConnected, false);
+
+  // 5. External USB DAC / non-default external deviceId without speaker keywords -> connected!
+  const externalDac = detectAudioOutputFromDevices([
+    { kind: 'audiooutput', deviceId: 'default', label: 'Speaker Perangkat' },
+    { kind: 'audiooutput', deviceId: 'usb-dac-01', label: 'FiiO BTR5 Audio' },
+  ]);
+  assert.equal(externalDac.isHeadsetConnected, true);
+  assert.equal(externalDac.deviceLabel, 'FiiO BTR5 Audio');
 });

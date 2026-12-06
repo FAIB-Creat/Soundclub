@@ -149,15 +149,15 @@ export function HomeView({
       {/* Main Content: Mobile 3x3 Speed Dial Grid, Desktop balanced 2-column layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         <section className="lg:col-span-7 space-y-3" aria-label="Grid Utama 9 Kotak Cepat">
-          <div className="flex items-baseline justify-between gap-3">
-            <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
+          <div>
+            <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight leading-snug">
               {selectedMood === 'Viral TikTok' ? 'Viral TikTok Hari Ini' : `Pilihan ${selectedMood}`}
             </h2>
-            <span className="text-xs text-[#A1A1AA] whitespace-nowrap shrink-0">
+            <p className="text-xs text-[#A1A1AA] mt-0.5">
               {selectedMood === 'Viral TikTok'
                 ? 'Pilihan Teratas · Diperbarui Otomatis'
                 : '9 Kotak Cepat'}
-            </span>
+            </p>
           </div>
 
           {isHomeLoading ? (
@@ -305,11 +305,18 @@ export function HomeView({
 
           <div className="pt-2 border-t border-white/8 flex items-center justify-between text-xs text-[#A1A1AA]">
             <span className="flex items-center gap-2 truncate">
+              {deviceStatus.twsConnected && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+              )}
               <Headphones size={14} className="shrink-0" />
               <span className="truncate">{deviceStatus.deviceLabel}</span>
             </span>
             <span className="shrink-0">
-              {deviceStatus.eightDActive ? '8D Audio Aktif' : 'Stereo Normal'}
+              {deviceStatus.twsConnected
+                ? deviceStatus.eightDActive
+                  ? '8D Audio Aktif'
+                  : 'Siap 8D · Stereo'
+                : 'Stereo Normal'}
             </span>
           </div>
         </aside>
