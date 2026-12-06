@@ -46,6 +46,15 @@ jobs:
           fi
 
       - name: Build web bundle
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || '' }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN || '' }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID || '' }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET || '' }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID || '' }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID || '' }}
+          VITE_FIREBASE_MEASUREMENT_ID: ${{ secrets.VITE_FIREBASE_MEASUREMENT_ID || '' }}
+          VITE_FIREBASE_DATABASE_ID: ${{ secrets.VITE_FIREBASE_DATABASE_ID || '' }}
         run: npm run build
 
       - name: Sync Capacitor Android project
@@ -75,10 +84,12 @@ jobs:
             KEY_ALIAS="${SECRET_KEY_ALIAS:-sounway}"
             KEY_PASS="${SECRET_KEY_PASS:-$SECRET_STORE_PASS}"
           else
-            STORE_PASS="sounway-studio-release-461"
+            EPHEMERAL_PASS="$(openssl rand -hex 24)"
+            echo "::add-mask::$EPHEMERAL_PASS"
+            STORE_PASS="$EPHEMERAL_PASS"
             KEY_ALIAS="sounway"
-            KEY_PASS="sounway-studio-release-461"
-            keytool -genkeypair -v \
+            KEY_PASS="$EPHEMERAL_PASS"
+            keytool -genkeypair \
               -keystore "$KEYSTORE_PATH" \
               -alias "$KEY_ALIAS" \
               -keyalg RSA \
@@ -86,7 +97,7 @@ jobs:
               -validity 10000 \
               -storepass "$STORE_PASS" \
               -keypass "$KEY_PASS" \
-              -dname "CN=Sounway Studio, OU=Mobile, O=Sounway, L=Jakarta, S=ID, C=ID"
+              -dname "CN=Sounway Studio, OU=Mobile, O=Sounway, L=Jakarta, S=ID, C=ID" >/dev/null 2>&1
           fi
           echo "SOUNWAY_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
           echo "SOUNWAY_KEYSTORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
@@ -98,6 +109,10 @@ jobs:
           cd android
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/sounway-release.keystore"
 
       - name: Rename APK output to Sounway-${{ github.ref_name }}.apk
         id: apk_output

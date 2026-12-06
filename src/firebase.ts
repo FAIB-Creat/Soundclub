@@ -1,10 +1,11 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import {
@@ -21,13 +22,55 @@ import {
   limit,
   serverTimestamp,
   Timestamp,
+  type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
 import type { Playlist, PlaylistTrackItem } from './types/music';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+function readEnv(key: string): string {
+  try {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    return typeof env?.[key] === 'string' ? env[key]!.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+const firebaseConfig = {
+  apiKey: readEnv('VITE_FIREBASE_API_KEY'),
+  authDomain: readEnv('VITE_FIREBASE_AUTH_DOMAIN'),
+  projectId: readEnv('VITE_FIREBASE_PROJECT_ID'),
+  storageBucket: readEnv('VITE_FIREBASE_STORAGE_BUCKET'),
+  messagingSenderId: readEnv('VITE_FIREBASE_MESSAGING_SENDER_ID'),
+  appId: readEnv('VITE_FIREBASE_APP_ID'),
+  measurementId: readEnv('VITE_FIREBASE_MEASUREMENT_ID'),
+};
+
+const firestoreDatabaseId = readEnv('VITE_FIREBASE_DATABASE_ID');
+
+export const isFirebaseConfigured = Boolean(
+  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId
+);
+
+let app: FirebaseApp | null = null;
+let firestoreInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
+
+if (isFirebaseConfigured) {
+  try {
+    app = initializeApp(firebaseConfig);
+    firestoreInstance = firestoreDatabaseId
+      ? getFirestore(app, firestoreDatabaseId)
+      : getFirestore(app);
+    authInstance = getAuth(app);
+  } catch {
+    app = null;
+    firestoreInstance = null;
+    authInstance = null;
+  }
+}
+
+export const db = firestoreInstance;
+export const auth = authInstance;
 
 export enum OperationType {
   CREATE = 'create',
@@ -63,13 +106,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -83,7 +126,7 @@ export function handleFirestoreError(
 
 let connectionTested = false;
 export async function testFirestoreConnection(): Promise<void> {
-  if (connectionTested) return;
+  if (connectionTested || !db) return;
   connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -98,6 +141,9 @@ export async function testFirestoreConnection(): Promise<void> {
 }
 
 export async function signInWithGoogle(): Promise<User> {
+  if (!auth) {
+    throw new Error('Sinkronisasi cloud belum dikonfigurasi. Musik & playlist tetap tersimpan aman di perangkat.');
+  }
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   const result = await signInWithPopup(auth, provider);
@@ -105,10 +151,15 @@ export async function signInWithGoogle(): Promise<User> {
 }
 
 export async function signOutGoogle(): Promise<void> {
+  if (!auth) return;
   await signOut(auth);
 }
 
 export function subscribeAuth(callback: (user: User | null) => void): () => void {
+  if (!auth) {
+    callback(null);
+    return () => {};
+  }
   return onAuthStateChanged(auth, callback);
 }
 
@@ -142,6 +193,7 @@ export async function backupPlaylistsToCloud(
   uid: string,
   playlists: Playlist[]
 ): Promise<void> {
+  if (!db) return;
   const basePath = `users/${uid}/playlists`;
   for (const pl of playlists.slice(0, 30)) {
     const safeId = sanitizePlaylistId(pl.id);
@@ -182,6 +234,7 @@ export async function backupPlaylistsToCloud(
 }
 
 export async function fetchCloudPlaylists(uid: string): Promise<Playlist[]> {
+  if (!db) return [];
   const basePath = `users/${uid}/playlists`;
   try {
     const q = query(
@@ -224,6 +277,7 @@ export async function fetchCloudPlaylists(uid: string): Promise<Playlist[]> {
 }
 
 export async function deleteCloudPlaylist(uid: string, playlistId: string): Promise<void> {
+  if (!db) return;
   const safeId = sanitizePlaylistId(playlistId);
   const docPath = `users/${uid}/playlists/${safeId}`;
   try {

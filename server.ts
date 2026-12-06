@@ -2034,7 +2034,11 @@ async function startServer() {
       res.json({ items: cached });
       return;
     }
-    const apiKey = process.env.LASTFM_API_KEY || 'b25b959554ed76058ac220b7b2e0a026';
+    const apiKey = (process.env.LASTFM_API_KEY || '').trim();
+    if (!apiKey) {
+      res.json({ items: [] });
+      return;
+    }
     const [geoRes, globalRes] = await Promise.allSettled([
       fetchJsonWithTimeout<{
         tracks?: {

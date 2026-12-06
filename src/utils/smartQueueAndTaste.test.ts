@@ -2613,6 +2613,61 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
   assert.equal(releaseWorkflow.includes('./gradlew assembleRelease'), true);
   assert.equal(releaseWorkflow.includes('softprops/action-gh-release@v2'), true);
   assert.equal(releaseWorkflow.includes('Sounway-${{ github.ref_name }}.apk'), true);
+
+  // 5. Security hardening: zero hardcoded keys, VITE_FIREBASE_* env fallback, strict .gitignore & CI secrets
+  const firebaseSource = fs.readFileSync(path.resolve(process.cwd(), 'src/firebase.ts'), 'utf8');
+  const firebaseConfigJson = fs.readFileSync(
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    'utf8'
+  );
+  const envExample = fs.readFileSync(path.resolve(process.cwd(), '.env.example'), 'utf8');
+  const rootGitignore = fs.readFileSync(path.resolve(process.cwd(), '.gitignore'), 'utf8');
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+
+  assert.equal(/AIza[0-9A-Za-z_-]{10,}/.test(firebaseConfigJson), false);
+  assert.equal(/AIza[0-9A-Za-z_-]{10,}/.test(firebaseSource), false);
+  assert.equal(firebaseSource.includes('firebase-applet-config.json'), false);
+  assert.equal(firebaseSource.includes('VITE_FIREBASE_API_KEY'), true);
+  assert.equal(firebaseSource.includes('isFirebaseConfigured'), true);
+  assert.equal(/process\.env\.LASTFM_API_KEY\s*\|\|\s*['"][0-9a-f]{16,}['"]/i.test(serverSource), false);
+
+  for (const requiredEnv of [
+    'VITE_FIREBASE_API_KEY=',
+    'VITE_FIREBASE_AUTH_DOMAIN=',
+    'VITE_FIREBASE_PROJECT_ID=',
+    'VITE_FIREBASE_STORAGE_BUCKET=',
+    'VITE_FIREBASE_MESSAGING_SENDER_ID=',
+    'VITE_FIREBASE_APP_ID=',
+    'LASTFM_API_KEY=',
+  ]) {
+    assert.equal(envExample.includes(requiredEnv), true, `.env.example must define ${requiredEnv}`);
+  }
+
+  for (const ignoredPattern of [
+    '.env',
+    '.env.*',
+    '!.env.example',
+    'firebase-applet-config.json',
+    '*.jks',
+    '*.keystore',
+    'google-services.json',
+  ]) {
+    assert.equal(
+      rootGitignore.includes(ignoredPattern),
+      true,
+      `.gitignore must block ${ignoredPattern}`
+    );
+  }
+
+  assert.equal(releaseWorkflow.includes('secrets.VITE_FIREBASE_API_KEY'), true);
+  assert.equal(releaseWorkflow.includes('rm -f "${RUNNER_TEMP}/sounway-release.keystore"'), true);
+
+  const firebaseMod = await import('../firebase.ts');
+  assert.equal(firebaseMod.isFirebaseConfigured, false);
+  assert.equal(firebaseMod.db, null);
+  assert.equal(firebaseMod.auth, null);
+  await firebaseMod.testFirestoreConnection();
+  assert.deepEqual(await firebaseMod.fetchCloudPlaylists('guest'), []);
+  const unsub = firebaseMod.subscribeAuth(() => {});
+  unsub();
 });
-
-
