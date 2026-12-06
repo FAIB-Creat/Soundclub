@@ -2612,7 +2612,11 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
   assert.equal(releaseWorkflow.includes('sdkmanager" --licenses'), true);
   assert.equal(releaseWorkflow.includes('platforms;android-34'), true);
   assert.equal(releaseWorkflow.includes('build-tools;34.0.0'), true);
-  assert.equal(releaseWorkflow.includes('run: npm install'), true);
+  assert.equal(releaseWorkflow.includes('run: npm install --legacy-peer-deps'), true);
+  assert.equal(
+    fs.readFileSync(path.resolve(process.cwd(), '.npmrc'), 'utf8').includes('legacy-peer-deps=true'),
+    true
+  );
   assert.equal(releaseWorkflow.includes('chmod +x android/gradlew'), true);
   assert.equal(releaseWorkflow.includes('contents: write'), true);
   assert.equal(releaseWorkflow.includes("node-version: '20'"), true);
