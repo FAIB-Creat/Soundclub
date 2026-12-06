@@ -2608,6 +2608,13 @@ test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-o
   assert.equal(filePathsXml.includes('apk_updates'), true);
   assert.equal(updaterPluginJava.includes('application/vnd.android.package-archive'), true);
   assert.equal(updaterPluginJava.includes('FileProvider.getUriForFile'), true);
+  assert.equal(releaseWorkflow.includes('android-actions/setup-android'), false);
+  assert.equal(releaseWorkflow.includes('sdkmanager" --licenses'), true);
+  assert.equal(releaseWorkflow.includes('platforms;android-34'), true);
+  assert.equal(releaseWorkflow.includes('build-tools;34.0.0'), true);
+  assert.equal(releaseWorkflow.includes('run: npm install'), true);
+  assert.equal(releaseWorkflow.includes('chmod +x android/gradlew'), true);
+  assert.equal(releaseWorkflow.includes('contents: write'), true);
   assert.equal(releaseWorkflow.includes("node-version: '20'"), true);
   assert.equal(releaseWorkflow.includes("java-version: '17'"), true);
   assert.equal(releaseWorkflow.includes('./gradlew assembleRelease'), true);
