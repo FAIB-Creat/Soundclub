@@ -29,7 +29,7 @@ test('formatDuration and parseDurationLabel convert durations accurately', () =>
   assert.equal(parseDurationLabel('LIVE'), 0);
 });
 
-test('effect labels and playback rates match Soundclub specs', () => {
+test('effect labels and playback rates match Sounway specs', () => {
   assert.equal(getEffectLabel('original'), 'Original');
   assert.equal(getEffectLabel('sped_up'), 'Sped Up');
   assert.equal(getEffectLabel('slowed_reverb'), 'Slowed + Reverb');

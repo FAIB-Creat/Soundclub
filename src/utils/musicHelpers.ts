@@ -192,6 +192,40 @@ export function areTitlesSimilar(
   return computeTitleSimilarity(titleA, titleB, artistA, artistB) > threshold;
 }
 
+const MASHUP_OR_VARIANT_RE =
+  /\b(mash\s*up|medley|megamix|cover(?:\s*by)?|originally\s+performed\s+by|live\s+(?:at|in|session|performance|version)|re[\s-]?upload|sped\s*up|slowed(?:\s*\+\s*reverb)?|jedag\s*jedug)\b/i;
+
+export function isMashupOrVariantTitle(title: string, allowRemix = false): boolean {
+  const clean = title.trim();
+  if (!clean) return false;
+  if (MASHUP_OR_VARIANT_RE.test(clean)) return true;
+  if (!allowRemix && /\bremix\b/i.test(clean)) return true;
+
+  // Detect mashup titles formatted like "Song A x Song B" (ignoring parenthetical feat. credits)
+  const withoutParens = clean.replace(/\(.*?\)|\[.*?\]|\{.*?\}/g, ' ').trim();
+  const mashupMatch = withoutParens.match(/^(.+?)\s+x\s+(.+)$/i);
+  if (mashupMatch) {
+    const left = mashupMatch[1].replace(/[^a-z0-9]/gi, '');
+    const right = mashupMatch[2].replace(/[^a-z0-9]/gi, '');
+    if (left.length >= 2 && right.length >= 2) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractMashupTitleParts(title: string, artist?: string): string[] {
+  const withoutParens = title.replace(/\(.*?\)|\[.*?\]|\{.*?\}/g, ' ').trim();
+  if (!/\s+x\s+|\s*\+\s*|\s*\/\s*|\bmash\s*up\b/i.test(withoutParens)) {
+    return [];
+  }
+  const parts = withoutParens
+    .split(/\s+x\s+|\s*\+\s*|\s*\/\s*|\bmash\s*up\b/i)
+    .map((part) => normalizeTitle(part, artist))
+    .filter((norm) => norm.length >= 3);
+  return Array.from(new Set(parts));
+}
+
 export function normalizePipedTrack(item: Record<string, unknown>): Track | null {
   const rawUrl = typeof item.url === 'string' ? item.url : '';
   const title = typeof item.title === 'string' ? item.title.trim() : '';

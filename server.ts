@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { inflateSync } from 'zlib';
 import { parseDurationLabel, upgradeItunesArtwork } from './src/utils/musicHelpers';
 import {
   buildStudioStreamSearchQueries,
@@ -10,6 +11,7 @@ import {
 } from './src/utils/trackMatching';
 import {
   buildServerWordTimeline,
+  parseKrcLyrics,
   parseLrcLyrics,
   parseYrcLyrics,
   pickBestSearchMatch,
@@ -109,7 +111,7 @@ async function fetchJsonWithTimeout<T>(
           })();
     const res = await fetch(url, {
       signal,
-      headers: { 'User-Agent': 'Soundclub/1.0', ...(extraHeaders || {}) },
+      headers: { 'User-Agent': 'Sounway/1.0', ...(extraHeaders || {}) },
     });
     if (!res.ok) return null;
     return (await res.json()) as T;
@@ -1163,6 +1165,7 @@ async function fetchLiveViralTikTokAggregated(): Promise<ViralTikTokPayload> {
 
 async function startServer() {
   const app = express();
+  app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -1816,6 +1819,110 @@ async function startServer() {
       .trim();
   }
 
+  const KRC_XOR_KEY = Buffer.from([
+    64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+  ]);
+
+  function decodeKrcBase64Content(base64Content: string): string {
+    if (!base64Content) return '';
+    try {
+      const rawBuf = Buffer.from(base64Content.trim(), 'base64');
+      if (rawBuf.length <= 4) return '';
+      // Strip 4-byte "krc1" signature before XOR + zlib inflate
+      const encrypted = rawBuf.subarray(4);
+      const xored = Buffer.allocUnsafe(encrypted.length);
+      for (let i = 0; i < encrypted.length; i++) {
+        xored[i] = encrypted[i] ^ KRC_XOR_KEY[i & 15];
+      }
+      const inflated = inflateSync(xored);
+      return inflated.toString('utf8');
+    } catch {
+      return '';
+    }
+  }
+
+  async function fetchKuGouKrcLyrics(
+    cleanTitle: string,
+    cleanArtist: string,
+    officialDuration: number
+  ): Promise<{
+    syncedLines: SyncedLyricLine[];
+    plainLyrics: string;
+    matchedDuration?: number;
+    trackName?: string;
+    artistName?: string;
+  } | null> {
+    const keyword = cleanArtist ? `${cleanArtist} - ${cleanTitle}` : cleanTitle;
+    if (!keyword) return null;
+
+    const durationMs = officialDuration > 20 ? Math.round(officialDuration * 1000) : 0;
+    const searchUrl = `http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(
+      keyword
+    )}${durationMs > 0 ? `&duration=${durationMs}` : ''}`;
+
+    const searchData = await fetchJsonWithTimeout<{
+      candidates?: Array<{
+        id?: string;
+        accesskey?: string;
+        duration?: number;
+        song?: string;
+        singer?: string;
+        score?: number;
+      }>;
+    }>(searchUrl, 2800, {
+      Referer: 'http://lyrics.kugou.com/',
+    });
+
+    const candidates = Array.isArray(searchData?.candidates) ? searchData.candidates : [];
+    if (candidates.length === 0) return null;
+
+    const scoredCandidates = candidates
+      .filter((c) => Boolean(c.id && c.accesskey))
+      .map((c) => {
+        const candDurSec = typeof c.duration === 'number' && c.duration > 0 ? c.duration / 1000 : 0;
+        const matchScore = scoreStrictTrackMatch(
+          cleanTitle,
+          cleanArtist,
+          c.song || cleanTitle,
+          c.singer || cleanArtist
+        );
+        const durDiff =
+          officialDuration > 20 && candDurSec > 20 ? Math.abs(candDurSec - officialDuration) : 0;
+        const withinStrict =
+          officialDuration <= 20 ||
+          candDurSec <= 20 ||
+          isWithinStrictDurationTolerance(candDurSec, officialDuration, 1.5);
+        return { cand: c, candDurSec, matchScore, durDiff, withinStrict };
+      })
+      .filter((entry) => entry.withinStrict && entry.matchScore >= 0)
+      .sort((a, b) => b.matchScore - a.matchScore || a.durDiff - b.durDiff);
+
+    for (const entry of scoredCandidates.slice(0, 2)) {
+      const cand = entry.cand;
+      if (!cand.id || !cand.accesskey) continue;
+      const dlUrl = `http://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(
+        cand.id
+      )}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=krc`;
+      const dlData = await fetchJsonWithTimeout<{ content?: string; fmt?: string }>(dlUrl, 2800, {
+        Referer: 'http://lyrics.kugou.com/',
+      });
+      const decodedKrc = dlData?.content ? decodeKrcBase64Content(dlData.content) : '';
+      if (!decodedKrc) continue;
+      const krcLines = parseKrcLyrics(decodedKrc);
+      if (krcLines.length > 0 && krcLines.some((l) => Boolean(l.words && l.words.length > 0))) {
+        return {
+          syncedLines: krcLines,
+          plainLyrics: krcLines.map((l) => l.text).join('\n'),
+          matchedDuration: entry.candDurSec > 20 ? Math.round(entry.candDurSec) : undefined,
+          trackName: cand.song || cleanTitle,
+          artistName: cand.singer || cleanArtist,
+        };
+      }
+    }
+
+    return null;
+  }
+
   async function fetchNetEaseYrcLyrics(
     cleanTitle: string,
     cleanArtist: string,
@@ -1858,7 +1965,7 @@ async function startServer() {
         const songArtist = Array.isArray(s.artists)
           ? s.artists.map((a) => a.name || '').filter(Boolean).join(', ')
           : '';
-        const songDurSec = typeof s.duration === 'number' && s.duration > 0 ? Math.round(s.duration / 1000) : 0;
+        const songDurSec = typeof s.duration === 'number' && s.duration > 0 ? s.duration / 1000 : 0;
         const matchScore = scoreStrictTrackMatch(
           cleanTitle,
           cleanArtist,
@@ -1869,9 +1976,13 @@ async function startServer() {
           officialDuration > 20 && songDurSec > 20
             ? Math.abs(songDurSec - officialDuration)
             : 0;
-        return { song: s, songArtist, songDurSec, matchScore, durDiff };
+        const withinStrict =
+          officialDuration <= 20 ||
+          songDurSec <= 20 ||
+          isWithinStrictDurationTolerance(songDurSec, officialDuration, 1.5);
+        return { song: s, songArtist, songDurSec, matchScore, durDiff, withinStrict };
       })
-      .filter((entry) => entry.matchScore > 0 && (officialDuration <= 20 || entry.durDiff <= 6))
+      .filter((entry) => entry.matchScore > 0 && entry.withinStrict)
       .sort((a, b) => b.matchScore - a.matchScore || a.durDiff - b.durDiff);
 
     const best = scoredSongs[0];
@@ -1896,7 +2007,7 @@ async function startServer() {
         return {
           syncedLines: yrcLines,
           plainLyrics: yrcLines.map((l) => l.text).join('\n'),
-          matchedDuration: best.songDurSec > 20 ? best.songDurSec : undefined,
+          matchedDuration: best.songDurSec > 20 ? Math.round(best.songDurSec) : undefined,
           trackName: best.song.name || cleanTitle,
           artistName: best.songArtist || cleanArtist,
           source: 'yrc',
@@ -1908,13 +2019,14 @@ async function startServer() {
     if (lrcRaw) {
       const lrcLines = parseLrcLyrics(lrcRaw);
       if (lrcLines.length > 0) {
+        const lrcHasEnhanced = lrcLines.some((l) => Boolean(l.words && l.words.length > 0));
         return {
           syncedLines: lrcLines,
           plainLyrics: lrcLines.map((l) => l.text).join('\n'),
-          matchedDuration: best.songDurSec > 20 ? best.songDurSec : undefined,
+          matchedDuration: best.songDurSec > 20 ? Math.round(best.songDurSec) : undefined,
           trackName: best.song.name || cleanTitle,
           artistName: best.songArtist || cleanArtist,
-          source: 'lrc',
+          source: lrcHasEnhanced ? 'yrc' : 'lrc',
         };
       }
     }
@@ -1966,10 +2078,14 @@ async function startServer() {
     return best;
   }
 
-  app.get('/api/lyrics-sync', async (req, res) => {
-    const rawTitle = cleanLyricQueryParam(req.query.title);
-    const rawArtist = cleanLyricQueryParam(req.query.artist);
-    const parsedDur = Number(req.query.duration || 0);
+  async function handleLyricsSync(req: express.Request, res: express.Response): Promise<void> {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const rawTitle = cleanLyricQueryParam(body.title ?? req.query.title);
+    const rawArtist = cleanLyricQueryParam(body.artist ?? req.query.artist);
+    const parsedDur = Number(body.duration ?? req.query.duration ?? 0);
     const officialDuration =
       Number.isFinite(parsedDur) && parsedDur > 20 && parsedDur <= 3600
         ? Math.round(parsedDur)
@@ -2001,15 +2117,22 @@ async function startServer() {
       return;
     }
 
-    const [yrcSettled, lrclibSettled] = await Promise.allSettled([
+    const [krcSettled, yrcSettled, lrclibSettled] = await Promise.allSettled([
+      fetchKuGouKrcLyrics(cleanTitle, cleanArtist, officialDuration),
       fetchNetEaseYrcLyrics(cleanTitle, cleanArtist, officialDuration),
       fetchLrclibLyricsServer(cleanTitle, cleanArtist, officialDuration),
     ]);
 
+    const krcRes = krcSettled.status === 'fulfilled' ? krcSettled.value : null;
     const neteaseRes = yrcSettled.status === 'fulfilled' ? yrcSettled.value : null;
     const lrclibRecord = lrclibSettled.status === 'fulfilled' ? lrclibSettled.value : null;
     const lrclibLines = lrclibRecord?.syncedLyrics ? parseLrcLyrics(lrclibRecord.syncedLyrics) : [];
     const lrclibHasEnhanced = lrclibLines.some((l) => Boolean(l.words && l.words.length > 0));
+    const lrclibDurValid =
+      officialDuration <= 20 ||
+      !lrclibRecord?.duration ||
+      lrclibRecord.duration <= 20 ||
+      isWithinStrictDurationTolerance(lrclibRecord.duration, officialDuration, 1.5);
 
     let chosenLines: SyncedLyricLine[] = [];
     let chosenPlain = '';
@@ -2019,31 +2142,60 @@ async function startServer() {
     let artistName = cleanArtist;
     const instrumental = Boolean(lrclibRecord?.instrumental);
 
-    if (neteaseRes && neteaseRes.source === 'yrc' && neteaseRes.syncedLines.length > 0) {
+    // Source 1A: KuGou KRC real syllable timestamps
+    if (krcRes && krcRes.syncedLines.length > 0) {
+      chosenLines = krcRes.syncedLines;
+      chosenPlain = (lrclibRecord?.plainLyrics || krcRes.plainLyrics).trim();
+      chosenMatchedDur =
+        krcRes.matchedDuration ??
+        (typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
+          ? lrclibRecord.duration
+          : undefined);
+      chosenSource = 'krc';
+      trackName = krcRes.trackName || lrclibRecord?.trackName || cleanTitle;
+      artistName = krcRes.artistName || lrclibRecord?.artistName || cleanArtist;
+    }
+    // Source 1B: NetEase YRC real syllable/word timestamps
+    else if (neteaseRes && neteaseRes.source === 'yrc' && neteaseRes.syncedLines.length > 0) {
       chosenLines = neteaseRes.syncedLines;
       chosenPlain = (lrclibRecord?.plainLyrics || neteaseRes.plainLyrics).trim();
       chosenMatchedDur =
-        typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
+        neteaseRes.matchedDuration ??
+        (typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
           ? lrclibRecord.duration
-          : neteaseRes.matchedDuration;
+          : undefined);
       chosenSource = 'yrc';
       trackName = lrclibRecord?.trackName || neteaseRes.trackName || cleanTitle;
       artistName = lrclibRecord?.artistName || neteaseRes.artistName || cleanArtist;
-    } else if (lrclibLines.length > 0) {
+    }
+    // Source 2: LRCLIB Enhanced LRC (<mm:ss.xx>) within strict <= 1.5s duration tolerance
+    else if (lrclibHasEnhanced && lrclibDurValid && lrclibLines.length > 0) {
       chosenLines = lrclibLines;
       chosenPlain = (lrclibRecord?.plainLyrics || '').trim();
       chosenMatchedDur =
         typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
           ? lrclibRecord.duration
           : undefined;
-      chosenSource = lrclibHasEnhanced ? 'enhanced_lrc' : 'phonetic_lrc';
+      chosenSource = 'enhanced_lrc';
+      trackName = lrclibRecord?.trackName || cleanTitle;
+      artistName = lrclibRecord?.artistName || cleanArtist;
+    }
+    // Fallback Mode: Line-Only LRC (strictly whole lines, ZERO guessed per-word timestamps)
+    else if (lrclibLines.length > 0) {
+      chosenLines = lrclibLines.map((l) => ({ time: l.time, text: l.text }));
+      chosenPlain = (lrclibRecord?.plainLyrics || '').trim();
+      chosenMatchedDur =
+        typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
+          ? lrclibRecord.duration
+          : undefined;
+      chosenSource = 'line_sync';
       trackName = lrclibRecord?.trackName || cleanTitle;
       artistName = lrclibRecord?.artistName || cleanArtist;
     } else if (neteaseRes && neteaseRes.syncedLines.length > 0) {
-      chosenLines = neteaseRes.syncedLines;
+      chosenLines = neteaseRes.syncedLines.map((l) => ({ time: l.time, text: l.text }));
       chosenPlain = neteaseRes.plainLyrics.trim();
       chosenMatchedDur = neteaseRes.matchedDuration;
-      chosenSource = 'phonetic_lrc';
+      chosenSource = 'line_sync';
       trackName = neteaseRes.trackName || cleanTitle;
       artistName = neteaseRes.artistName || cleanArtist;
     } else if (lrclibRecord?.plainLyrics) {
@@ -2075,7 +2227,7 @@ async function startServer() {
             ? chosenSource
             : timeline.hasEnhancedWords
             ? 'enhanced_lrc'
-            : 'phonetic_lrc'
+            : 'line_sync'
           : 'none',
     };
 
@@ -2084,7 +2236,10 @@ async function startServer() {
     }
 
     res.json(payload);
-  });
+  }
+
+  app.post('/api/lyrics-sync', handleLyricsSync);
+  app.get('/api/lyrics-sync', handleLyricsSync);
 
   // Audio stream proxy for CORS-enabled Web Audio API processing (8D, Reverb, Auto-Mastering)
   app.get('/api/audio-proxy', async (req, res) => {
@@ -2100,7 +2255,7 @@ async function startServer() {
 
     try {
       const headers: Record<string, string> = {
-        'User-Agent': 'Soundclub/1.0',
+        'User-Agent': 'Sounway/1.0',
       };
       if (typeof req.headers.range === 'string') {
         headers['Range'] = req.headers.range;
@@ -2172,7 +2327,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Soundclub server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Sounway server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

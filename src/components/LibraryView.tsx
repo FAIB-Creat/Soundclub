@@ -160,14 +160,14 @@ export function LibraryView({
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-white/6 bg-[#121216] rounded-2xl border border-white/6 overflow-hidden">
+          <div className="divide-y divide-white/[0.05] surface-obsidian rounded-2xl ring-1 ring-white/[0.05] overflow-hidden">
             {likedTracks.map((track) => {
               const isCurrent = currentTrack?.id === track.id;
               return (
               <div
                 key={track.id}
-                className={`flex items-center gap-2 px-3 py-2.5 transition-colors ${
-                  isCurrent ? 'bg-white/[0.07]' : 'hover:bg-white/[0.03]'
+                className={`flex items-center gap-2 px-3 py-2.5 transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] ${
+                  isCurrent ? 'bg-white/[0.08]' : 'hover:bg-white/[0.04]'
                 }`}
               >
                 <button
@@ -187,11 +187,12 @@ export function LibraryView({
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {isCurrent && (
-                        <span
-                          className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                          aria-hidden="true"
-                        />
+                      {isCurrent && isPlaying && !isLoading && (
+                        <span className="flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                          <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
+                          <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
+                          <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
+                        </span>
                       )}
                       <p className="text-sm font-medium text-[#F4F4F5] truncate">
                         {track.title}
@@ -289,14 +290,14 @@ export function LibraryView({
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-white/6 bg-[#121216] rounded-2xl border border-white/6 overflow-hidden">
+          <div className="divide-y divide-white/[0.05] surface-obsidian rounded-2xl ring-1 ring-white/[0.05] overflow-hidden">
             {activePlaylist.tracks.map((item) => {
               const isCurrent = currentTrack?.id === item.track.id;
               return (
               <div
                 key={item.track.id}
-                className={`flex items-center gap-2 px-3 py-2.5 transition-colors ${
-                  isCurrent ? 'bg-white/[0.07]' : 'hover:bg-white/[0.03]'
+                className={`flex items-center gap-2 px-3 py-2.5 transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] ${
+                  isCurrent ? 'bg-white/[0.08]' : 'hover:bg-white/[0.04]'
                 }`}
               >
                 <button
@@ -316,11 +317,12 @@ export function LibraryView({
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {isCurrent && (
-                        <span
-                          className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                          aria-hidden="true"
-                        />
+                      {isCurrent && isPlaying && !isLoading && (
+                        <span className="flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                          <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
+                          <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
+                          <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
+                        </span>
                       )}
                       <p className="text-sm font-medium text-[#F4F4F5] truncate">
                         {item.track.title}
@@ -450,10 +452,10 @@ export function LibraryView({
       <button
         type="button"
         onClick={() => setSelectedView('liked')}
-        className="w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-[#121216] border border-white/8 hover:bg-[#17171D] transition-colors text-left"
+        className="w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05] active:scale-[0.96] text-left"
       >
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-13 h-13 rounded-xl bg-white/[0.06] border border-white/10 flex items-center justify-center text-white shrink-0">
+          <div className="w-13 h-13 rounded-xl bg-white/[0.06] ring-1 ring-white/[0.08] flex items-center justify-center text-white shrink-0">
             <Heart size={22} fill="currentColor" className="text-rose-400" />
           </div>
           <div className="min-w-0">
@@ -483,10 +485,10 @@ export function LibraryView({
               <circle cx="50" cy="50" r="35" stroke="currentColor" strokeOpacity="0.12" strokeWidth="1" />
               <circle cx="50" cy="50" r="27" stroke="currentColor" strokeOpacity="0.1" strokeWidth="1" />
               <circle cx="50" cy="50" r="19" stroke="currentColor" strokeOpacity="0.14" strokeWidth="1" />
-              <circle cx="50" cy="50" r="13" fill="url(#soundclubVinylLabel)" />
+              <circle cx="50" cy="50" r="13" fill="url(#sounwayVinylLabel)" />
               <circle cx="50" cy="50" r="3.5" fill="#0A0A0C" />
               <defs>
-                <linearGradient id="soundclubVinylLabel" x1="37" y1="37" x2="63" y2="63" gradientUnits="userSpaceOnUse">
+                <linearGradient id="sounwayVinylLabel" x1="37" y1="37" x2="63" y2="63" gradientUnits="userSpaceOnUse">
                   <stop stopColor="#F4F4F5" stopOpacity="0.85" />
                   <stop offset="1" stopColor="#A1A1AA" stopOpacity="0.55" />
                 </linearGradient>
@@ -515,13 +517,13 @@ export function LibraryView({
       ) : (
         <section className="space-y-2.5" aria-label="Daftar Playlist">
           <h2 className="text-sm font-semibold text-[#A1A1AA]">Playlist Saya</h2>
-          <div className="divide-y divide-white/6 bg-[#121216] rounded-2xl border border-white/8 overflow-hidden">
+          <div className="divide-y divide-white/[0.05] surface-obsidian rounded-2xl ring-1 ring-white/[0.05] overflow-hidden">
             {playlists.map((pl) => (
               <button
                 key={pl.id}
                 type="button"
                 onClick={() => setSelectedView(pl.id)}
-                className="w-full flex items-center justify-between gap-3 px-3.5 py-3 text-left hover:bg-white/[0.03] transition-colors min-h-[72px]"
+                className="w-full flex items-center justify-between gap-3 px-3.5 py-3 text-left hover:bg-white/[0.04] active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] min-h-[72px]"
               >
                 <div className="flex items-center gap-3.5 flex-1 min-w-0">
                   <PlaylistCollage tracks={pl.tracks} name={pl.name} />

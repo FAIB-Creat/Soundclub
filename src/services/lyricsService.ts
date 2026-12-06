@@ -26,7 +26,7 @@ export interface WordTimelineItem {
   lineIndex: number;
 }
 
-export type LyricsWordSource = 'yrc' | 'enhanced_lrc' | 'phonetic_lrc' | 'none';
+export type LyricsWordSource = 'krc' | 'yrc' | 'enhanced_lrc' | 'line_sync' | 'none';
 
 export interface LyricsResult {
   syncedLines: SyncedLyricLine[];
@@ -55,7 +55,7 @@ export interface LrclibRecord {
 
 const MAX_LYRICS_CACHE = 40;
 const MAX_TRANSLATION_CACHE = 25;
-const STORAGE_TR_KEY = 'soundclub_lyrics_tr_v1';
+const STORAGE_TR_KEY = 'sounway_lyrics_tr_v1';
 
 const lyricsCache = new Map<string, LyricsResult>();
 const translationCache = new Map<string, LyricsTranslationResult>();
@@ -206,7 +206,7 @@ function parseEnhancedWordsSegment(
   }
 
   // Group contiguous syllable pieces (no whitespace gap between tags) into whole words
-  // while preserving exact per-syllable timestamps, or split multi-word chunks phonetically.
+  // preserving only authentic per-word/syllable timestamps (zero math guessing).
   interface TimedWordChunk {
     parts: Array<{ text: string; startTime: number; endTime: number }>;
   }
@@ -220,69 +220,30 @@ function parseEnhancedWordsSegment(
         ? pieces[i + 1].startTime
         : explicitLineEnd !== null && explicitLineEnd > piece.startTime
         ? explicitLineEnd
-        : piece.startTime + Math.max(0.24, piece.rawText.split(/\s+/).length * 0.28);
+        : piece.startTime + 0.32;
 
-    const subWords = piece.rawText.split(/\s+/).filter(Boolean);
-    if (subWords.length === 1) {
-      const prevPiece = i > 0 ? pieces[i - 1] : null;
-      const joinedWithPrev =
-        prevPiece !== null &&
-        !prevPiece.hasTrailingSpace &&
-        !piece.hasLeadingSpace &&
-        wordChunks.length > 0;
+    const cleanSegmentText = piece.rawText.replace(/\s+/g, ' ').trim();
+    if (!cleanSegmentText) continue;
 
-      const part = {
-        text: subWords[0],
-        startTime: piece.startTime,
-        endTime: Math.max(piece.startTime + 0.06, nextStart),
-      };
+    const prevPiece = i > 0 ? pieces[i - 1] : null;
+    const isSingleWord = !/\s/.test(cleanSegmentText);
+    const joinedWithPrev =
+      isSingleWord &&
+      prevPiece !== null &&
+      !prevPiece.hasTrailingSpace &&
+      !piece.hasLeadingSpace &&
+      wordChunks.length > 0;
 
-      if (joinedWithPrev) {
-        wordChunks[wordChunks.length - 1].parts.push(part);
-      } else {
-        wordChunks.push({ parts: [part] });
-      }
-    } else if (subWords.length > 1) {
-      const segDur = Math.max(0.14, nextStart - piece.startTime);
-      const weights = subWords.map((w, idx) => {
-        const syl = estimateWordSyllables(w);
-        const pause = idx < subWords.length - 1 ? getPunctuationBreathPauseSeconds(w) : 0;
-        return { syl, pause };
-      });
-      const totalPause = Math.min(
-        segDur * 0.45,
-        weights.reduce((acc, w) => acc + w.pause, 0)
-      );
-      const pauseScale =
-        weights.reduce((acc, w) => acc + w.pause, 0) > 0
-          ? totalPause / weights.reduce((acc, w) => acc + w.pause, 0)
-          : 0;
-      const activeVocalSec = Math.max(0.12, segDur - totalPause);
-      const totalSyl = weights.reduce((acc, w) => acc + w.syl, 0) || 1;
+    const part = {
+      text: cleanSegmentText,
+      startTime: piece.startTime,
+      endTime: Math.max(piece.startTime + 0.05, nextStart),
+    };
 
-      let cursorSec = piece.startTime;
-      subWords.forEach((w, idx) => {
-        const wordDur = (weights[idx].syl / totalSyl) * activeVocalSec;
-        const startT = cursorSec;
-        const endT = Math.max(startT + 0.05, startT + wordDur);
-        const part = { text: w, startTime: startT, endTime: endT };
-
-        const prevPiece = i > 0 ? pieces[i - 1] : null;
-        const joinedWithPrev =
-          idx === 0 &&
-          prevPiece !== null &&
-          !prevPiece.hasTrailingSpace &&
-          !piece.hasLeadingSpace &&
-          wordChunks.length > 0;
-
-        if (joinedWithPrev) {
-          wordChunks[wordChunks.length - 1].parts.push(part);
-        } else {
-          wordChunks.push({ parts: [part] });
-        }
-
-        cursorSec = endT + weights[idx].pause * pauseScale;
-      });
+    if (joinedWithPrev) {
+      wordChunks[wordChunks.length - 1].parts.push(part);
+    } else {
+      wordChunks.push({ parts: [part] });
     }
   }
 
@@ -294,7 +255,7 @@ function parseEnhancedWordsSegment(
       return {
         text: fullText,
         startTime: firstPart.startTime,
-        endTime: Math.max(firstPart.startTime + 0.06, lastPart.endTime),
+        endTime: Math.max(firstPart.startTime + 0.05, lastPart.endTime),
       };
     }
     const totalChars = Math.max(1, fullText.length);
@@ -306,7 +267,7 @@ function parseEnhancedWordsSegment(
       return {
         text: part.text,
         startTime: part.startTime,
-        endTime: Math.max(part.startTime + 0.05, part.endTime),
+        endTime: Math.max(part.startTime + 0.04, part.endTime),
         charStartRatio,
         charEndRatio,
       };
@@ -314,7 +275,7 @@ function parseEnhancedWordsSegment(
     return {
       text: fullText,
       startTime: firstPart.startTime,
-      endTime: Math.max(firstPart.startTime + 0.06, lastPart.endTime),
+      endTime: Math.max(firstPart.startTime + 0.05, lastPart.endTime),
       syllables,
     };
   });
@@ -459,47 +420,18 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
     const wordChunks: Array<{ parts: YrcPiece[] }> = [];
     for (let i = 0; i < pieces.length; i++) {
       const p = pieces[i];
-      const subWords = p.text.split(/\s+/).filter(Boolean);
-      if (subWords.length === 1) {
-        const prev = i > 0 ? pieces[i - 1] : null;
-        const joinWithPrev =
-          prev !== null &&
-          !prev.hasTrailingSpace &&
-          !p.hasLeadingSpace &&
-          wordChunks.length > 0;
-        if (joinWithPrev) {
-          wordChunks[wordChunks.length - 1].parts.push(p);
-        } else {
-          wordChunks.push({ parts: [p] });
-        }
+      const isSingleWord = !/\s/.test(p.text);
+      const prev = i > 0 ? pieces[i - 1] : null;
+      const joinWithPrev =
+        isSingleWord &&
+        prev !== null &&
+        !prev.hasTrailingSpace &&
+        !p.hasLeadingSpace &&
+        wordChunks.length > 0;
+      if (joinWithPrev) {
+        wordChunks[wordChunks.length - 1].parts.push(p);
       } else {
-        const span = Math.max(0.1, p.endTime - p.startTime);
-        const totalSyl =
-          subWords.reduce((acc, w) => acc + estimateWordSyllables(w), 0) || 1;
-        let cur = p.startTime;
-        subWords.forEach((sw, idx) => {
-          const wSpan = (estimateWordSyllables(sw) / totalSyl) * span;
-          const subPiece: YrcPiece = {
-            text: sw,
-            startTime: cur,
-            endTime: Math.max(cur + 0.05, cur + wSpan),
-            hasLeadingSpace: idx > 0 || p.hasLeadingSpace,
-            hasTrailingSpace: idx < subWords.length - 1 || p.hasTrailingSpace,
-          };
-          cur = subPiece.endTime;
-          const prev = i > 0 ? pieces[i - 1] : null;
-          const joinWithPrev =
-            idx === 0 &&
-            prev !== null &&
-            !prev.hasTrailingSpace &&
-            !p.hasLeadingSpace &&
-            wordChunks.length > 0;
-          if (joinWithPrev) {
-            wordChunks[wordChunks.length - 1].parts.push(subPiece);
-          } else {
-            wordChunks.push({ parts: [subPiece] });
-          }
-        });
+        wordChunks.push({ parts: [p] });
       }
     }
 
@@ -511,7 +443,7 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
         return {
           text: fullText,
           startTime: first.startTime,
-          endTime: Math.max(first.startTime + 0.05, last.endTime),
+          endTime: Math.max(first.startTime + 0.04, last.endTime),
         };
       }
       const totalChars = Math.max(1, fullText.length);
@@ -531,7 +463,7 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
       return {
         text: fullText,
         startTime: first.startTime,
-        endTime: Math.max(first.startTime + 0.05, last.endTime),
+        endTime: Math.max(first.startTime + 0.04, last.endTime),
         syllables,
       };
     });
@@ -544,7 +476,7 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
     if (words.length > 0) {
       const last = words[words.length - 1];
       if (last.endTime > lineMaxEnd + 0.15) {
-        last.endTime = Math.max(last.startTime + 0.06, lineMaxEnd);
+        last.endTime = Math.max(last.startTime + 0.05, lineMaxEnd);
       }
     }
 
@@ -562,7 +494,150 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
     if (words && words.length > 0) {
       const last = words[words.length - 1];
       if (last.endTime > nextTime) {
-        last.endTime = Math.max(last.startTime + 0.06, nextTime - 0.03);
+        last.endTime = Math.max(last.startTime + 0.05, nextTime - 0.02);
+      }
+    }
+  }
+
+  return sorted;
+}
+
+const KRC_HEADER_RE = /^\[(?:id|ar|ti|al|by|hash|sign|total|offset|language):/i;
+const KRC_LINE_RE = /^\[(\d+),(\d+)\](.*)$/;
+const KRC_WORD_RE = /<(\d+),(\d+),(\d+)>([^<]*)/g;
+
+/**
+ * Parses KuGou syllable-level KRC karaoke lyrics:
+ * `[lineStartMs,lineDurMs]<wordOffsetMs,wordDurMs,0>syllable<wordOffsetMs,wordDurMs,0>syllable...`
+ * Converts relative millisecond offsets to exact seconds and merges contiguous syllables
+ * into word objects with true syllable timing keyframes (zero mathematical guessing).
+ */
+export function parseKrcLyrics(krcText: string): SyncedLyricLine[] {
+  if (!krcText) return [];
+  const rawLines = krcText.split(/\r?\n/);
+  const parsed: SyncedLyricLine[] = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || KRC_HEADER_RE.test(trimmed)) continue;
+
+    const lineMatch = trimmed.match(KRC_LINE_RE);
+    if (!lineMatch) continue;
+
+    const lineStartMs = Number(lineMatch[1]);
+    const lineDurMs = Number(lineMatch[2]);
+    const body = lineMatch[3] || '';
+    if (!Number.isFinite(lineStartMs) || !Number.isFinite(lineDurMs) || !body.trim()) continue;
+
+    const matches = Array.from(body.matchAll(KRC_WORD_RE));
+    if (matches.length === 0) continue;
+
+    interface KrcPiece {
+      text: string;
+      startTime: number;
+      endTime: number;
+      hasLeadingSpace: boolean;
+      hasTrailingSpace: boolean;
+    }
+
+    const pieces: KrcPiece[] = [];
+    for (const m of matches) {
+      const offsetMs = Number(m[1]);
+      const durMs = Math.max(40, Number(m[2]));
+      const rawSlice = m[4] || '';
+      const cleanSeg = rawSlice.replace(/\s+/g, ' ').trim();
+      if (!Number.isFinite(offsetMs) || !cleanSeg) continue;
+      const startTime = (lineStartMs + offsetMs) / 1000;
+      const endTime = Math.max(startTime + 0.04, startTime + durMs / 1000);
+      pieces.push({
+        text: cleanSeg,
+        startTime,
+        endTime,
+        hasLeadingSpace: /^\s/.test(rawSlice),
+        hasTrailingSpace: /\s$/.test(rawSlice),
+      });
+    }
+
+    if (pieces.length === 0) continue;
+
+    const wordChunks: Array<{ parts: KrcPiece[] }> = [];
+    for (let i = 0; i < pieces.length; i++) {
+      const p = pieces[i];
+      const isSingleWord = !/\s/.test(p.text);
+      const prev = i > 0 ? pieces[i - 1] : null;
+      const joinWithPrev =
+        isSingleWord &&
+        prev !== null &&
+        !prev.hasTrailingSpace &&
+        !p.hasLeadingSpace &&
+        wordChunks.length > 0;
+      if (joinWithPrev) {
+        wordChunks[wordChunks.length - 1].parts.push(p);
+      } else {
+        wordChunks.push({ parts: [p] });
+      }
+    }
+
+    const words: EnhancedWordTimestamp[] = wordChunks.map((chunk) => {
+      const fullText = chunk.parts.map((pt) => pt.text).join('');
+      const first = chunk.parts[0];
+      const last = chunk.parts[chunk.parts.length - 1];
+      if (chunk.parts.length === 1) {
+        return {
+          text: fullText,
+          startTime: Number(first.startTime.toFixed(3)),
+          endTime: Number(Math.max(first.startTime + 0.04, last.endTime).toFixed(3)),
+        };
+      }
+      const totalChars = Math.max(1, fullText.length);
+      let charCursor = 0;
+      const syllables: EnhancedSyllableTiming[] = chunk.parts.map((pt) => {
+        const charStartRatio = charCursor / totalChars;
+        charCursor += pt.text.length;
+        const charEndRatio = charCursor / totalChars;
+        return {
+          text: pt.text,
+          startTime: Number(pt.startTime.toFixed(3)),
+          endTime: Number(Math.max(pt.startTime + 0.04, pt.endTime).toFixed(3)),
+          charStartRatio,
+          charEndRatio,
+        };
+      });
+      return {
+        text: fullText,
+        startTime: Number(first.startTime.toFixed(3)),
+        endTime: Number(Math.max(first.startTime + 0.04, last.endTime).toFixed(3)),
+        syllables,
+      };
+    });
+
+    const cleanLineText = words.map((w) => w.text).join(' ').trim();
+    if (!cleanLineText || YRC_CREDIT_LINE_RE.test(cleanLineText)) continue;
+
+    const lineStartSec = lineStartMs / 1000;
+    const lineMaxEnd = lineStartSec + Math.max(0.2, lineDurMs / 1000);
+    if (words.length > 0) {
+      const last = words[words.length - 1];
+      if (last.endTime > lineMaxEnd + 0.15) {
+        last.endTime = Number(Math.max(last.startTime + 0.05, lineMaxEnd).toFixed(3));
+      }
+    }
+
+    parsed.push({
+      time: Number(lineStartSec.toFixed(3)),
+      text: cleanLineText,
+      words,
+    });
+  }
+
+  const sorted = parsed.sort((a, b) => a.time - b.time);
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const words = sorted[i].words;
+    const nextTime = sorted[i + 1].time;
+    if (words && words.length > 0) {
+      const last = words[words.length - 1];
+      if (last.endTime > nextTime) {
+        last.endTime = Number(Math.max(last.startTime + 0.05, nextTime - 0.02).toFixed(3));
       }
     }
   }
@@ -571,13 +646,13 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
 }
 
 /**
- * Ensures every synced lyric line carries resolved per-word timestamps (`startTime`, `endTime`),
- * clamping singing duration strictly before any instrumental gap so the last word never drags,
- * and builds the unified flat `wordTimeline` array.
+ * Preserves authentic syllable/word timestamps (`KRC` / `YRC` / `Enhanced LRC`) verbatim and builds
+ * the flat `wordTimeline` ONLY for lines with true word-level timestamps.
+ * Plain line-synced LRC lines stay strictly Line-Only (zero mathematical word guessing).
  */
 export function buildServerWordTimeline(
   syncedLines: SyncedLyricLine[],
-  totalDuration?: number
+  _totalDuration?: number
 ): {
   syncedLines: SyncedLyricLine[];
   wordTimeline: WordTimelineItem[];
@@ -590,44 +665,21 @@ export function buildServerWordTimeline(
   let hasEnhancedWords = false;
   const wordTimeline: WordTimelineItem[] = [];
 
-  const enrichedLines: SyncedLyricLine[] = syncedLines.map((line, lineIdx) => {
-    const nextLine = syncedLines[lineIdx + 1];
+  const normalizedLines: SyncedLyricLine[] = syncedLines.map((line, lineIdx) => {
     const meta = buildLineWordTimings(line.text, line.words);
-    if (meta.hasEnhancedTimestamps) {
-      hasEnhancedWords = true;
+    if (!meta.hasEnhancedTimestamps || meta.words.length === 0) {
+      return {
+        time: line.time,
+        text: line.text,
+      };
     }
 
-    const totalPauses = meta.words.reduce((acc, w) => acc + w.pauseAfterSec, 0);
-    const totalVocalWeight = meta.words.reduce(
-      (acc, w) => acc + (w.vocalWeight || w.syllables || 1),
-      0
-    );
-    const syllableBasis = Math.max(meta.totalSyllables, meta.words.length);
-    const naturalSingDuration = Math.max(
-      0.9,
-      Math.min(8.5, Math.max(totalVocalWeight, syllableBasis * 0.85) * 0.34 + totalPauses)
-    );
-
-    const rawGap = nextLine
-      ? Math.max(0.45, nextLine.time - line.time)
-      : totalDuration && totalDuration > line.time
-      ? Math.max(naturalSingDuration, Math.min(8.5, totalDuration - line.time))
-      : naturalSingDuration;
-
-    // Trim singing window strictly before instrumental breaks (>4s gap) & next line entry
-    const isLongGapBeforeMelody = Boolean(nextLine && rawGap > 4);
-    const maxNonOverlapDur = nextLine ? Math.max(0.4, rawGap - 0.04) : rawGap;
-    const singDuration = meta.hasEnhancedTimestamps
-      ? Math.min(maxNonOverlapDur, naturalSingDuration)
-      : isLongGapBeforeMelody
-      ? Math.min(maxNonOverlapDur, Math.min(3.5, naturalSingDuration))
-      : Math.min(maxNonOverlapDur, Math.max(naturalSingDuration, rawGap * 0.9));
-
-    const schedules = resolveLineWordSchedules(meta, line.time, singDuration);
-    const words: EnhancedWordTimestamp[] = meta.words.map((slot, wIdx) => {
-      const sched = schedules[wIdx];
-      const startTime = Number((sched?.startSec ?? line.time).toFixed(3));
-      const endTime = Number(Math.max(startTime + 0.05, sched?.endSec ?? startTime + 0.25).toFixed(3));
+    hasEnhancedWords = true;
+    const words: EnhancedWordTimestamp[] = meta.words.map((slot) => {
+      const startTime = Number((slot.exactStartTime ?? line.time).toFixed(3));
+      const endTime = Number(
+        Math.max(startTime + 0.04, slot.exactEndTime ?? startTime + 0.25).toFixed(3)
+      );
       wordTimeline.push({
         word: slot.text,
         start: startTime,
@@ -645,25 +697,30 @@ export function buildServerWordTimeline(
     return {
       time: line.time,
       text: line.text,
-      ...(words.length > 0 ? { words } : {}),
+      words,
     };
   });
 
   return {
-    syncedLines: enrichedLines,
+    syncedLines: normalizedLines,
     wordTimeline,
     hasEnhancedWords,
   };
 }
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 5000, signal?: AbortSignal): Promise<T | null> {
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs = 5000,
+  signal?: AbortSignal,
+  init?: RequestInit
+): Promise<T | null> {
   if (signal?.aborted) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(url, { ...(init || {}), signal: controller.signal });
     if (!res.ok) return null;
     return (await res.json()) as T;
   } catch {
@@ -790,7 +847,7 @@ export async function fetchTrackLyrics(
     return cached;
   }
 
-  // 0. Server-side Automatic Word-Level Lock (/api/lyrics-sync: YRC + LRCLIB + phonetic wordTimeline)
+  // 0. Server-side True Syllable-Level Lock (POST /api/lyrics-sync: KuGou KRC + NetEase YRC + LRCLIB Enhanced LRC)
   const isWebOrigin =
     typeof window !== 'undefined' &&
     (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
@@ -798,15 +855,19 @@ export async function fetchTrackLyrics(
 
   if (isWebOrigin && cleanTitle) {
     try {
-      const syncParams = new URLSearchParams({ title: cleanTitle });
-      if (cleanArtist) syncParams.set('artist', cleanArtist);
-      if (hasExpectedDuration) {
-        syncParams.set('duration', String(Math.round(expectedDuration as number)));
-      }
       const serverLyrics = await fetchJsonWithTimeout<LyricsResult>(
-        `/api/lyrics-sync?${syncParams.toString()}`,
-        4800,
-        signal
+        '/api/lyrics-sync',
+        5200,
+        signal,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: cleanTitle,
+            artist: cleanArtist || undefined,
+            duration: hasExpectedDuration ? Math.round(expectedDuration as number) : undefined,
+          }),
+        }
       );
       if (
         serverLyrics &&
@@ -889,7 +950,7 @@ export async function fetchTrackLyrics(
       wordLevelSource: timeline.hasEnhancedWords
         ? 'enhanced_lrc'
         : timeline.syncedLines.length > 0
-        ? 'phonetic_lrc'
+        ? 'line_sync'
         : 'none',
     };
     setBoundedMap(lyricsCache, cacheKey, enriched, MAX_LYRICS_CACHE);
@@ -920,7 +981,7 @@ export async function fetchTrackLyrics(
         wordLevelSource: timeline.hasEnhancedWords
           ? 'enhanced_lrc'
           : timeline.syncedLines.length > 0
-          ? 'phonetic_lrc'
+          ? 'line_sync'
           : 'none',
       };
       setBoundedMap(lyricsCache, cacheKey, enriched, MAX_LYRICS_CACHE);
@@ -1070,90 +1131,6 @@ export interface ResolvedWordSchedule {
   hasExactTimestamp: boolean;
 }
 
-/**
- * Counts vocalic syllables using vowel clusters (a, i, u, e, o).
- * Consecutive vowels (e.g. "ai", "au", "ou", "ea") count as 1 syllable,
- * ignoring consonant length ("bukan jumlah huruf mati").
- */
-export function estimateWordSyllables(word: string): number {
-  const trimmed = word.trim();
-  if (!trimmed) return 0;
-
-  const alpha = trimmed
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-
-  if (!alpha) return 1;
-  if (/^\d+$/.test(alpha)) return Math.max(1, alpha.length);
-
-  const vowelClusters = alpha.match(/[aeiou]+/g);
-  if (vowelClusters && vowelClusters.length > 0) {
-    let count = vowelClusters.length;
-    if (
-      alpha.length >= 4 &&
-      /[^aeiou]e$/.test(alpha) &&
-      !/[^aeiou]le$/.test(alpha) &&
-      count > 1
-    ) {
-      count -= 1;
-    }
-    return Math.max(1, count);
-  }
-
-  // Fallback for vowel-less words like "my", "fly", "sky", "why", "rhythm"
-  const yClusters = alpha.match(/y+/g);
-  return Math.max(1, yClusters ? yClusters.length : 1);
-}
-
-/**
- * Real breath pause in seconds after mid-line punctuation:
- * - Comma / semicolon / dash (, ; — –): 220ms
- * - Period / question / exclamation (. ? ! …): 350ms
- */
-export function getPunctuationBreathPauseSeconds(wordToken: string): number {
-  const trimmed = wordToken.trim();
-  if (/[.!?…]["')\]”’]*$/.test(trimmed)) return 0.35;
-  if (/[,;—–:]["')\]”’]*$/.test(trimmed)) return 0.22;
-  return 0;
-}
-
-function normalizeTokenForRepetition(token: string): string {
-  return token
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-}
-
-/**
- * Detects end-of-line echoed / repeated phrases like "tell you, tell you" or
- * "sell you, sell you" so the repeated tail gets tempo acceleration matching
- * the vocal beat instead of dragging slowly.
- */
-export function detectRepeatedTailStartIndex(wordTokens: string[]): number {
-  const n = wordTokens.length;
-  if (n < 2) return -1;
-
-  const normalized = wordTokens.map(normalizeTokenForRepetition);
-  for (let phraseLen = Math.min(3, Math.floor(n / 2)); phraseLen >= 1; phraseLen--) {
-    const tailStart = n - phraseLen;
-    const prevStart = n - phraseLen * 2;
-    let allMatch = true;
-    for (let k = 0; k < phraseLen; k++) {
-      if (!normalized[prevStart + k] || normalized[prevStart + k] !== normalized[tailStart + k]) {
-        allMatch = false;
-        break;
-      }
-    }
-    if (allMatch) {
-      return tailStart;
-    }
-  }
-  return -1;
-}
-
 export function buildLineWordTimings(
   text: string,
   enhancedWords?: EnhancedWordTimestamp[]
@@ -1161,7 +1138,6 @@ export function buildLineWordTimings(
   if (enhancedWords && enhancedWords.length > 0) {
     const tokens: string[] = [];
     const words: WordTimingSlot[] = [];
-    let totalSyllables = 0;
 
     const lineStart = enhancedWords[0].startTime;
     const lineEnd = Math.max(
@@ -1174,13 +1150,11 @@ export function buildLineWordTimings(
       if (idx > 0) tokens.push(' ');
       const tokenIndex = tokens.length;
       tokens.push(ew.text);
-      const syllables = estimateWordSyllables(ew.text);
-      totalSyllables += syllables;
       words.push({
         tokenIndex,
         text: ew.text,
-        syllables,
-        vocalWeight: syllables,
+        syllables: ew.syllables?.length || 1,
+        vocalWeight: 1,
         pauseAfterSec: 0,
         startFrac: Math.max(0, Math.min(1, (ew.startTime - lineStart) / totalSpan)),
         endFrac: Math.max(0, Math.min(1, (ew.endTime - lineStart) / totalSpan)),
@@ -1191,127 +1165,52 @@ export function buildLineWordTimings(
       });
     });
 
-    return { tokens, words, totalSyllables, hasEnhancedTimestamps: true };
+    return {
+      tokens,
+      words,
+      totalSyllables: words.reduce((acc, w) => acc + w.syllables, 0),
+      hasEnhancedTimestamps: true,
+    };
   }
 
-  const tokens = text.split(/(\s+)/);
-  const nonSpace = tokens
-    .map((tok, tokenIndex) => ({ tok, tokenIndex }))
-    .filter((item) => item.tok.trim().length > 0);
-
-  if (nonSpace.length === 0) {
-    return { tokens, words: [], totalSyllables: 0, hasEnhancedTimestamps: false };
-  }
-
-  const repeatedTailStartIdx = detectRepeatedTailStartIndex(nonSpace.map((x) => x.tok));
-
-  let totalSyllables = 0;
-  const weighted = nonSpace.map((item, idx) => {
-    const syllables = estimateWordSyllables(item.tok);
-    totalSyllables += syllables;
-    const isLastWord = idx === nonSpace.length - 1;
-    const isAcceleratedTail = repeatedTailStartIdx >= 0 && idx >= repeatedTailStartIdx;
-
-    // Tempo acceleration on repeated tail phrases ("tell you, tell you", "sell you, sell you")
-    const tempoFactor = isAcceleratedTail ? 0.68 : 1.0;
-    const vocalWeight = Math.max(0.45, syllables * tempoFactor);
-    const pauseAfterSec = isLastWord ? 0 : getPunctuationBreathPauseSeconds(item.tok);
-
-    // Reference 2.6s phrase baseline for fallback startFrac/endFrac compatibility
-    const pauseWeightEquiv = pauseAfterSec / 0.28;
-    const totalWeight = vocalWeight + pauseWeightEquiv;
-    const vocalRatio =
-      pauseWeightEquiv > 0 ? Math.max(0.4, Math.min(1, vocalWeight / totalWeight)) : 1;
-
-    return {
-      ...item,
-      syllables,
-      vocalWeight,
-      pauseAfterSec,
-      isAcceleratedTail,
-      weight: totalWeight,
-      vocalRatio,
-    };
-  });
-
-  const totalWeight = weighted.reduce((acc, w) => acc + w.weight, 0) || 1;
-  let cursor = 0;
-  const words: WordTimingSlot[] = weighted.map((item) => {
-    const startFrac = cursor / totalWeight;
-    cursor += item.weight;
-    const endFrac = cursor / totalWeight;
-    return {
-      tokenIndex: item.tokenIndex,
-      text: item.tok,
-      syllables: item.syllables,
-      vocalWeight: item.vocalWeight,
-      pauseAfterSec: item.pauseAfterSec,
-      isAcceleratedTail: item.isAcceleratedTail,
-      startFrac,
-      endFrac,
-      vocalRatio: item.vocalRatio,
-    };
-  });
-
-  return { tokens, words, totalSyllables, hasEnhancedTimestamps: false };
+  // Line-Only fallback: zero mathematical word splitting!
+  return {
+    tokens: text ? [text] : [],
+    words: [],
+    totalSyllables: 0,
+    hasEnhancedTimestamps: false,
+  };
 }
 
 /**
- * Resolves exact [startSec, endSec] intervals for every word in a line.
- * - For Enhanced LRC: preserves true per-word timestamps verbatim.
- * - For Standard LRC: allocates real breath pauses (220ms comma, 350ms period/question)
- *   and distributes remaining singing duration strictly by vocalic syllable weight
- *   with end-of-line repetition tempo acceleration.
+ * Resolves exact [startSec, endSec] intervals ONLY when authentic per-word/syllable timestamps
+ * exist (KuGou KRC, NetEase YRC, or Enhanced LRC). Plain LRC returns `[]` for whole-line mode.
  */
 export function resolveLineWordSchedules(
   meta: LineWordTimingMeta,
   lineStartTime: number,
-  singDuration: number
+  _singDuration: number
 ): ResolvedWordSchedule[] {
   const words = meta.words;
-  if (words.length === 0) return [];
+  if (!meta.hasEnhancedTimestamps || words.length === 0) return [];
 
-  if (meta.hasEnhancedTimestamps) {
-    return words.map((w) => {
-      const startSec =
-        typeof w.exactStartTime === 'number' ? w.exactStartTime : lineStartTime;
-      const endSec =
-        typeof w.exactEndTime === 'number'
-          ? Math.max(startSec + 0.06, w.exactEndTime)
-          : startSec + 0.25;
-      return { startSec, endSec, hasExactTimestamp: true };
-    });
-  }
-
-  const safeDur = Math.max(0.4, singDuration);
-  const rawTotalPause = words.reduce((acc, w) => acc + w.pauseAfterSec, 0);
-  // Ensure breath pauses never starve the sung words on super-short lines
-  const maxAllowedPause = safeDur * 0.48;
-  const pauseScale =
-    rawTotalPause > 0 ? Math.min(1, maxAllowedPause / rawTotalPause) : 0;
-  const effectiveTotalPause = rawTotalPause * pauseScale;
-
-  const activeVocalSec = Math.max(0.25, safeDur - effectiveTotalPause);
-  const totalVocalWeight =
-    words.reduce((acc, w) => acc + (w.vocalWeight || w.syllables || 1), 0) || 1;
-
-  let cursorSec = lineStartTime;
   return words.map((w) => {
-    const wordSpan = ((w.vocalWeight || w.syllables || 1) / totalVocalWeight) * activeVocalSec;
-    const startSec = cursorSec;
-    const endSec = Math.max(startSec + 0.06, startSec + wordSpan);
-    cursorSec = endSec + w.pauseAfterSec * pauseScale;
-    return {
-      startSec,
-      endSec,
-      hasExactTimestamp: false,
-    };
+    const startSec =
+      typeof w.exactStartTime === 'number' ? w.exactStartTime : lineStartTime;
+    const endSec =
+      typeof w.exactEndTime === 'number'
+        ? Math.max(startSec + 0.04, w.exactEndTime)
+        : startSec + 0.25;
+    return { startSec, endSec, hasExactTimestamp: true };
   });
 }
 
 export interface VocalTimelineOptions {
   hasLiveVocalData?: boolean;
   isVocalActive?: boolean;
+  isVocalSustaining?: boolean;
+  vocalEnergy?: number;
+  sustainThreshold?: number;
   vocalOnsetLocked?: boolean;
   inInterlude?: boolean;
 }
@@ -1370,7 +1269,7 @@ export function computeExactEnhancedWordProgress(
 
 export function computePrecisionWordProgress(
   wInfo: WordTimingSlot,
-  lineProgress: number,
+  _lineProgress: number,
   liveTime: number,
   smoothedVocalEnergy: number,
   isBreak: boolean,
@@ -1382,28 +1281,22 @@ export function computePrecisionWordProgress(
     return 0;
   }
 
-  let rawProg: number;
   if (
-    typeof wInfo.exactStartTime === 'number' &&
-    typeof wInfo.exactEndTime === 'number'
+    typeof wInfo.exactStartTime !== 'number' ||
+    typeof wInfo.exactEndTime !== 'number'
   ) {
-    rawProg = computeExactEnhancedWordProgress(wInfo, liveTime);
-  } else {
-    const spanLen = Math.max(0.01, wInfo.endFrac - wInfo.startFrac);
-    const vocalFrac =
-      typeof wInfo.vocalRatio === 'number' && wInfo.vocalRatio > 0 && wInfo.vocalRatio < 1
-        ? wInfo.vocalRatio
-        : 1;
-    rawProg = (lineProgress - wInfo.startFrac) / (spanLen * vocalFrac);
+    return 0;
   }
 
+  const rawProg = computeExactEnhancedWordProgress(wInfo, liveTime);
   const clamped = Math.max(0, Math.min(1, rawProg));
   if (clamped <= 0 || clamped >= 1) return clamped;
 
-  // Vocal-envelope modulation from 300-3400Hz: scale sweep pace with live vocal energy
+  // Real-time vocal-sustain hold from 280-3500Hz formant energy:
+  // While singer holds a sustained vowel/vibrato, prolong the bright trailing glow smoothly.
   if (smoothedVocalEnergy > 0.14) {
-    const sustainHold = Math.min(0.45, (smoothedVocalEnergy - 0.14) * 0.65);
-    return Math.max(0, Math.min(1, Math.pow(clamped, 1 + sustainHold)));
+    const sustainHold = Math.min(0.55, (smoothedVocalEnergy - 0.14) * 0.72);
+    return Math.max(0, Math.min(0.96, Math.pow(clamped, 1 + sustainHold)));
   }
 
   return clamped;
@@ -1416,6 +1309,8 @@ export interface LyricsTimelineState {
   lineProgress: number;
   breakProgress: number;
   singDuration: number;
+  naturalLineEnd: number;
+  nextLineStartTime: number | null;
 }
 
 export function evaluateLyricsTimeline(
@@ -1432,6 +1327,8 @@ export function evaluateLyricsTimeline(
       lineProgress: 0,
       breakProgress: 0,
       singDuration: 0,
+      naturalLineEnd: 0,
+      nextLineStartTime: null,
     };
   }
 
@@ -1447,10 +1344,12 @@ export function evaluateLyricsTimeline(
       lineProgress: 0,
       breakProgress: Math.max(0, Math.min(1, time / lines[0].time)),
       singDuration: 0,
+      naturalLineEnd: lines[0].time,
+      nextLineStartTime: lines[0].time,
     };
   }
 
-  // Real-time Vocal Onset Auto-Hold: hold line 0 progression while waiting for 300-3400Hz vocals
+  // Real-time Vocal Onset Auto-Hold: hold line 0 progression while waiting for 280-3500Hz vocals
   if (
     vocalOptions?.hasLiveVocalData &&
     !vocalOptions.vocalOnsetLocked &&
@@ -1465,6 +1364,8 @@ export function evaluateLyricsTimeline(
       lineProgress: 0,
       breakProgress: Math.max(0, Math.min(1, time / denom)),
       singDuration: 0,
+      naturalLineEnd: lines[0].time,
+      nextLineStartTime: lines[0].time,
     };
   }
 
@@ -1480,59 +1381,74 @@ export function evaluateLyricsTimeline(
 
   const activeLine = lines[resolvedIdx];
   const nextLine = lines[resolvedIdx + 1];
-  const { totalSyllables, words, hasEnhancedTimestamps } = buildLineWordTimings(
+  const { words, hasEnhancedTimestamps } = buildLineWordTimings(
     activeLine.text,
     activeLine.words
   );
-  const totalPauses = words.reduce((acc, w) => acc + w.pauseAfterSec, 0);
-  const totalVocalWeight = words.reduce((acc, w) => acc + (w.vocalWeight || w.syllables || 1), 0);
-  const syllableBasis = Math.max(totalSyllables, words.length);
-  let naturalSingDuration = Math.max(
-    1.2,
-    Math.min(8.5, Math.max(totalVocalWeight, syllableBasis * 0.85) * 0.34 + totalPauses)
-  );
+
+  let lastExactWordEnd = activeLine.time + 3.5;
   if (hasEnhancedTimestamps && words.length > 0) {
     const lastExactEnd = words[words.length - 1].exactEndTime;
     if (typeof lastExactEnd === 'number' && lastExactEnd > activeLine.time) {
-      naturalSingDuration = Math.max(
-        0.4,
-        Math.min(12.0, lastExactEnd - activeLine.time)
-      );
+      lastExactWordEnd = lastExactEnd;
     }
   }
 
-  const rawGap = nextLine
-    ? Math.max(0.45, nextLine.time - activeLine.time)
+  // Never truncate a line before nextLineStartTime - 0.12s using a static duration guess
+  const naturalLineEnd = nextLine
+    ? Math.max(activeLine.time + 0.35, nextLine.time - 0.12)
     : totalDuration && totalDuration > activeLine.time
-    ? Math.max(naturalSingDuration, Math.min(10, totalDuration - activeLine.time))
-    : naturalSingDuration;
+    ? Math.max(activeLine.time + 3.5, Math.min(totalDuration, activeLine.time + 12))
+    : Math.max(activeLine.time + 4.0, lastExactWordEnd);
 
-  const isLongGapBeforeMelody = Boolean(nextLine && rawGap > 4);
-  const singDuration = hasEnhancedTimestamps
-    ? Math.min(rawGap, naturalSingDuration)
-    : isLongGapBeforeMelody
-    ? Math.min(rawGap, Math.min(3.5, naturalSingDuration))
-    : Math.min(rawGap, Math.max(naturalSingDuration, rawGap * 0.9));
-  const singEndTime = activeLine.time + singDuration;
+  const singDuration = Math.max(0.35, naturalLineEnd - activeLine.time);
 
   if (nextLine) {
-    const silenceAfterLine = nextLine.time - singEndTime;
-    const hasInstrumentalInterlude =
-      isLongGapBeforeMelody || silenceAfterLine > 4;
+    const rawGap = Math.max(0.35, nextLine.time - activeLine.time);
+    const wordEndAnchor = hasEnhancedTimestamps
+      ? Math.min(naturalLineEnd, lastExactWordEnd)
+      : Math.min(naturalLineEnd, activeLine.time + 3.5);
+    const silenceAfterWordEnd = nextLine.time - wordEndAnchor;
+    const hasInstrumentalInterlude = rawGap > 4 || silenceAfterWordEnd > 4;
+
+    const sustainThreshold = vocalOptions?.sustainThreshold ?? 0.06;
+    const isVocalHoldingNote = Boolean(
+      vocalOptions?.hasLiveVocalData &&
+        (vocalOptions.isVocalSustaining ||
+          vocalOptions.isVocalActive ||
+          (typeof vocalOptions.vocalEnergy === 'number' &&
+            vocalOptions.vocalEnergy > sustainThreshold))
+    );
+
+    // Keep line active while singer sustains vocal energy right up until nextLine.time - 0.10s
+    const canEnterInterludeNow = vocalOptions?.hasLiveVocalData
+      ? !isVocalHoldingNote && time < nextLine.time - 0.1
+      : lookahead < nextLine.time;
 
     const holdInterludeUntilVocal =
       Boolean(vocalOptions?.inInterlude) &&
       Boolean(vocalOptions?.hasLiveVocalData) &&
-      !vocalOptions?.isVocalActive &&
+      !isVocalHoldingNote &&
       time < nextLine.time + 0.9;
 
+    const interludeBoundaryTime = vocalOptions?.hasLiveVocalData
+      ? hasEnhancedTimestamps
+        ? Math.min(naturalLineEnd, lastExactWordEnd)
+        : Math.min(naturalLineEnd, activeLine.time + 3.2)
+      : hasEnhancedTimestamps
+      ? Math.min(naturalLineEnd, lastExactWordEnd + 0.35)
+      : Math.min(naturalLineEnd, activeLine.time + 4.8);
+
     if (
-      (hasInstrumentalInterlude && time >= singEndTime && lookahead < nextLine.time) ||
+      (hasInstrumentalInterlude &&
+        time >= interludeBoundaryTime &&
+        canEnterInterludeNow) ||
       holdInterludeUntilVocal
     ) {
-      const prevIdx = holdInterludeUntilVocal && time >= nextLine.time ? Math.max(0, resolvedIdx - 1) : resolvedIdx;
+      const prevIdx =
+        holdInterludeUntilVocal && time >= nextLine.time ? Math.max(0, resolvedIdx - 1) : resolvedIdx;
       const prevLine = lines[prevIdx];
-      const breakLen = Math.max(0.5, nextLine.time - singEndTime);
+      const breakLen = Math.max(0.5, nextLine.time - interludeBoundaryTime);
       return {
         mode: 'interlude_break',
         activeIndex: prevIdx,
@@ -1540,11 +1456,13 @@ export function evaluateLyricsTimeline(
         lineProgress: 1,
         breakProgress: Math.max(0, Math.min(1, (time - prevLine.time) / Math.max(0.8, breakLen))),
         singDuration,
+        naturalLineEnd,
+        nextLineStartTime: nextLine.time,
       };
     }
   }
 
-  const lineProgress = Math.max(0, Math.min(1, (time - activeLine.time) / singDuration));
+  const lineProgress = Math.max(0, Math.min(1, (time - activeLine.time) / Math.max(0.25, singDuration)));
   return {
     mode: 'line',
     activeIndex: resolvedIdx,
@@ -1552,6 +1470,8 @@ export function evaluateLyricsTimeline(
     lineProgress,
     breakProgress: 0,
     singDuration,
+    naturalLineEnd,
+    nextLineStartTime: nextLine ? nextLine.time : null,
   };
 }
 

@@ -4,12 +4,17 @@ import type { Track } from '../types/music';
 import {
   applyTrackEngagementScore,
   getRelatedGenreArtistsAndQueries,
+  getTasteStorageKey,
   getTopPreferencesSummary,
   inferTrackSubVibe,
+  readUserTasteProfile,
+  recordTrackCompletionOrLike,
+  STORAGE_TASTE_KEY,
   type UserTasteProfile,
 } from '../services/preferences';
 import {
   appendRecommendationsToQueueTail,
+  buildPersonalizedRadioQueue,
   buildSmartAutoDjQueue,
   cleanPlaylistTrackTitleAndArtist,
   deduplicateBestStudioByTitle,
@@ -17,6 +22,7 @@ import {
   filterCleanIndonesianTracks,
   filterOutSameTitleTracks,
   filterUnplayedTracks,
+  getCachedPlayableTrack,
   isCleanMultiChartCandidate,
   isCleanQualityTrack,
   isDemotedNonOriginalTrack,
@@ -25,6 +31,7 @@ import {
   normalizeTitleDedupeKey,
   rankSearchResults,
   readStoredMultiCharts,
+  resolveFreshBackupStreams,
   resolveNextQueueStep,
   resolvePrevQueueStep,
   saveStoredMultiCharts,
@@ -32,6 +39,14 @@ import {
   VIRAL_DATA_VERSION_STORAGE_KEY,
 } from '../services/musicCatalog';
 import { scoreAndRankViralCandidates } from './viralScoring';
+import {
+  CAPSULE_AUTO_SHRINK_MS,
+  CAPSULE_MODE_STORAGE_KEY,
+  detectSystemCapsuleCapability,
+  resolveEffectiveCapsuleMode,
+  resolveNearestCapsuleCorner,
+  shouldDismissCapsuleOnSwipe,
+} from './capsuleDisplay';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -39,9 +54,9 @@ import {
   computeDurationDeltaOffset,
   computePrecisionWordProgress,
   computeSmartIntroTarget,
-  estimateWordSyllables,
   evaluateLyricsTimeline,
   extractLyricBoundaryTimes,
+  parseKrcLyrics,
   parseLrcLyrics,
   pickBestSearchMatch,
 } from '../services/lyricsService';
@@ -61,6 +76,8 @@ import {
   computeSmartHookWindow,
   computeTempoMatchPlaybackRate,
   estimateTrackBpm,
+  extractMashupTitleParts,
+  isMashupOrVariantTitle,
   normalizePipedTrack,
   normalizeTitle,
   sortTracksForAutoDjMix,
@@ -285,19 +302,16 @@ test('pickBestSearchMatch chooses synced lyrics matching the playing audio durat
   assert.equal(best.duration, 223);
 });
 
-test('estimateWordSyllables and buildLineWordTimings allocate word slots proportionally by syllables', () => {
-  assert.equal(estimateWordSyllables('love'), 1);
-  assert.equal(estimateWordSyllables('strength'), 1);
-  assert.equal(estimateWordSyllables('bahagia'), 3);
-  assert.equal(estimateWordSyllables('menyanyikan'), 4);
+test('parseKrcLyrics parses KuGou KRC syllable timing while buildLineWordTimings refuses math guessing on plain LRC', () => {
+  const krc = parseKrcLyrics('[10000,2000]<0,400,0>Oh <400,350,0>ba<750,350,0>ha<1100,500,0>gia');
+  assert.equal(krc.length, 1);
+  assert.equal(krc[0].words?.length, 2);
+  assert.equal(krc[0].words?.[1].text, 'bahagia');
+  assert.equal(krc[0].words?.[1].syllables?.length, 3);
 
-  const meta = buildLineWordTimings('Oh bahagia');
-  assert.equal(meta.words.length, 2);
-  // "Oh" (1 syllable) gets 1/4 of duration, "bahagia" (3 syllables) gets 3/4
-  assert.equal(meta.words[0].syllables, 1);
-  assert.equal(meta.words[1].syllables, 3);
-  assert.ok(Math.abs(meta.words[0].endFrac - 0.25) < 0.01);
-  assert.ok(Math.abs(meta.words[1].startFrac - 0.25) < 0.01);
+  const plainMeta = buildLineWordTimings('Oh bahagia');
+  assert.equal(plainMeta.hasEnhancedTimestamps, false);
+  assert.equal(plainMeta.words.length, 0);
 });
 
 test('evaluateLyricsTimeline detects >4s intro and interlude instrumental breaks without phantom highlight creeping', () => {
@@ -437,17 +451,19 @@ test('appendRecommendationsToQueueTail appends strictly to the back without reor
   );
 });
 
-test('Strict playback token, AbortController, immediate channel stop, and 250ms debounce are wired in engine and App', () => {
+test('Atomic playSessionIdRef, AbortController, immediate channel stop, audio unlock, and rapid-tap debounce are wired in engine and App', () => {
   const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
   const engineSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
     'utf8'
   );
 
-  assert.equal(appSource.includes('playbackTokenRef'), true);
+  assert.equal(appSource.includes('playSessionIdRef'), true);
+  assert.equal(appSource.includes('shouldAutoPlayRef'), true);
   assert.equal(appSource.includes('playAbortControllerRef.current?.abort()'), true);
   assert.equal(appSource.includes('skipDebounceTimerRef'), true);
-  assert.equal(appSource.includes('250'), true);
+  assert.equal(appSource.includes('unlockAudioForUserGesture'), true);
+  assert.equal(appSource.includes('resolveFreshBackupStreams'), true);
   assert.equal(engineSource.includes('stopAllChannelsImmediate'), true);
   assert.equal(engineSource.includes('activePlaybackToken'), true);
 });
@@ -523,7 +539,7 @@ test('rankSearchResults puts authentic popular studio track #1 via Last.fm liste
   assert.equal(karaokeRanked[0].id, 'karaoke_1');
 });
 
-test('SearchView renders Terpopuler badge, engine supports 2.5s exponential crossfade & 120ms/250ms manual micro-fade, and FullPlayer uses 700ms glow + spring slide + Jelly Wave pulse', () => {
+test('SearchView renders inline Teratas indicator, engine supports 2.5s exponential crossfade & 180ms/250ms manual micro-fade, and App/FullPlayer use 350ms cubic-bezier transitions', () => {
   const searchViewSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/SearchView.tsx'),
     'utf8'
@@ -537,18 +553,24 @@ test('SearchView renders Terpopuler badge, engine supports 2.5s exponential cros
     path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
     'utf8'
   );
+  const ambientSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AmbientMeshGlow.tsx'),
+    'utf8'
+  );
 
-  assert.equal(searchViewSource.includes('Terpopuler'), true);
+  assert.equal(searchViewSource.includes(' · Teratas'), true);
   assert.equal(engineSource.includes('AUTO_CROSSFADE_MS = 2500'), true);
-  assert.equal(engineSource.includes('MANUAL_MICRO_FADEOUT_MS = 120'), true);
+  assert.equal(engineSource.includes('MANUAL_MICRO_FADEOUT_MS = 180'), true);
   assert.equal(engineSource.includes('MANUAL_ATTACK_FADEIN_MS = 250'), true);
   assert.equal(engineSource.includes('exponentialRampToValueAtTime'), true);
+  assert.equal(engineSource.includes('linearRampToValueAtTime'), true);
   assert.equal(engineSource.includes('prepareAutoCrossfade'), true);
   assert.equal(appSource.includes('prepareAutoCrossfade'), true);
-  assert.equal(appSource.includes('duration: 0.7'), true);
-  assert.equal(fullPlayerSource.includes('duration: 0.7'), true);
+  assert.equal(appSource.includes('AmbientMeshGlow'), true);
+  assert.equal(fullPlayerSource.includes('AmbientMeshGlow'), true);
   assert.equal(fullPlayerSource.includes('COVER_SLIDE_VARIANTS'), true);
-  assert.equal(fullPlayerSource.includes("type: 'spring'"), true);
+  assert.equal(fullPlayerSource.includes('duration: 0.35, ease: [0.22, 1, 0.36, 1]'), true);
+  assert.equal(ambientSource.includes('350ms cubic-bezier(0.22, 1, 0.36, 1)'), true);
   assert.equal(fullPlayerSource.includes('prevTrackIdRef'), true);
 });
 
@@ -653,14 +675,10 @@ test('parseLrcLyrics parses Enhanced LRC word-level timestamps (<mm:ss.xx>) and 
   assert.equal(timingsFromEnhanced.words[1].text, 'selalu');
   assert.ok(Math.abs((timingsFromEnhanced.words[1].exactStartTime ?? 0) - 12.45) < 0.01);
 
-  // Punctuation breath pause weighting gives period/comma heavier dwell than plain words
+  // Plain unenhanced LRC keeps Line-Only mode (zero mathematical splitting)
   const punctuatedMeta = buildLineWordTimings('Stop, wait here. Go');
   assert.equal(punctuatedMeta.hasEnhancedTimestamps, false);
-  const commaSpan = punctuatedMeta.words[0].endFrac - punctuatedMeta.words[0].startFrac;
-  const plainSpan = punctuatedMeta.words[1].endFrac - punctuatedMeta.words[1].startFrac;
-  const periodSpan = punctuatedMeta.words[2].endFrac - punctuatedMeta.words[2].startFrac;
-  assert.ok(commaSpan > plainSpan);
-  assert.ok(periodSpan > commaSpan);
+  assert.equal(punctuatedMeta.words.length, 0);
 
   // LRCLIB < 3s duration matching beats exact-name video-length mismatch
   const best = pickBestSearchMatch(
@@ -727,7 +745,7 @@ test('evaluateLyricsTimeline auto-holds intro before 300-3400Hz vocal onset and 
   assert.equal(computePrecisionWordProgress(wordMid, 1, 4.05, 0.8, false), 1);
 });
 
-test('soundclubEngine exposes 300-3400Hz vocal metrics & outputLatency compensation, and FullPlayer applies Sped Up 1.18x / Slowed 0.85x sync', () => {
+test('soundclubEngine exposes 280-3500Hz vocal metrics, 40-140Hz bass breathing, & getOutputTimestamp latency compensation', () => {
   const engineSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
     'utf8'
@@ -742,8 +760,11 @@ test('soundclubEngine exposes 300-3400Hz vocal metrics & outputLatency compensat
   );
 
   assert.equal(engineSource.includes('getVocalBandMetrics'), true);
-  assert.equal(engineSource.includes('300 / hzPerBin'), true);
-  assert.equal(engineSource.includes('3400 / hzPerBin'), true);
+  assert.equal(engineSource.includes('280 / hzPerBin'), true);
+  assert.equal(engineSource.includes('3500 / hzPerBin'), true);
+  assert.equal(engineSource.includes('40 / hzPerBin'), true);
+  assert.equal(engineSource.includes('140 / hzPerBin'), true);
+  assert.equal(engineSource.includes('getOutputTimestamp'), true);
   assert.equal(engineSource.includes('outputLatency'), true);
   assert.equal(engineSource.includes('baseLatency'), true);
   assert.equal(engineSource.includes('rawTime - outputLatency'), true);
@@ -929,7 +950,7 @@ test('Multi-Platform Chart Engine enforces 4h localStorage cache, parallel Promi
   assert.equal(homeViewSource.includes('Grid Utama 9 Kotak Cepat'), true);
   assert.equal(homeViewSource.includes('Viral TikTok Hari Ini'), true);
   assert.equal(homeViewSource.includes('Sedang Viral di TikTok'), true);
-  assert.equal(homeViewSource.includes('Soundclub Top Hits'), true);
+  assert.equal(homeViewSource.includes('Sounway Top Hits'), true);
   assert.equal(homeViewSource.includes('Pilihan Teratas · Diperbarui Otomatis'), true);
 
   const uiFiles = [
@@ -940,6 +961,7 @@ test('Multi-Platform Chart Engine enforces 4h localStorage cache, parallel Promi
     'src/components/MiniPlayer.tsx',
     'src/components/DynamicIsland.tsx',
     'src/components/EffectsModal.tsx',
+    'src/components/AmbientMeshGlow.tsx',
     'src/components/ProfileModal.tsx',
     'src/components/AddToPlaylistModal.tsx',
     'src/components/PlayerSettingsSheet.tsx',
@@ -1000,7 +1022,7 @@ test('pickBestSearchMatch prioritizes <=2s duration match with most syncedLyrics
   assert.equal(best.duration, 242);
 });
 
-test('evaluateLyricsTimeline caps active line duration at <=3.5s before >4s melody gaps and switches to interlude_break', () => {
+test('evaluateLyricsTimeline extends naturalLineEnd to nextLineStartTime - 0.12 and holds active line while vocals sustain', () => {
   const longSentenceBeforeSolo = [
     {
       time: 10.0,
@@ -1012,20 +1034,47 @@ test('evaluateLyricsTimeline caps active line duration at <=3.5s before >4s melo
     },
   ];
 
-  // Even for a very long sentence (>18 syllables), singDuration before >4s gap is capped <= 3.5s
-  const duringSinging = evaluateLyricsTimeline(longSentenceBeforeSolo, 12.2, 200);
+  // naturalLineEnd extends right up to nextLineStartTime - 0.12 (15.88s), never cutting off early
+  const duringSinging = evaluateLyricsTimeline(longSentenceBeforeSolo, 12.2, 200, {
+    hasLiveVocalData: true,
+    isVocalActive: true,
+    isVocalSustaining: true,
+    vocalEnergy: 0.25,
+    sustainThreshold: 0.06,
+    vocalOnsetLocked: true,
+  });
   assert.equal(duringSinging.mode, 'line');
-  assert.ok(duringSinging.singDuration <= 3.5);
+  assert.equal(Number(duringSinging.naturalLineEnd.toFixed(2)), 15.88);
+  assert.equal(duringSinging.nextLineStartTime, 16.0);
 
-  // Immediately after 3.5s (at 13.6s), spotlight dims and switches to Instrumental · Melodi
-  const afterCap = evaluateLyricsTimeline(longSentenceBeforeSolo, 13.6, 200);
-  assert.equal(afterCap.mode, 'interlude_break');
-  assert.equal(afterCap.activeIndex, 0);
-  assert.equal(afterCap.breakAfterIndex, 0);
-  assert.equal(afterCap.lineProgress, 1);
+  // At 14.5s (past static 3.5s), while singer still holds vocal note, line remains active
+  const heldLongNote = evaluateLyricsTimeline(longSentenceBeforeSolo, 14.5, 200, {
+    hasLiveVocalData: true,
+    isVocalActive: true,
+    isVocalSustaining: true,
+    vocalEnergy: 0.22,
+    sustainThreshold: 0.06,
+    vocalOnsetLocked: true,
+  });
+  assert.equal(heldLongNote.mode, 'line');
+  assert.equal(heldLongNote.activeIndex, 0);
+
+  // Once vocal energy drops below threshold during the instrumental gap, switches cleanly to interlude_break
+  const afterVocalRelease = evaluateLyricsTimeline(longSentenceBeforeSolo, 14.6, 200, {
+    hasLiveVocalData: true,
+    isVocalActive: false,
+    isVocalSustaining: false,
+    vocalEnergy: 0.02,
+    sustainThreshold: 0.06,
+    vocalOnsetLocked: true,
+  });
+  assert.equal(afterVocalRelease.mode, 'interlude_break');
+  assert.equal(afterVocalRelease.activeIndex, 0);
+  assert.equal(afterVocalRelease.breakAfterIndex, 0);
+  assert.equal(afterVocalRelease.lineProgress, 1);
 });
 
-test('FullPlayer renders Apple Music Karaoke 60fps CSS gradient sweep (--word-progress) directly from audioElement.currentTime - hardwareLatency', () => {
+test('FullPlayer renders Boutique Studio 60fps CSS gradient sweep (--p), vocal sustain hold, 300ms ease-out release, AmbientMeshGlow, and ElasticScrubber', () => {
   const fullPlayerSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
     'utf8'
@@ -1039,13 +1088,18 @@ test('FullPlayer renders Apple Music Karaoke 60fps CSS gradient sweep (--word-pr
   assert.equal(engineSource.includes('fftSize = 2048'), true);
   assert.equal(fullPlayerSource.includes('getActiveAudioElement'), true);
   assert.equal(fullPlayerSource.includes('audioEl.currentTime - hardwareLatency'), true);
-  assert.equal(fullPlayerSource.includes("span.style.setProperty('--word-progress'"), true);
+  assert.equal(fullPlayerSource.includes("span.style.setProperty('--p'"), true);
+  assert.equal(fullPlayerSource.includes('isLastWordVocalHold'), true);
+  assert.equal(fullPlayerSource.includes('300ms ease-out'), true);
   assert.equal(
     fullPlayerSource.includes(
-      'linear-gradient(90deg, #ffffff calc(var(--word-progress, 0%) * 1.12 - 12%), var(--word-rest, rgba(255,255,255,0.32)) calc(var(--word-progress, 0%) * 1.12))'
+      'linear-gradient(90deg, #ffffff calc(var(--p, 0%) * 1.12 - 12%), var(--word-rest, rgba(255,255,255,0.34)) calc(var(--p, 0%) * 1.12))'
     ),
     true
   );
+  assert.equal(fullPlayerSource.includes('AmbientMeshGlow'), true);
+  assert.equal(fullPlayerSource.includes('role="slider"'), true);
+  assert.equal(fullPlayerSource.includes('tabular-nums'), true);
   assert.equal(fullPlayerSource.includes("color: 'transparent'"), true);
   assert.equal(fullPlayerSource.includes('Instrumental · Melodi'), false);
   assert.equal(fullPlayerSource.includes('Instrumental · Menunggu Vokal'), false);
@@ -1144,22 +1198,36 @@ test('evaluateIntroSilenceStep scans first 10s in 1.5s steps past low noise/rain
   assert.equal(s3.nextSilenceMs, 0);
 });
 
-test('evaluateOutroCrossfadeTrigger activates after 75% or lastLyric+3s on 1.2s silence (<0.018 RMS) or <=3.0s remaining', () => {
-  // Before 75% and before lastLyric + 3s -> must NOT trigger on quiet bridge
-  const midSong = evaluateOutroCrossfadeTrigger({
-    currentTime: 90,
+test('evaluateOutroCrossfadeTrigger enforces strict Outro Guard (>15s and >=85%) before silence or remaining-time crossfade', () => {
+  // Under 15s -> must NEVER trigger even if duration is small or signal silent
+  const earlySong = evaluateOutroCrossfadeTrigger({
+    currentTime: 10,
     duration: 200,
     lastLyricTime: 170,
-    rms: 0.005,
+    rms: 0.002,
+    hasSignalObservation: true,
+    outroSilenceMs: 2000,
+    dtMs: 200,
+    alreadyTriggered: false,
+  });
+  assert.equal(earlySong.inOutroWindow, false);
+  assert.equal(earlySong.shouldTrigger, false);
+
+  // At 80% of 200s (160s < 170s = 85%) -> must NOT trigger even if near end
+  const before85 = evaluateOutroCrossfadeTrigger({
+    currentTime: 160,
+    duration: 200,
+    lastLyricTime: 155,
+    rms: 0.004,
     hasSignalObservation: true,
     outroSilenceMs: 1500,
     dtMs: 200,
     alreadyTriggered: false,
   });
-  assert.equal(midSong.inOutroWindow, false);
-  assert.equal(midSong.shouldTrigger, false);
+  assert.equal(before85.inOutroWindow, false);
+  assert.equal(before85.shouldTrigger, false);
 
-  // Past lastLyricTime + 3s (173.5s) with RMS < 0.018 for 1.2s consecutive -> triggers immediately!
+  // Past 85% (>=170s) and past lastLyricTime + 3s (173.5s) with RMS < 0.018 for 1.2s consecutive -> triggers!
   const o1 = evaluateOutroCrossfadeTrigger({
     currentTime: 173.5,
     duration: 200,
@@ -1174,11 +1242,11 @@ test('evaluateOutroCrossfadeTrigger activates after 75% or lastLyric+3s on 1.2s 
   assert.equal(o1.shouldTrigger, true);
   assert.equal(o1.reason, 'outro_silence');
 
-  // If final chord swells above 0.018 before 1.2s finishes, consecutive silence resets to 0
+  // At 85.5% (171s), if final chord swells above 0.018 before 1.2s finishes, consecutive silence resets to 0
   const oReset = evaluateOutroCrossfadeTrigger({
-    currentTime: 165,
+    currentTime: 171,
     duration: 200,
-    lastLyricTime: 170,
+    lastLyricTime: 168,
     rms: 0.05,
     hasSignalObservation: true,
     outroSilenceMs: 900,
@@ -1189,7 +1257,7 @@ test('evaluateOutroCrossfadeTrigger activates after 75% or lastLyric+3s on 1.2s 
   assert.equal(oReset.nextSilenceMs, 0);
   assert.equal(oReset.shouldTrigger, false);
 
-  // Remaining <= 3.0s -> always triggers early crossfade
+  // Remaining <= 3.0s inside >15s & >=85% guard -> triggers early crossfade
   const oRemaining = evaluateOutroCrossfadeTrigger({
     currentTime: 197.1,
     duration: 200,
@@ -1252,6 +1320,7 @@ test('Zero audius.co calls remain and Beranda uses GET /api/viral-tiktok with 2h
   assert.equal(catalogSource.includes('syncBrowserViralCacheVersion'), true);
   assert.equal(appSource.includes('fetchBackendViralTikTok'), true);
   assert.equal(appSource.includes("STARTER_TRACKS_BY_MOOD['Viral TikTok']"), false);
+  assert.equal(appSource.includes("key.startsWith('sounway_')"), true);
   assert.equal(appSource.includes("key.startsWith('soundclub_')"), true);
 });
 
@@ -1310,10 +1379,11 @@ test('scoreAndRankViralCandidates awards +60 multi-source, +40 Top-15 Indonesia,
 
   // Verify browser localStorage cache auto-cleanup on dataVersion change
   const store = new Map<string, string>([
-    ['soundclub_multi_charts_v1', '{"stale":true}'],
+    ['sounway_multi_charts_v1', '{"stale":true}'],
+    ['sounway_old_chart_cache', '1'],
     ['soundclub_old_chart_cache', '1'],
-    ['soundclub_playlists_v1', '[{"id":"pl1"}]'],
-    ['soundclub_liked_v1', '[]'],
+    ['sounway_playlists_v1', '[{"id":"pl1"}]'],
+    ['sounway_liked_v1', '[]'],
     [VIRAL_DATA_VERSION_STORAGE_KEY, 'v2026_1000'],
   ]);
   const prevStorage = globalThis.localStorage;
@@ -1338,10 +1408,11 @@ test('scoreAndRankViralCandidates awards +60 multi-source, +40 Top-15 Indonesia,
     const purged = syncBrowserViralCacheVersion('v2026_2000');
     assert.equal(purged, true);
     assert.equal(store.get(VIRAL_DATA_VERSION_STORAGE_KEY), 'v2026_2000');
-    assert.equal(store.has('soundclub_multi_charts_v1'), false);
+    assert.equal(store.has('sounway_multi_charts_v1'), false);
+    assert.equal(store.has('sounway_old_chart_cache'), false);
     assert.equal(store.has('soundclub_old_chart_cache'), false);
-    assert.equal(store.get('soundclub_playlists_v1'), '[{"id":"pl1"}]');
-    assert.equal(store.get('soundclub_liked_v1'), '[]');
+    assert.equal(store.get('sounway_playlists_v1'), '[{"id":"pl1"}]');
+    assert.equal(store.get('sounway_liked_v1'), '[]');
     assert.equal(syncBrowserViralCacheVersion('v2026_2000'), false);
   } finally {
     Object.defineProperty(globalThis, 'localStorage', {
@@ -1585,7 +1656,7 @@ test('Sleep Timer 15-second cosine fade-out reaches 0 smoothly and PlayerSetting
   assert.equal(latestSnapshot.smartHookActive, true);
 
   // Restore defaults cleanly
-  soundclubEngine.setMasterVolume(1);
+  soundclubEngine.setMasterVolume(0.8);
   soundclubEngine.setNightComfortMode(false);
   soundclubEngine.setAutoSkipIntroOutroEnabled(true);
   soundclubEngine.setAutoDjMixEnabled(false);
@@ -1842,19 +1913,321 @@ test('100% Automatic Source-Locking enforces <=1.5s stream-to-lyric tolerance, /
     'utf8'
   );
 
-  assert.equal(serverSource.includes("app.get('/api/lyrics-sync'"), true);
+  assert.equal(serverSource.includes("app.post('/api/lyrics-sync'"), true);
+  assert.equal(serverSource.includes('fetchKuGouKrcLyrics'), true);
+  assert.equal(serverSource.includes('inflateSync'), true);
   assert.equal(serverSource.includes('music.163.com/api/song/lyric'), true);
   assert.equal(serverSource.includes('lrclib.net/api/search'), true);
   assert.equal(serverSource.includes('buildServerWordTimeline'), true);
   assert.equal(serverSource.includes('isWithinStrictDurationTolerance('), true);
 
-  assert.equal(lyricsServiceSource.includes('/api/lyrics-sync?'), true);
+  assert.equal(lyricsServiceSource.includes("'/api/lyrics-sync'"), true);
+  assert.equal(lyricsServiceSource.includes("method: 'POST'"), true);
   assert.equal(appSource.includes('lockedLyricDuration'), true);
 
   assert.equal(fullPlayerSource.includes('stepAutoVocalOnsetAlignment'), true);
   assert.equal(fullPlayerSource.includes('autoSyncAnchorRef'), true);
-  assert.equal(fullPlayerSource.includes('--word-progress'), true);
+  assert.equal(fullPlayerSource.includes("span.style.setProperty('--p'"), true);
   assert.equal(fullPlayerSource.includes('-0.5s'), false);
   assert.equal(fullPlayerSource.includes('+0.5s'), false);
   assert.equal(fullPlayerSource.includes('adjustSyncOffset'), false);
 });
+
+test('Persistent Master Volume Lock enforces sounway_volume across track changes, crossfade, and playback events without resetting to 1.0', () => {
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  // Verify sounway_volume storage key & 0.8 default in both App & Engine
+  assert.equal(engineSource.includes("const STORAGE_VOLUME_KEY = 'sounway_volume';"), true);
+  assert.equal(engineSource.includes('const DEFAULT_MASTER_VOLUME = 0.8;'), true);
+  assert.equal(appSource.includes("const STORAGE_VOLUME_KEY = 'sounway_volume';"), true);
+  assert.equal(appSource.includes('masterVolumeRef'), true);
+  assert.equal(appSource.includes('soundclubEngine.lockMasterVolume(masterVolumeRef.current)'), true);
+
+  // Verify loadstart, loadedmetadata, play, and playing enforce volume lock
+  assert.equal(engineSource.includes("el.addEventListener('loadstart'"), true);
+  assert.equal(engineSource.includes("el.addEventListener('play'"), true);
+  assert.equal(engineSource.includes('this.enforceSlotVolumeLock(slot)'), true);
+
+  // Verify crossfade fade-in targets getMasterVolumeScale(), never 1.0 or 100
+  assert.equal(
+    engineSource.includes('this.animateChannelGain(activeSlot, 0.0001, targetMaster, durationMs, undefined, curve)'),
+    true
+  );
+  assert.equal(
+    engineSource.includes('this.animateYouTubeVolume(0, Math.round(targetMaster * 100), durationMs)'),
+    true
+  );
+
+  // Verify zero hardcoded volume resets to 1 / 1.0 / 100 remain in audio engine
+  assert.equal(/el\.volume\s*=\s*1\b/.test(engineSource), false);
+  assert.equal(/slot\.gainNode\.gain\.setValueAtTime\(\s*1\s*,/.test(engineSource), false);
+  assert.equal(/setVolume\?\.\(\s*100\s*\)/.test(engineSource), false);
+  assert.equal(/animateChannelGain\([^)]*,\s*1(?:\.0)?\s*,/.test(engineSource), false);
+
+  // Runtime lockMasterVolume + setMasterVolume check
+  soundclubEngine.setMasterVolume(0.45);
+  let capturedVol = -1;
+  const unsub = soundclubEngine.subscribe((s) => {
+    capturedVol = s.masterVolume;
+  });
+  unsub();
+  assert.equal(capturedVol, 0.45);
+
+  soundclubEngine.lockMasterVolume(0.5);
+  const unsub2 = soundclubEngine.subscribe((s) => {
+    capturedVol = s.masterVolume;
+  });
+  unsub2();
+  assert.equal(capturedVol, 0.5);
+
+  soundclubEngine.setMasterVolume(0.8);
+});
+
+test('buildPersonalizedRadioQueue mixes 60% same-genre varied artists + 40% user taste, avoids consecutive same artists, and blocks mashups & duplicates', () => {
+  assert.equal(isMashupOrVariantTitle('Komang x Sial'), true);
+  assert.equal(isMashupOrVariantTitle('Satu Bulan (Cover by Indie)'), true);
+  assert.equal(isMashupOrVariantTitle('Hati-Hati di Jalan (Live at Jakarta)'), true);
+  assert.equal(isMashupOrVariantTitle('Satu Bulan', false), false);
+  assert.deepEqual(extractMashupTitleParts('Komang x Sial'), ['komang', 'sial']);
+
+  const current = makeTrack({
+    id: 'cur_bernadya',
+    title: 'Satu Bulan',
+    artist: 'Bernadya',
+    genre: 'Pop Indo',
+  });
+
+  const taste: UserTasteProfile = {
+    artistScores: { Tulus: 25, Mahalini: 20 },
+    genreScores: { 'Pop Indo Hits': 30 },
+    regionScores: { id: 30, global: 0 },
+    effectScores: { original: 20 },
+    recentTracks: [],
+    totalInteractions: 6,
+    dominantGenre: 'Pop Indo Hits',
+  };
+
+  const likedTasteTrack = makeTrack({
+    id: 'liked_tulus',
+    title: 'Monokrom',
+    artist: 'Tulus',
+    genre: 'Pop Indo',
+  });
+
+  const candidates: Track[] = [
+    makeTrack({ id: 'mashup_1', title: 'Satu Bulan x Sial', artist: 'DJ Bootleg' }),
+    makeTrack({ id: 'cover_1', title: 'Untungnya Hidup Harus Tetap Berjalan (Cover)', artist: 'Random Cover' }),
+    makeTrack({ id: 'dup_cur', title: 'Satu Bulan (Acoustic)', artist: 'Bernadya' }),
+    makeTrack({ id: 'g_1', title: 'Sial', artist: 'Mahalini', genre: 'Pop Indo' }),
+    makeTrack({ id: 'g_2', title: 'Komang', artist: 'Raim Laode', genre: 'Pop Indo' }),
+    makeTrack({ id: 'g_3', title: 'Lantas', artist: 'Juicy Luicy', genre: 'Pop Indo' }),
+    makeTrack({ id: 'g_4', title: 'Gala Bunga Matahari', artist: 'Sal Priadi', genre: 'Pop Indo' }),
+    makeTrack({ id: 'g_5', title: 'Usai', artist: 'Tiara Andini', genre: 'Pop Indo' }),
+    makeTrack({ id: 'g_6', title: 'Bertaut', artist: 'Nadin Amizah', genre: 'Pop Indo' }),
+    makeTrack({ id: 'u_1', title: 'Interaksi', artist: 'Tulus', genre: 'Pop Indo' }),
+    makeTrack({ id: 'u_2', title: 'Sisa Rasa', artist: 'Mahalini', genre: 'Pop Indo' }),
+  ];
+
+  const radio = buildPersonalizedRadioQueue(current, candidates, taste, {
+    isCustomPlaylist: false,
+    likedTracks: [likedTasteTrack],
+    playedTrackIds: new Set(['cur_bernadya']),
+    playedNormalizedTitles: new Set([normalizeTitleDedupeKey('Satu Bulan')]),
+    maxUpcoming: 10,
+  });
+
+  assert.equal(radio[0].id, 'cur_bernadya');
+  const upcoming = radio.slice(1);
+  assert.ok(upcoming.length >= 6);
+  // Mashups, covers, and duplicate current-title variants are strictly excluded
+  assert.ok(!upcoming.some((t) => ['mashup_1', 'cover_1', 'dup_cur'].includes(t.id)));
+  // User's liked track is included inside the personalized mix
+  assert.ok(upcoming.some((t) => t.id === 'liked_tulus'));
+  // Never repeat the same primary artist in consecutive positions
+  for (let i = 1; i < radio.length; i++) {
+    assert.notEqual(
+      radio[i - 1].artist.toLowerCase().trim(),
+      radio[i].artist.toLowerCase().trim(),
+      `Consecutive duplicate artist at index ${i}: ${radio[i].artist}`
+    );
+  }
+});
+
+test('Per-device and per-uid taste storage isolates sounway_user_taste from signed-in UIDs, SearchView drops raw results queue, and engine handles stall reconnect', () => {
+  const storageMap = new Map<string, string>();
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origLocalStorage = globalThis.localStorage;
+
+  const mockStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+  };
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {},
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: mockStorage,
+  });
+
+  try {
+    assert.equal(STORAGE_TASTE_KEY, 'sounway_user_taste');
+    assert.equal(getTasteStorageKey(null), 'sounway_user_taste');
+    assert.equal(getTasteStorageKey('user_abc'), 'sounway_user_taste_user_abc');
+
+    const tIndo = makeTrack({ id: 'id_1', title: 'Komang', artist: 'Raim Laode' });
+    const tGlobal = makeTrack({ id: 'gl_1', title: 'Espresso', artist: 'Sabrina Carpenter' });
+
+    recordTrackCompletionOrLike(tIndo, 'original', null);
+    recordTrackCompletionOrLike(tGlobal, 'original', 'uid_2');
+
+    const guestProfile = readUserTasteProfile(null);
+    const uid2Profile = readUserTasteProfile('uid_2');
+    assert.equal(guestProfile.artistScores['Raim Laode'], 5);
+    assert.equal(guestProfile.artistScores['Sabrina Carpenter'], undefined);
+    assert.equal(uid2Profile.artistScores['Sabrina Carpenter'], 5);
+    assert.equal(uid2Profile.artistScores['Raim Laode'], undefined);
+  } finally {
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: origWindow,
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: origLocalStorage,
+    });
+  }
+
+  const searchViewSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/SearchView.tsx'),
+    'utf8'
+  );
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  assert.equal(searchViewSource.includes('onPlayTrack(track, [])'), true);
+  assert.equal(searchViewSource.includes('onPlayTrack(track, results)'), false);
+  assert.equal(engineSource.includes('scheduleStallReconnectWatchdog'), true);
+  assert.equal(engineSource.includes('reconnectStreamAtPosition'), true);
+  assert.equal(engineSource.includes('OUTRO_DURATION_RATIO = 0.85'), true);
+  assert.equal(engineSource.includes('OUTRO_MIN_ELAPSED_SEC = 15'), true);
+  assert.equal(appSource.includes('buildPersonalizedRadioQueue'), true);
+  assert.equal(appSource.includes('getCachedPlayableTrack'), true);
+  assert.equal(typeof getCachedPlayableTrack, 'function');
+  assert.equal(typeof resolveFreshBackupStreams, 'function');
+});
+
+test('Adaptive Capsule & Lock Screen detects iOS/Android native islands, resolves 3 settings modes, and implements 4s auto-shrink + drag/swipe-dismiss', () => {
+  assert.equal(CAPSULE_AUTO_SHRINK_MS, 4000);
+
+  // 1. iOS Dynamic Island (iPhone 15 Pro 393x852, DPR 3)
+  const iosIslandCap = detectSystemCapsuleCapability({
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+    screenWidth: 393,
+    screenHeight: 852,
+    devicePixelRatio: 3,
+    hasMediaSession: true,
+    hasDocumentPip: false,
+  });
+  assert.equal(iosIslandCap.hasNativeSystemCapsule, true);
+  assert.equal(iosIslandCap.platformKind, 'ios_island');
+
+  // 2. Modern Android 14 with MediaSession / Live Alerts
+  const androidLiveCap = detectSystemCapsuleCapability({
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 14; CPH2581) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+    screenWidth: 412,
+    screenHeight: 915,
+    devicePixelRatio: 3,
+    hasMediaSession: true,
+    hasDocumentPip: false,
+  });
+  assert.equal(androidLiveCap.hasNativeSystemCapsule, true);
+  assert.equal(androidLiveCap.platformKind, 'android_live_alerts');
+
+  // 3. Older Android 10 / standard device without native capsule
+  const legacyCap = detectSystemCapsuleCapability({
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 10; SM-A505F) AppleWebKit/537.36 Chrome/110.0.0.0 Mobile Safari/537.36',
+    screenWidth: 360,
+    screenHeight: 780,
+    devicePixelRatio: 2,
+    hasMediaSession: true,
+    hasDocumentPip: false,
+  });
+  assert.equal(legacyCap.hasNativeSystemCapsule, false);
+
+  // Auto mode: avoids duplicate overlay on iOS/Android with native island, activates mini capsule otherwise
+  const autoOnIos = resolveEffectiveCapsuleMode('auto', iosIslandCap);
+  assert.equal(autoOnIos.showFloatingCapsule, false);
+  assert.equal(autoOnIos.useSystemMediaSession, true);
+
+  const autoOnLegacy = resolveEffectiveCapsuleMode('auto', legacyCap);
+  assert.equal(autoOnLegacy.showFloatingCapsule, true);
+  assert.equal(autoOnLegacy.showActiveLyricsInCapsule, true);
+
+  // Always Mini Sounway forces floating capsule + active lyrics even on native island devices
+  const alwaysMiniOnIos = resolveEffectiveCapsuleMode('always_mini', iosIslandCap);
+  assert.equal(alwaysMiniOnIos.showFloatingCapsule, true);
+  assert.equal(alwaysMiniOnIos.showActiveLyricsInCapsule, true);
+
+  // Notification & Lock Screen Only disables all floating screen elements cleanly
+  const notifOnly = resolveEffectiveCapsuleMode('notification_only', legacyCap);
+  assert.equal(notifOnly.showFloatingCapsule, false);
+  assert.equal(notifOnly.useSystemMediaSession, true);
+
+  // Drag corner snapping across all 4 corners
+  assert.equal(resolveNearestCapsuleCorner(60, 80, 400, 800), 'top-left');
+  assert.equal(resolveNearestCapsuleCorner(340, 80, 400, 800), 'top-right');
+  assert.equal(resolveNearestCapsuleCorner(60, 680, 400, 800), 'bottom-left');
+  assert.equal(resolveNearestCapsuleCorner(340, 680, 400, 800), 'bottom-right');
+
+  // Swipe-up quick dismiss gestures
+  assert.equal(shouldDismissCapsuleOnSwipe(-48, -0.2, 'top-right'), true);
+  assert.equal(shouldDismissCapsuleOnSwipe(-28, -0.7, 'bottom-left'), true);
+  assert.equal(shouldDismissCapsuleOnSwipe(12, 0.1, 'top-right'), false);
+
+  // Component & App wiring verification
+  const settingsSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PlayerSettingsSheet.tsx'),
+    'utf8'
+  );
+  const islandSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/DynamicIsland.tsx'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  assert.equal(settingsSource.includes('Tampilan Kapsul &amp; Layar Kunci'), true);
+  assert.equal(settingsSource.includes('Otomatis (Direkomendasikan)'), true);
+  assert.equal(settingsSource.includes('Selalu Kapsul Mini Sounway'), true);
+  assert.equal(settingsSource.includes('Hanya Panel Notifikasi & Lock Screen'), true);
+
+  assert.equal(islandSource.includes('CAPSULE_AUTO_SHRINK_MS'), true);
+  assert.equal(islandSource.includes('resolveNearestCapsuleCorner'), true);
+  assert.equal(islandSource.includes('shouldDismissCapsuleOnSwipe'), true);
+  assert.equal(islandSource.includes('activeLyricText'), true);
+
+  assert.equal(appSource.includes('registerMediaSessionHandlers'), true);
+  assert.equal(appSource.includes('syncMediaSessionMetadata'), true);
+  assert.equal(appSource.includes('CAPSULE_MODE_STORAGE_KEY'), true);
+  assert.equal(CAPSULE_MODE_STORAGE_KEY, 'sounway_capsule_mode');
+  assert.equal(appSource.includes('effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp'), true);
+});
+
+
+

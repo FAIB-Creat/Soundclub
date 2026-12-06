@@ -47,6 +47,7 @@ import type {
   Track,
 } from '../types/music';
 import { formatDuration } from '../utils/musicHelpers';
+import { AmbientMeshGlow } from './AmbientMeshGlow';
 import { TrackArtwork, useAdaptiveGlowColor } from './TrackArtwork';
 
 interface FullPlayerProps {
@@ -643,7 +644,7 @@ export function FullPlayer({
   );
   const [translateIdEnabled, setTranslateIdEnabled] = useState(() => {
     try {
-      return localStorage.getItem('soundclub_lyrics_tr_enabled') === 'true';
+      return localStorage.getItem('sounway_lyrics_tr_enabled') === 'true';
     } catch {
       return false;
     }
@@ -656,7 +657,10 @@ export function FullPlayer({
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
   const lyricLineRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lineWordSpanRefs = useRef<Array<Array<HTMLSpanElement | null>>>([]);
+  const lineWholeSpanRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const userScrollingUntilRef = useRef(0);
+  const relockTimerRef = useRef<number | null>(null);
+  const scrollSpringRafRef = useRef<number | null>(null);
   const needsInstantJumpRef = useRef(true);
   const vocalOnsetLockedRef = useRef(false);
   const smoothedVocalRef = useRef(0);
@@ -669,9 +673,18 @@ export function FullPlayer({
   const [isLyricGap, setIsLyricGap] = useState<boolean>(false);
   const isLyricGapRef = useRef<boolean>(false);
 
+  // Elastic Timeline Scrubber interaction state
+  const scrubberTrackRef = useRef<HTMLDivElement | null>(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [isScrubHover, setIsScrubHover] = useState(false);
+  const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
+  const displayScrubTime =
+    scrubPreviewTime !== null ? scrubPreviewTime : Math.min(currentTime, safeDuration);
+  const scrubPercent = Math.max(0, Math.min(100, (displayScrubTime / safeDuration) * 100));
+
   useEffect(() => {
     try {
-      localStorage.setItem('soundclub_lyrics_tr_enabled', String(translateIdEnabled));
+      localStorage.setItem('sounway_lyrics_tr_enabled', String(translateIdEnabled));
     } catch {
       // ignore
     }
@@ -685,6 +698,7 @@ export function FullPlayer({
   useEffect(() => {
     lyricLineRefs.current = [];
     lineWordSpanRefs.current = [];
+    lineWholeSpanRefs.current = [];
     userScrollingUntilRef.current = 0;
     needsInstantJumpRef.current = true;
     vocalOnsetLockedRef.current = false;
@@ -801,7 +815,7 @@ export function FullPlayer({
     return lines.map((line) => buildLineWordTimings(line.text, line.words));
   }, [lyricsData?.syncedLines]);
 
-  // 60fps Zero-Latency Hardware Clock Sync, 300-3400Hz Vocal Onset Tracker & Direct DOM --word-progress Sweep
+  // 60fps Hardware Clock Sync, 280-3500Hz Vocal Sustain Tracker & Direct DOM --p Sweep
   useEffect(() => {
     const lines = lyricsData?.syncedLines;
     if (!lyricsOpen || !lines || lines.length === 0) {
@@ -819,12 +833,18 @@ export function FullPlayer({
     const clearLineSpans = (lineIdx: number) => {
       if (lineIdx < 0) return;
       const spans = lineWordSpanRefs.current[lineIdx];
-      if (!spans) return;
-      for (let i = 0; i < spans.length; i++) {
-        const s = spans[i];
-        if (!s) continue;
-        s.style.setProperty('--word-progress', '0%');
-        s.style.filter = '';
+      if (spans) {
+        for (let i = 0; i < spans.length; i++) {
+          const s = spans[i];
+          if (!s) continue;
+          s.style.setProperty('--p', '0%');
+          s.style.filter = '';
+        }
+      }
+      const wholeEl = lineWholeSpanRefs.current[lineIdx];
+      if (wholeEl) {
+        wholeEl.style.filter = '';
+        wholeEl.style.textShadow = '';
       }
     };
 
@@ -915,7 +935,6 @@ export function FullPlayer({
           : durationOffset;
       const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
 
-      // Reset onset lock if user scrubbed back into the intro before line 0
       if (calibratedTime < Math.max(0.35, lines[0].time - 0.25)) {
         vocalOnsetLockedRef.current = false;
       } else if (
@@ -926,9 +945,20 @@ export function FullPlayer({
         vocalOnsetLockedRef.current = true;
       }
 
+      const sustainThreshold = Math.max(0.06, vocalMetrics.ambientFloor * 1.12);
+      const isVocalHoldingNote =
+        !frozen &&
+        vocalMetrics.hasLiveAudioData &&
+        (vocalMetrics.isVocalActive ||
+          vocalMetrics.energy > sustainThreshold ||
+          vocalMetrics.sustainedIntensity > 0.08);
+
       const timeline = evaluateLyricsTimeline(lines, calibratedTime, totalDur, {
         hasLiveVocalData: vocalMetrics.hasLiveAudioData,
         isVocalActive: vocalMetrics.isVocalActive,
+        isVocalSustaining: isVocalHoldingNote,
+        vocalEnergy: vocalMetrics.energy,
+        sustainThreshold,
         vocalOnsetLocked: vocalOnsetLockedRef.current,
         inInterlude: isLyricGapRef.current,
       });
@@ -946,7 +976,7 @@ export function FullPlayer({
 
       if (
         prevPaintedLineRef.current >= 0 &&
-        (prevPaintedLineRef.current !== timeline.activeIndex || timeline.mode !== 'line')
+        prevPaintedLineRef.current !== timeline.activeIndex
       ) {
         clearLineSpans(prevPaintedLineRef.current);
       }
@@ -965,28 +995,66 @@ export function FullPlayer({
           nowMs: now,
           frozen,
           vocal: vocalMetrics,
+          nextLineStartTime: timeline.nextLineStartTime,
         });
 
         const activeSpans = lineWordSpanRefs.current[timeline.activeIndex];
         if (activeSpans) {
           const env = frozen ? 0 : smoothedVocalRef.current;
-          for (let wPos = 0; wPos < stepRes.wordProgresses.length; wPos++) {
+          const wordCount = stepRes.wordProgresses.length;
+          for (let wPos = 0; wPos < wordCount; wPos++) {
             const span = activeSpans[wPos];
             if (!span) continue;
-            const wordProg = stepRes.wordProgresses[wPos];
+            const isLastWordHold = wPos === wordCount - 1 && stepRes.isLastWordVocalHold;
+            const wordProg = isLastWordHold ? 1 : stepRes.wordProgresses[wPos];
             const pct = (Math.max(0, Math.min(1, wordProg)) * 100).toFixed(2);
-            span.style.setProperty('--word-progress', `${pct}%`);
+            span.style.setProperty('--p', `${pct}%`);
 
-            const isBeingSung = wordProg > 0.01 && wordProg < 0.99;
+            const isBeingSung = isLastWordHold || (wordProg > 0.01 && wordProg < 0.99);
             if (isBeingSung) {
-              const glowAlpha = Math.min(0.92, 0.34 + env * 0.58).toFixed(2);
-              span.style.filter = `brightness(${(1.05 + env * 0.25).toFixed(2)}) drop-shadow(0 0 ${Math.round(
-                5 + env * 12
-              )}px rgba(255,255,255,${glowAlpha}))`;
+              const glowAlpha = Math.min(
+                0.96,
+                (isLastWordHold ? 0.52 : 0.36) + env * 0.58 + stepRes.sustainGlow * 0.24
+              ).toFixed(2);
+              const glowColorStr =
+                isLastWordHold || stepRes.isSustainingVocal
+                  ? `rgba(255,240,198,${glowAlpha})`
+                  : `rgba(255,255,255,${glowAlpha})`;
+              const glowRadius = Math.round(
+                (isLastWordHold ? 8 : 5) + env * 12 + stepRes.sustainGlow * 7
+              );
+              span.style.filter = `brightness(${(
+                (isLastWordHold ? 1.12 : 1.06) +
+                env * 0.25 +
+                stepRes.sustainGlow * 0.16
+              ).toFixed(2)}) drop-shadow(0 0 ${glowRadius}px ${glowColorStr})`;
             } else {
               span.style.filter = '';
             }
           }
+        }
+      } else if (timeline.activeIndex >= 0 && timeline.mode === 'line') {
+        // Line-Only fallback: warm whole-line highlight pulsing gently with live 280-3500Hz vocal energy
+        prevPaintedLineRef.current = timeline.activeIndex;
+        const wholeEl = lineWholeSpanRefs.current[timeline.activeIndex];
+        if (wholeEl) {
+          const env = frozen ? 0.12 : smoothedVocalRef.current;
+          const glowAlpha = Math.min(0.65, 0.16 + env * 0.52).toFixed(2);
+          wholeEl.style.textShadow = `0 0 ${Math.round(8 + env * 18)}px rgba(255,255,255,${glowAlpha})`;
+          wholeEl.style.filter = `brightness(${(1 + env * 0.18).toFixed(2)})`;
+        }
+      } else if (timeline.mode !== 'line' && timeline.activeIndex >= 0) {
+        // Smooth vocal release: fade glow gently via CSS 300ms ease-out without snapping --p to 0%
+        const spans = lineWordSpanRefs.current[timeline.activeIndex];
+        if (spans) {
+          for (let i = 0; i < spans.length; i++) {
+            if (spans[i]) spans[i]!.style.filter = '';
+          }
+        }
+        const wholeEl = lineWholeSpanRefs.current[timeline.activeIndex];
+        if (wholeEl) {
+          wholeEl.style.filter = '';
+          wholeEl.style.textShadow = '';
         }
       } else if (timeline.mode !== 'line') {
         prevPaintedLineRef.current = -1;
@@ -1016,14 +1084,21 @@ export function FullPlayer({
     track.duration,
   ]);
 
-  // Synchronize CSS --word-progress immediately before paint whenever active lyric line mounts
+  // Synchronize CSS --p immediately before paint whenever active lyric line mounts
   useLayoutEffect(() => {
     if (!lyricsOpen) return;
     syncWordSweepRef.current?.();
   }, [activeLyricIndex, isLyricGap, lyricsOpen, lyricsData]);
 
+  const stopScrollSpring = useCallback(() => {
+    if (scrollSpringRafRef.current !== null) {
+      cancelAnimationFrame(scrollSpringRafRef.current);
+      scrollSpringRafRef.current = null;
+    }
+  }, []);
+
   const scrollToActiveLyric = useCallback(
-    (behavior: ScrollBehavior) => {
+    (behavior: 'auto' | 'spring') => {
       if (!lyricsOpen) return;
       const container = lyricsScrollRef.current;
       const targetEl = activeLyricIndex >= 0 ? lyricLineRefs.current[activeLyricIndex] : null;
@@ -1033,16 +1108,61 @@ export function FullPlayer({
       const eRect = targetEl.getBoundingClientRect();
       if (cRect.height === 0) return;
 
-      const targetTop =
-        container.scrollTop + (eRect.top - cRect.top) - container.clientHeight / 2 + eRect.height / 2;
+      const targetTop = Math.max(
+        0,
+        container.scrollTop + (eRect.top - cRect.top) - container.clientHeight / 2 + eRect.height / 2
+      );
 
-      container.scrollTo({
-        top: Math.max(0, targetTop),
-        behavior,
-      });
+      stopScrollSpring();
+
+      if (behavior === 'auto') {
+        container.scrollTop = targetTop;
+        return;
+      }
+
+      const stepSpring = () => {
+        if (Date.now() < userScrollingUntilRef.current) {
+          scrollSpringRafRef.current = null;
+          return;
+        }
+        const cur = container.scrollTop;
+        const diff = targetTop - cur;
+        if (Math.abs(diff) < 0.8) {
+          container.scrollTop = targetTop;
+          scrollSpringRafRef.current = null;
+          return;
+        }
+        container.scrollTop = cur + diff * 0.14;
+        scrollSpringRafRef.current = requestAnimationFrame(stepSpring);
+      };
+
+      scrollSpringRafRef.current = requestAnimationFrame(stepSpring);
     },
-    [activeLyricIndex, lyricsOpen]
+    [activeLyricIndex, lyricsOpen, stopScrollSpring]
   );
+
+  const registerUserLyricScroll = useCallback(() => {
+    userScrollingUntilRef.current = Date.now() + 3000;
+    stopScrollSpring();
+    if (relockTimerRef.current !== null) {
+      window.clearTimeout(relockTimerRef.current);
+    }
+    relockTimerRef.current = window.setTimeout(() => {
+      relockTimerRef.current = null;
+      if (Date.now() >= userScrollingUntilRef.current) {
+        scrollToActiveLyric('spring');
+      }
+    }, 3050);
+  }, [scrollToActiveLyric, stopScrollSpring]);
+
+  useEffect(() => {
+    return () => {
+      stopScrollSpring();
+      if (relockTimerRef.current !== null) {
+        window.clearTimeout(relockTimerRef.current);
+      }
+    };
+  }, [stopScrollSpring]);
 
   // Instant jump right after mount / reopen / lyrics loaded
   useLayoutEffect(() => {
@@ -1059,13 +1179,13 @@ export function FullPlayer({
     return () => cancelAnimationFrame(raf1);
   }, [lyricsOpen, lyricsLoading, lyricsData, activeLyricIndex, scrollToActiveLyric]);
 
-  // Smooth auto-scroll on lyric line progression
+  // Spring-interpolated auto-scroll on lyric line progression
   useEffect(() => {
     if (!lyricsOpen || lyricsLoading) return;
     if (activeLyricIndex < 0) return;
     if (needsInstantJumpRef.current) return;
     if (Date.now() < userScrollingUntilRef.current) return;
-    scrollToActiveLyric('smooth');
+    scrollToActiveLyric('spring');
   }, [activeLyricIndex, lyricsOpen, lyricsLoading, translationData, scrollToActiveLyric]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1092,20 +1212,13 @@ export function FullPlayer({
       role="dialog"
       aria-label="Pemutar Lagu Penuh"
     >
-      {/* Rich Album-Adaptive Ambient Mesh Glow with 700ms Smooth Cross-Dissolve */}
-      <AnimatePresence>
-        <motion.div
-          key={glowColor}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 0.68 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
-          className="pointer-events-none fixed inset-0 will-change-transform"
-          style={{
-            background: `radial-gradient(circle at 50% 25%, ${glowColor}70 0%, ${glowColor}28 40%, rgba(10,10,12,0.95) 78%)`,
-          }}
-        />
-      </AnimatePresence>
+      {/* Dynamic Album Mesh Gradient (blur 80px, opacity 0.22, 1.8s color shift + 40-140Hz bass breathing) */}
+      <AmbientMeshGlow
+        glowColor={glowColor}
+        isPlaying={isPlaying}
+        isLoading={isLoading}
+        variant="fullscreen"
+      />
 
       <div className="relative z-10 w-full max-w-lg mx-auto flex-1 flex flex-col justify-between px-6 pt-8 pb-7 gap-3 min-h-[680px]">
         {/* Top bar with Real-Time Audio Device Name, Sleep Timer indicator & Settings */}
@@ -1127,7 +1240,7 @@ export function FullPlayer({
               <p className="text-xs font-medium text-[#E4E4E7] truncate">
                 {deviceStatus.twsConnected
                   ? `${deviceStatus.deviceLabel}${deviceStatus.eightDActive ? ' · 8D Audio' : ' · Siap 8D'}`
-                  : 'Pemutar Soundclub'}
+                  : 'Pemutar Sounway'}
               </p>
             </div>
             {sleepTimerLabel && (
@@ -1192,7 +1305,7 @@ export function FullPlayer({
                     needsInstantJumpRef.current = false;
                   }
                 }}
-                className="w-full h-[346px] sm:h-[388px] rounded-3xl bg-white/[0.06] backdrop-blur-2xl border border-white/15 shadow-[0_24px_60px_rgba(0,0,0,0.58)] flex flex-col overflow-hidden"
+                className="w-full h-[346px] sm:h-[388px] rounded-3xl bg-[#111115]/85 backdrop-blur-2xl ring-1 ring-white/[0.06] shadow-[0_24px_60px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden"
               >
                 <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-2.5 border-b border-white/10 shrink-0">
                   <span className="text-xs font-semibold tracking-wide text-white/95 truncate">
@@ -1221,12 +1334,9 @@ export function FullPlayer({
 
                 <div
                   ref={lyricsScrollRef}
-                  onWheel={() => {
-                    userScrollingUntilRef.current = Date.now() + 3500;
-                  }}
-                  onTouchMove={() => {
-                    userScrollingUntilRef.current = Date.now() + 3500;
-                  }}
+                  onWheel={registerUserLyricScroll}
+                  onTouchStart={registerUserLyricScroll}
+                  onTouchMove={registerUserLyricScroll}
                   style={{
                     maskImage:
                       'linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%)',
@@ -1276,6 +1386,18 @@ export function FullPlayer({
                             ? 'text-[15px]'
                             : 'text-sm';
 
+                        const distance =
+                          activeLyricIndex >= 0 ? Math.abs(idx - activeLyricIndex) : 99;
+                        const dofCls = isSingingLine
+                          ? `${activeSizeCls} font-bold text-white scale-[1.03] opacity-100 blur-0 leading-snug`
+                          : isLineActive && isLyricGap
+                          ? `${inactiveSizeCls} font-semibold text-white/45 scale-[0.98] blur-0 leading-snug`
+                          : distance === 1
+                          ? `${inactiveSizeCls} font-medium text-white/42 scale-[0.985] blur-0 hover:text-white/85`
+                          : distance === 2
+                          ? `${inactiveSizeCls} font-medium text-white/22 scale-[0.97] blur-[0.35px] hover:text-white/85 hover:blur-0`
+                          : `${inactiveSizeCls} font-medium text-white/10 scale-[0.96] blur-[0.6px] hover:text-white/85 hover:blur-0`;
+
                         return (
                           <button
                             key={`${line.time}_${idx}`}
@@ -1296,16 +1418,15 @@ export function FullPlayer({
                               vocalOnsetLockedRef.current = idx > 0;
                               onSeek(Math.max(0, line.time));
                             }}
-                            className={`block w-full text-left transition-all duration-300 origin-left cursor-pointer ${
-                              isSingingLine
-                                ? `${activeSizeCls} font-bold scale-100 leading-snug`
-                                : isLineActive && isLyricGap
-                                ? `${inactiveSizeCls} font-semibold text-white/45 scale-[0.98] leading-snug`
-                                : `${inactiveSizeCls} font-medium text-white/32 blur-[0.45px] scale-[0.97] hover:text-white/75 hover:blur-0`
-                            }`}
+                            style={{ transition: 'all 300ms ease-out' }}
+                            className={`block w-full text-left transition-all duration-300 ease-out origin-left cursor-pointer active:scale-[0.98] ${dofCls}`}
                           >
                             {meta && meta.words.length > 0 ? (
-                              <span className="block leading-snug">
+                              <span
+                                className={`block leading-snug transition-opacity duration-300 ease-out ${
+                                  isLineActive && isLyricGap ? 'opacity-45' : 'opacity-100'
+                                }`}
+                              >
                                 {meta.tokens.map((tok, tIdx) => {
                                   if (tok.trim().length === 0) {
                                     return <span key={tIdx}>{tok}</span>;
@@ -1322,13 +1443,14 @@ export function FullPlayer({
                                       }}
                                       className="inline-block will-change-transform"
                                       style={{
-                                        ['--word-progress' as string]: '0%',
+                                        ['--p' as string]: '0%',
                                         ['--word-rest' as string]:
                                           isLineActive && isLyricGap
                                             ? 'rgba(255,255,255,0.45)'
-                                            : 'rgba(255,255,255,0.32)',
+                                            : 'rgba(255,255,255,0.34)',
+                                        transition: 'filter 300ms ease-out',
                                         backgroundImage:
-                                          'linear-gradient(90deg, #ffffff calc(var(--word-progress, 0%) * 1.12 - 12%), var(--word-rest, rgba(255,255,255,0.32)) calc(var(--word-progress, 0%) * 1.12))',
+                                          'linear-gradient(90deg, #ffffff calc(var(--p, 0%) * 1.12 - 12%), var(--word-rest, rgba(255,255,255,0.34)) calc(var(--p, 0%) * 1.12))',
                                         WebkitBackgroundClip: 'text',
                                         backgroundClip: 'text',
                                         color: 'transparent',
@@ -1341,7 +1463,14 @@ export function FullPlayer({
                                 })}
                               </span>
                             ) : (
-                              <span className="block">{line.text}</span>
+                              <span
+                                ref={(el) => {
+                                  lineWholeSpanRefs.current[idx] = el;
+                                }}
+                                className="block leading-snug transition-colors duration-300"
+                              >
+                                {line.text}
+                              </span>
                             )}
                             {trText && (
                               <span
@@ -1433,9 +1562,9 @@ export function FullPlayer({
                       animate="center"
                       exit="exit"
                       transition={{
-                        x: { type: 'spring', stiffness: 260, damping: 24, mass: 0.9 },
-                        scale: { type: 'spring', stiffness: 260, damping: 24, mass: 0.9 },
-                        opacity: { duration: 0.32, ease: [0.22, 1, 0.36, 1] },
+                        x: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
+                        scale: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
+                        opacity: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
                       }}
                       className="w-full h-full will-change-transform"
                     >
@@ -1481,12 +1610,21 @@ export function FullPlayer({
         {/* Title, Artist, Manual Permanent 8D Toggle, Like & Progress Scrubber */}
         <div className="space-y-3 shrink-0">
           <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <h2 className="text-xl sm:text-2xl font-bold text-[#F4F4F5] truncate">
-                {track.title}
-              </h2>
-              <p className="text-sm text-[#A1A1AA] truncate mt-0.5">{track.artist}</p>
-            </div>
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={track.id}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+                className="min-w-0 flex-1"
+              >
+                <h2 className="text-xl sm:text-2xl font-bold text-[#F4F4F5] truncate">
+                  {track.title}
+                </h2>
+                <p className="text-sm text-[#A1A1AA] truncate mt-0.5">{track.artist}</p>
+              </motion.div>
+            </AnimatePresence>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
@@ -1514,12 +1652,6 @@ export function FullPlayer({
                   </>
                 ) : (
                   <>
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        deviceStatus.eightDActive ? 'bg-black' : 'bg-emerald-400'
-                      }`}
-                      aria-hidden="true"
-                    />
                     <Headphones size={14} aria-hidden="true" />
                     <span className="whitespace-nowrap">8D Audio</span>
                   </>
@@ -1529,7 +1661,7 @@ export function FullPlayer({
                 type="button"
                 onClick={() => onToggleLike(track)}
                 aria-label={isLiked ? 'Hapus dari Lagu Disukai' : 'Sukai lagu ini'}
-                className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center transition-colors shadow-sm ${
+                className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center transition-all active:scale-[0.96] shadow-sm ${
                   isLiked
                     ? 'text-rose-400 bg-rose-500/20 border border-rose-500/30'
                     : 'text-[#A1A1AA] bg-white/8 border border-white/10 hover:text-[#F4F4F5]'
@@ -1540,26 +1672,95 @@ export function FullPlayer({
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <input
-              type="range"
-              min={0}
-              max={safeDuration}
-              step={0.1}
-              value={Math.min(currentTime, safeDuration)}
-              onChange={(e) => onSeek(Number(e.target.value))}
+          {/* Elastic Timeline Scrubber with floating tabular-nums badge */}
+          <div className="space-y-1">
+            <div
+              ref={scrubberTrackRef}
+              role="slider"
+              tabIndex={0}
               aria-label="Geser posisi lagu"
-              style={{
-                background: `linear-gradient(to right, #F4F4F5 ${
-                  (Math.min(currentTime, safeDuration) / safeDuration) * 100
-                }%, rgba(255,255,255,0.16) ${
-                  (Math.min(currentTime, safeDuration) / safeDuration) * 100
-                }%)`,
+              aria-valuemin={0}
+              aria-valuemax={Math.round(safeDuration)}
+              aria-valuenow={Math.round(displayScrubTime)}
+              onPointerEnter={() => setIsScrubHover(true)}
+              onPointerLeave={() => {
+                if (!isScrubbing) setIsScrubHover(false);
               }}
-              className="w-full h-1.5 rounded-full soundclub-slider"
-            />
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                const rect = e.currentTarget.getBoundingClientRect();
+                const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const targetSec = frac * safeDuration;
+                setIsScrubbing(true);
+                setScrubPreviewTime(targetSec);
+              }}
+              onPointerMove={(e) => {
+                if (!isScrubbing) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                setScrubPreviewTime(frac * safeDuration);
+              }}
+              onPointerUp={(e) => {
+                if (!isScrubbing) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const targetSec = frac * safeDuration;
+                setIsScrubbing(false);
+                setScrubPreviewTime(null);
+                onSeek(targetSec);
+              }}
+              onPointerCancel={() => {
+                setIsScrubbing(false);
+                setScrubPreviewTime(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  onSeek(Math.min(safeDuration, currentTime + 5));
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  onSeek(Math.max(0, currentTime - 5));
+                }
+              }}
+              className="relative py-3 cursor-pointer touch-none select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
+            >
+              {/* Floating timestamp tooltip during scrub/hover */}
+              <div
+                aria-hidden="true"
+                style={{ left: `${scrubPercent}%` }}
+                className={`pointer-events-none absolute -top-4 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[#18181E]/95 ring-1 ring-white/15 text-[11px] font-mono tabular-nums text-[#F4F4F5] shadow-lg transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  isScrubbing || isScrubHover
+                    ? 'opacity-100 translate-y-0 scale-100'
+                    : 'opacity-0 translate-y-1 scale-95'
+                }`}
+              >
+                {formatDuration(displayScrubTime)}
+              </div>
+
+              <div
+                className={`relative w-full rounded-full bg-white/[0.14] overflow-visible transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  isScrubbing || isScrubHover ? 'h-2' : 'h-1'
+                }`}
+              >
+                <div
+                  style={{ width: `${scrubPercent}%` }}
+                  className="h-full rounded-full bg-[#F4F4F5] transition-[background-color] duration-150"
+                />
+                <span
+                  aria-hidden="true"
+                  style={{ left: `${scrubPercent}%` }}
+                  className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-[0_2px_10px_rgba(0,0,0,0.65)] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                    isScrubbing
+                      ? 'w-4 h-4 ring-4 ring-white/25'
+                      : isScrubHover
+                      ? 'w-3.5 h-3.5 ring-2 ring-white/20'
+                      : 'w-2.5 h-2.5 opacity-90'
+                  }`}
+                />
+              </div>
+            </div>
             <div className="flex items-center justify-between text-xs text-[#A1A1AA] font-mono tabular-nums">
-              <span>{formatDuration(currentTime)}</span>
+              <span>{formatDuration(displayScrubTime)}</span>
               <span>{formatDuration(safeDuration)}</span>
             </div>
           </div>

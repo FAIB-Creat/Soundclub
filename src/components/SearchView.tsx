@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type CSSProperties } from 'react';
 import {
   ChevronLeft,
   Heart,
@@ -171,22 +171,23 @@ export function SearchView({
               {results.length} lagu
             </p>
           </div>
-          <div className="divide-y divide-white/6 bg-[#121216] rounded-2xl border border-white/6 overflow-hidden">
+          <div className="divide-y divide-white/[0.05] surface-obsidian rounded-2xl ring-1 ring-white/[0.05] overflow-hidden">
             {results.map((track, idx) => {
               const isCurrent = currentTrack?.id === track.id;
               const isLiked = likedTrackIds.has(track.id);
               return (
                 <div
                   key={track.id}
-                  className={`flex items-center gap-1.5 px-3 py-2.5 transition-colors ${
-                    isCurrent ? 'bg-white/[0.07]' : 'hover:bg-white/[0.03]'
+                  style={{ '--stagger-delay': `${Math.min(idx, 12) * 35}ms` } as CSSProperties}
+                  className={`flex items-center gap-1.5 px-3 py-2.5 animate-stagger-in active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                    isCurrent ? 'bg-white/[0.08]' : 'hover:bg-white/[0.04]'
                   }`}
                 >
                   {/* Clicking card/title area on an active track opens Full Player (never pauses) */}
                   <button
                     type="button"
                     onClick={() =>
-                      isCurrent ? onOpenFullPlayer() : onPlayTrack(track, results)
+                      isCurrent ? onOpenFullPlayer() : onPlayTrack(track, [])
                     }
                     aria-label={
                       isCurrent
@@ -203,23 +204,20 @@ export function SearchView({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        {isCurrent && (
-                          <span
-                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                            aria-hidden="true"
-                          />
+                        {isCurrent && isPlaying && !isLoading && (
+                          <span className="flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
+                            <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
+                          </span>
                         )}
                         <p className="text-sm font-medium text-[#F4F4F5] truncate">
                           {track.title}
                         </p>
-                        {idx === 0 && (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-medium tracking-wide bg-white/[0.08] text-[#E4E4E7] border border-white/15 shrink-0">
-                            Terpopuler
-                          </span>
-                        )}
                       </div>
                       <p className="text-xs text-[#A1A1AA] truncate mt-0.5 tabular-nums">
                         {track.artist} · {formatDuration(track.duration)}
+                        {idx === 0 ? ' · Teratas' : ''}
                       </p>
                     </div>
                   </button>
@@ -361,15 +359,16 @@ export function SearchView({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {viralTracks.map((track) => {
+                {viralTracks.map((track, idx) => {
                   const isCurrent = currentTrack?.id === track.id;
                   return (
                     <div
                       key={track.id}
-                      className={`flex items-center gap-3 p-2.5 rounded-2xl border transition-colors ${
+                      style={{ '--stagger-delay': `${idx * 35}ms` } as CSSProperties}
+                      className={`flex items-center gap-3 p-2.5 rounded-2xl animate-stagger-in active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                         isCurrent
-                          ? 'bg-white/[0.08] border-white/20'
-                          : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                          ? 'bg-[#1A1A22] ring-1 ring-white/25 shadow-lg'
+                          : 'surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05]'
                       }`}
                     >
                       <button
@@ -387,11 +386,12 @@ export function SearchView({
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 min-w-0">
-                            {isCurrent && (
-                              <span
-                                className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                                aria-hidden="true"
-                              />
+                            {isCurrent && isPlaying && !isLoading && (
+                              <span className="flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                                <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
+                                <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
+                                <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
+                              </span>
                             )}
                             <p className="text-sm font-semibold text-[#F4F4F5] truncate">
                               {track.title}

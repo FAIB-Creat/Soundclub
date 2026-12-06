@@ -31,7 +31,7 @@ export function createInitialAutoSyncAnchorState(
 
 /**
  * Automatic Zero-Control Vocal Onset Alignment (Auto-Sync Anchor):
- * Monitors the 300-3400Hz vocal band within `firstWordStartSec ± 2.5s` for the first real
+ * Monitors the 280-3500Hz vocal band within `firstWordStartSec ± 2.5s` for the first real
  * vocal energy spike and silently locks `autoSyncOffset = actualVocalStart - firstWordStartSec`
  * across all subsequent words in the song.
  */
@@ -176,6 +176,7 @@ export interface KaraokeStepInput {
   nowMs: number;
   frozen: boolean;
   vocal: VocalBandMetrics;
+  nextLineStartTime?: number | null;
 }
 
 export function stepKaraokeWordTracker(
@@ -185,9 +186,22 @@ export function stepKaraokeWordTracker(
   wordProgresses: number[];
   activeWordIndex: number;
   isHoldingOnGate: boolean;
+  isSustainingVocal: boolean;
+  isLastWordVocalHold: boolean;
+  sustainGlow: number;
   vocalPulse: number;
 } {
-  const { lineIndex, wordMeta, schedules, calibratedTime, dtSec, nowMs, frozen, vocal } = input;
+  const {
+    lineIndex,
+    wordMeta,
+    schedules,
+    calibratedTime,
+    dtSec,
+    nowMs,
+    frozen,
+    vocal,
+    nextLineStartTime,
+  } = input;
   const wordCount = wordMeta.words.length;
 
   if (wordCount === 0 || schedules.length !== wordCount) {
@@ -199,6 +213,9 @@ export function stepKaraokeWordTracker(
       wordProgresses: [],
       activeWordIndex: 0,
       isHoldingOnGate: false,
+      isSustainingVocal: false,
+      isLastWordVocalHold: false,
+      sustainGlow: 0,
       vocalPulse: 0,
     };
   }
@@ -231,13 +248,16 @@ export function stepKaraokeWordTracker(
       wordProgresses: state.wordProgresses,
       activeWordIndex: state.activeWordIndex,
       isHoldingOnGate: false,
+      isSustainingVocal: false,
+      isLastWordVocalHold: false,
+      sustainGlow: 0,
       vocalPulse: 0,
     };
   }
 
   const safeDt = Math.max(0.001, Math.min(0.08, dtSec));
 
-  // Fallback when Web Audio AnalyserNode spectrum is unavailable (e.g., YouTube IFrame)
+  // Fallback when Web Audio AnalyserNode spectrum is unavailable
   if (!vocal.hasLiveAudioData) {
     for (let i = 0; i < wordCount; i++) {
       state.wordProgresses[i] = computeScheduledWordProgress(
@@ -252,17 +272,26 @@ export function stepKaraokeWordTracker(
       wordProgresses: state.wordProgresses,
       activeWordIndex: state.activeWordIndex,
       isHoldingOnGate: false,
+      isSustainingVocal: false,
+      isLastWordVocalHold: false,
+      sustainGlow: 0,
       vocalPulse: 0,
     };
   }
 
-  // Update 300-3400Hz vocal burst cadence EMA
+  // Update 280-3500Hz vocal burst cadence EMA
   if (vocal.isVocalBurst) {
     state.lastBurstAtMs = nowMs;
     state.burstRateEma = Math.min(1, state.burstRateEma + 0.34);
   } else {
     state.burstRateEma *= Math.exp(-safeDt * 3.8);
   }
+
+  const sustainThreshold = Math.max(0.06, vocal.ambientFloor * 1.12);
+  const isVocalHoldingEnergy =
+    vocal.isVocalActive || vocal.energy > sustainThreshold || vocal.sustainedIntensity > 0.08;
+  const isSustainingVocal = vocal.sustainedIntensity > 0.08 && !vocal.isVocalBurst;
+  const sustainGlow = isSustainingVocal ? Math.min(1, vocal.sustainedIntensity * 1.15) : 0;
 
   let curIdx = state.wordProgresses.findIndex((p) => p < 0.999);
   if (curIdx < 0) curIdx = wordCount - 1;
@@ -272,10 +301,41 @@ export function stepKaraokeWordTracker(
     state.wordProgresses[i] = 1;
   }
 
+  const lastWordSched = schedules[wordCount - 1];
+  const beforeNextLineCutoff =
+    typeof nextLineStartTime !== 'number' || calibratedTime < nextLineStartTime - 0.1;
+
+  // Vocal-Driven Last-Word Sustain Hold:
+  // Once at the final word and past its nominal end timestamp, keep --p at 100% with warm vocal hold glow
+  // as long as 280-3500Hz vocal energy remains above sustainThreshold and before nextLineStartTime - 0.10s.
+  if (
+    curIdx === wordCount - 1 &&
+    calibratedTime >= lastWordSched.endSec &&
+    isVocalHoldingEnergy &&
+    beforeNextLineCutoff
+  ) {
+    state.wordProgresses[curIdx] = 1;
+    state.activeWordIndex = curIdx;
+    const holdIntensity = Math.max(
+      0.5,
+      Math.min(1, (vocal.energy - sustainThreshold) * 3.2 + 0.5)
+    );
+    return {
+      wordProgresses: state.wordProgresses,
+      activeWordIndex: curIdx,
+      isHoldingOnGate: false,
+      isSustainingVocal: true,
+      isLastWordVocalHold: true,
+      sustainGlow: holdIntensity,
+      vocalPulse: Math.max(vocal.energy, vocal.peak * 0.65),
+    };
+  }
+
   // Advance across multiple words if playback jumped ahead cleanly within a frame
   while (curIdx < wordCount) {
     const sched = schedules[curIdx];
     const wInfo = wordMeta.words[curIdx];
+    const isLastWordInLine = curIdx === wordCount - 1;
     let effectiveTime = calibratedTime - state.adaptiveShiftSec;
 
     // If singer bursts into next word slightly early during a mid-line breath gap, unlock early
@@ -289,7 +349,7 @@ export function stepKaraokeWordTracker(
       effectiveTime = calibratedTime - state.adaptiveShiftSec;
     }
 
-    // Waiting inside a scheduled breath pause (e.g. 220ms comma / 350ms period) before next word starts
+    // Waiting before next word starts
     if (effectiveTime < sched.startSec) {
       state.wordProgresses[curIdx] = 0;
       state.activeWordIndex = curIdx;
@@ -297,12 +357,15 @@ export function stepKaraokeWordTracker(
         wordProgresses: state.wordProgresses,
         activeWordIndex: curIdx,
         isHoldingOnGate: false,
+        isSustainingVocal,
+        isLastWordVocalHold: false,
+        sustainGlow,
         vocalPulse: Math.max(vocal.energy, vocal.peak * 0.6),
       };
     }
 
-    // 1. Vocal Energy Gate: hold progress at 0% on the first letter of the next word
-    //    if singer is silent / breathing in until a vocal onset burst arrives
+    // 1. Vocal Onset Gate: hold progress at 0% on the first letter of the word
+    //    when singer is silent / breathing in until a vocal onset burst arrives
     const isAtWordEntry = state.wordProgresses[curIdx] <= 0.02;
     if (isAtWordEntry) {
       const recentBurst = state.lastBurstAtMs > 0 && nowMs - state.lastBurstAtMs < 130;
@@ -326,6 +389,9 @@ export function stepKaraokeWordTracker(
           wordProgresses: state.wordProgresses,
           activeWordIndex: curIdx,
           isHoldingOnGate: true,
+          isSustainingVocal: false,
+          isLastWordVocalHold: false,
+          sustainGlow: 0,
           vocalPulse: vocal.energy,
         };
       }
@@ -333,14 +399,14 @@ export function stepKaraokeWordTracker(
       state.holdElapsedSec = 0;
     }
 
-    // 2. Dynamic Sweep Velocity modulated by 300-3400Hz vocal energy & burst cadence
+    // 2. Sustain Hold & Dynamic Sweep Velocity modulated by 280-3500Hz vocal formant energy
     const wordSpan = Math.max(0.08, sched.endSec - sched.startSec);
     const scheduledProg = computeScheduledWordProgress(wInfo, sched, effectiveTime);
 
     let velMult = 1.0;
-    if (vocal.sustainedIntensity > 0.08 && !vocal.isVocalBurst) {
-      // Belting / sustained vibrato note: slow down sweep smoothly to follow long vowel
-      velMult = Math.max(0.5, 1 - vocal.sustainedIntensity * 0.45);
+    if (isSustainingVocal) {
+      // Sustained vowel / vibrato note: slow sweep smoothly and hold warm glow until singing drops
+      velMult = Math.max(0.36, 1 - vocal.sustainedIntensity * 0.62);
     } else if (state.burstRateEma > 0.16 || vocal.isVocalBurst) {
       // Rapid/staccato vocal delivery: accelerate sweep proportionally
       velMult = 1 + Math.min(0.48, state.burstRateEma * 0.52 + (vocal.isVocalBurst ? 0.14 : 0));
@@ -352,11 +418,14 @@ export function stepKaraokeWordTracker(
     const baseVel = 1 / wordSpan;
     let nextProg = state.wordProgresses[curIdx] + baseVel * velMult * safeDt;
 
-    // Soft phase-lock to phonetic/enhanced schedule while honoring velocity modulation
-    if (vocal.sustainedIntensity > 0.1 && !vocal.isVocalBurst) {
-      const maxLagFloor = Math.max(0, scheduledProg - 0.24);
-      nextProg += (scheduledProg - nextProg) * Math.min(1, safeDt * 3.2);
+    if (isSustainingVocal) {
+      const maxLagFloor = Math.max(0, scheduledProg - 0.28);
+      nextProg += (scheduledProg - nextProg) * Math.min(1, safeDt * 2.8);
       nextProg = Math.max(maxLagFloor, nextProg);
+      // Sustain Hold: keep mid-line trailing vowel just below 100%, while final word reaches 100% cleanly for vocal hold glow
+      if (!isLastWordInLine && effectiveTime < sched.endSec + 0.18 && nextProg > 0.9) {
+        nextProg = Math.min(nextProg, 0.92);
+      }
     } else if (velMult > 1.05) {
       nextProg += (scheduledProg - nextProg) * Math.min(1, safeDt * 7.2);
     } else {
@@ -365,7 +434,9 @@ export function stepKaraokeWordTracker(
 
     nextProg = Math.max(state.wordProgresses[curIdx], Math.min(1, nextProg));
 
-    if (scheduledProg >= 1 && nextProg >= 0.94) {
+    if (scheduledProg >= 1 && (isLastWordInLine || !isSustainingVocal) && nextProg >= 0.94) {
+      nextProg = 1;
+    } else if (effectiveTime >= sched.endSec + 0.22 && nextProg >= 0.9) {
       nextProg = 1;
     }
 
@@ -386,10 +457,25 @@ export function stepKaraokeWordTracker(
     }
   }
 
+  const isFinalWordHoldNow =
+    state.activeWordIndex === wordCount - 1 &&
+    calibratedTime >= lastWordSched.endSec &&
+    isVocalHoldingEnergy &&
+    beforeNextLineCutoff;
+
+  if (isFinalWordHoldNow) {
+    state.wordProgresses[wordCount - 1] = 1;
+  }
+
   return {
     wordProgresses: state.wordProgresses,
     activeWordIndex: state.activeWordIndex,
     isHoldingOnGate: false,
+    isSustainingVocal: isSustainingVocal || isFinalWordHoldNow,
+    isLastWordVocalHold: isFinalWordHoldNow,
+    sustainGlow: isFinalWordHoldNow
+      ? Math.max(0.5, Math.min(1, (vocal.energy - sustainThreshold) * 3.2 + 0.5))
+      : sustainGlow,
     vocalPulse: Math.max(vocal.energy, vocal.peak * 0.65),
   };
 }

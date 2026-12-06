@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { SlidersHorizontal, User, Play, Pause, Headphones, Loader2, Disc3, Compass, Globe2 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { MOOD_CATEGORIES } from '../data/starterTracks';
@@ -95,7 +96,7 @@ export function HomeView({
             type="button"
             onClick={onOpenEffects}
             aria-label="Pengaturan Efek Suara"
-            className="min-w-[44px] min-h-[44px] rounded-full bg-[#141418] border border-white/8 flex items-center justify-center text-[#F4F4F5] hover:bg-[#1C1C22] active:scale-95 transition-all"
+            className="min-w-[44px] min-h-[44px] rounded-full surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.06] flex items-center justify-center text-[#F4F4F5] active:scale-[0.96]"
           >
             <SlidersHorizontal size={19} strokeWidth={1.8} />
           </button>
@@ -103,7 +104,7 @@ export function HomeView({
             type="button"
             onClick={onOpenProfile}
             aria-label="Profil dan Cadangan Google"
-            className="min-w-[44px] min-h-[44px] rounded-full bg-[#141418] border border-white/8 flex items-center justify-center text-[#F4F4F5] hover:bg-[#1C1C22] active:scale-95 transition-all overflow-hidden"
+            className="min-w-[44px] min-h-[44px] rounded-full surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.06] flex items-center justify-center text-[#F4F4F5] active:scale-[0.96] overflow-hidden"
           >
             {user?.photoURL ? (
               <img
@@ -134,10 +135,10 @@ export function HomeView({
               role="tab"
               aria-selected={active}
               onClick={() => onSelectMood(mood)}
-              className={`px-3 sm:px-4 py-2 rounded-full text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all min-h-[40px] ${
+              className={`px-3 sm:px-4 py-2 rounded-full text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.96] min-h-[40px] ${
                 active
-                  ? 'bg-[#F4F4F5] text-[#0A0A0C] shadow-sm'
-                  : 'bg-[#141418] text-[#A1A1AA] border border-white/8 hover:text-[#F4F4F5]'
+                  ? 'bg-[#F4F4F5] text-[#0A0A0C] shadow-[0_4px_16px_rgba(244,244,245,0.18)]'
+                  : 'bg-[#121216] text-[#A1A1AA] ring-1 ring-white/[0.05] hover:text-[#F4F4F5] hover:bg-[#18181E]'
               }`}
             >
               {mood}
@@ -161,13 +162,13 @@ export function HomeView({
           </div>
 
           {isHomeLoading ? (
-            <div className="aspect-square w-full max-w-sm mx-auto flex flex-col items-center justify-center bg-[#121216] border border-white/8 rounded-3xl space-y-3 p-6 text-center">
+            <div className="aspect-square w-full max-w-sm mx-auto flex flex-col items-center justify-center surface-obsidian ring-1 ring-white/[0.05] rounded-3xl space-y-3 p-6 text-center">
               <Loader2 size={32} className="animate-spin text-[#F4F4F5]" />
-              <p className="text-sm font-medium text-[#F4F4F5]">Memuat lagu pilihan Soundclub...</p>
+              <p className="text-sm font-medium text-[#F4F4F5]">Memuat lagu pilihan Sounway...</p>
               <p className="text-xs text-[#A1A1AA]">Menyiapkan lagu terpopuler yang paling banyak diputar</p>
             </div>
           ) : speedDialTracks.length === 0 ? (
-            <div className="w-full rounded-3xl bg-[#121216] border border-white/8 p-6 text-center space-y-1.5">
+            <div className="w-full rounded-3xl surface-obsidian ring-1 ring-white/[0.05] p-6 text-center space-y-1.5">
               <p className="text-sm font-medium text-[#F4F4F5]">Chart sedang diperbarui</p>
               <p className="text-xs text-[#A1A1AA]">Coba muat ulang atau cari lagu langsung di tab Cari.</p>
             </div>
@@ -176,7 +177,11 @@ export function HomeView({
               {speedDialTracks.map((track, idx) => {
                 const isCurrent = currentTrack?.id === track.id;
                 return (
-                  <div key={track.id} className="group min-w-0 w-full relative">
+                  <div
+                    key={track.id}
+                    style={{ '--stagger-delay': `${idx * 35}ms` } as CSSProperties}
+                    className="group min-w-0 w-full relative animate-stagger-in"
+                  >
                     <button
                       type="button"
                       aria-label={
@@ -188,20 +193,20 @@ export function HomeView({
                       className="w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-2xl"
                     >
                       <div
-                        className={`relative aspect-square w-full rounded-2xl overflow-hidden bg-[#141418] border transition-all duration-200 group-active:scale-[0.96] ${
+                        className={`relative aspect-square w-full rounded-2xl overflow-hidden bg-[#121216] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-active:scale-[0.96] ${
                           isCurrent
-                            ? 'border-white/35 shadow-[0_10px_28px_rgba(0,0,0,0.65)]'
-                            : 'border-white/8 group-hover:border-white/20'
+                            ? 'ring-2 ring-white/40 shadow-[0_14px_34px_rgba(0,0,0,0.68)]'
+                            : 'ring-1 ring-white/[0.05] group-hover:ring-white/20'
                         }`}
                       >
                         <TrackArtwork
                           src={track.artworkUrl}
                           alt={track.title}
-                          className="w-full h-full transition-transform duration-300 group-hover:scale-[1.04]"
+                          className="w-full h-full transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.04]"
                           iconSize={28}
                         />
                         {isCurrent && isPlaying && !isLoading && (
-                          <div className="absolute top-2 left-2 px-1.5 py-1 rounded-md bg-black/65 backdrop-blur-md border border-white/15 flex items-end gap-[2px] h-5">
+                          <div className="absolute top-2 left-2 px-1.5 py-1 rounded-md bg-black/65 backdrop-blur-md ring-1 ring-white/15 flex items-end gap-[2px] h-5">
                             <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
                             <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
                             <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
@@ -265,9 +270,9 @@ export function HomeView({
         </section>
 
         {/* Desktop companion panel */}
-        <aside className="hidden lg:flex lg:col-span-5 flex-col gap-4 bg-[#121216] border border-white/8 rounded-3xl p-6">
+        <aside className="hidden lg:flex lg:col-span-5 flex-col gap-4 surface-obsidian ring-1 ring-white/[0.05] rounded-3xl p-6">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-[#F4F4F5]">
+            <h2 className="text-base font-semibold tracking-tight text-[#F4F4F5]">
               {currentTrack ? 'Sedang Diputar' : 'Siap Diputar'}
             </h2>
             <span className="text-xs text-[#A1A1AA]">{getEffectLabel(effect)}</span>
@@ -277,7 +282,7 @@ export function HomeView({
             <button
               type="button"
               onClick={onOpenFullPlayer}
-              className="flex items-center gap-4 text-left p-3 rounded-2xl bg-white/[0.03] hover:bg-white/[0.06] transition-colors"
+              className="flex items-center gap-4 text-left p-3 rounded-2xl bg-white/[0.03] hover:bg-white/[0.07] active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
             >
               <TrackArtwork
                 src={currentTrack.artworkUrl}
@@ -298,17 +303,14 @@ export function HomeView({
               </div>
             </button>
           ) : (
-            <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 text-sm text-[#A1A1AA]">
+            <div className="p-4 rounded-2xl bg-white/[0.02] ring-1 ring-white/[0.04] text-sm text-[#A1A1AA]">
               Pilih salah satu dari 9 lagu pilihan di samping atau jelajahi lagu viral dan rekomendasi personal di bawah.
             </div>
           )}
 
-          <div className="pt-2 border-t border-white/8 flex items-center justify-between text-xs text-[#A1A1AA]">
+          <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between text-xs text-[#A1A1AA]">
             <span className="flex items-center gap-2 truncate">
-              {deviceStatus.twsConnected && (
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
-              )}
-              <Headphones size={14} className="shrink-0" />
+              <Headphones size={14} className={deviceStatus.twsConnected ? 'text-[#F4F4F5] shrink-0' : 'shrink-0'} />
               <span className="truncate">{deviceStatus.deviceLabel}</span>
             </span>
             <span className="shrink-0">
@@ -345,10 +347,11 @@ export function HomeView({
               return (
                 <div
                   key={`yt_trending_${track.id}`}
-                  className={`snap-start w-[248px] sm:w-[268px] shrink-0 rounded-2xl border p-2.5 flex items-center gap-3 transition-colors ${
+                  style={{ '--stagger-delay': `${Math.min(idx, 10) * 35}ms` } as CSSProperties}
+                  className={`snap-start w-[248px] sm:w-[268px] shrink-0 rounded-2xl p-2.5 flex items-center gap-3 animate-stagger-in active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     isCurrent
-                      ? 'bg-white/[0.08] border-white/25'
-                      : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                      ? 'bg-[#1A1A22] ring-1 ring-white/25 shadow-lg'
+                      : 'surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05]'
                   }`}
                 >
                   <button
@@ -404,9 +407,9 @@ export function HomeView({
         </section>
       )}
 
-      {/* Section 2: Soundclub Top Hits */}
+      {/* Section 2: Sounway Top Hits */}
       {crossPlatformHitTracks.length > 0 && (
-        <section className="space-y-3.5" aria-label="Soundclub Top Hits">
+        <section className="space-y-3.5" aria-label="Sounway Top Hits">
           <div className="flex items-center gap-2.5">
             <span
               className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-white/[0.06] border border-white/10 text-white shrink-0"
@@ -416,7 +419,7 @@ export function HomeView({
             </span>
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
-                Soundclub Top Hits
+                Sounway Top Hits
               </h2>
               <p className="text-xs text-[#A1A1AA] truncate">
                 Lagu terpopuler yang paling banyak diputar saat ini
@@ -430,10 +433,11 @@ export function HomeView({
               return (
                 <div
                   key={`cross_hit_${track.id}`}
-                  className={`flex items-center gap-3 p-2.5 rounded-2xl border transition-colors ${
+                  style={{ '--stagger-delay': `${Math.min(idx, 10) * 35}ms` } as CSSProperties}
+                  className={`flex items-center gap-3 p-2.5 rounded-2xl animate-stagger-in active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     isCurrent
-                      ? 'bg-white/[0.08] border-white/25'
-                      : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                      ? 'bg-[#1A1A22] ring-1 ring-white/25 shadow-lg'
+                      : 'surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05]'
                   }`}
                 >
                   <button
@@ -510,21 +514,22 @@ export function HomeView({
         </div>
 
         {isPersonalizedLoading && personalizedTracks.length === 0 ? (
-          <div className="bg-[#121216] border border-white/8 rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-[#A1A1AA]">
+          <div className="surface-obsidian ring-1 ring-white/[0.05] rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-[#A1A1AA]">
             <Loader2 size={16} className="animate-spin text-[#F4F4F5]" />
             <span>Menyiapkan rekomendasi sesuai seleramu...</span>
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {personalizedTracks.slice(0, 8).map((track) => {
+            {personalizedTracks.slice(0, 8).map((track, idx) => {
               const isCurrent = currentTrack?.id === track.id;
               return (
                 <div
                   key={`for_you_${track.id}`}
-                  className={`flex items-center gap-3 p-2.5 rounded-2xl border transition-colors ${
+                  style={{ '--stagger-delay': `${Math.min(idx, 8) * 35}ms` } as CSSProperties}
+                  className={`flex items-center gap-3 p-2.5 rounded-2xl animate-stagger-in active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     isCurrent
-                      ? 'bg-white/[0.08] border-white/25'
-                      : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                      ? 'bg-[#1A1A22] ring-1 ring-white/25 shadow-lg'
+                      : 'surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05]'
                   }`}
                 >
                   <button
@@ -545,11 +550,12 @@ export function HomeView({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        {isCurrent && (
-                          <span
-                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                            aria-hidden="true"
-                          />
+                        {isCurrent && isPlaying && !isLoading && (
+                          <span className="flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
+                            <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
+                          </span>
                         )}
                         <p className="text-sm font-semibold text-[#F4F4F5] truncate">
                           {track.title}
@@ -615,10 +621,10 @@ export function HomeView({
                 key={era.id}
                 type="button"
                 onClick={() => onSelectEra(era.id)}
-                className={`px-3.5 py-2 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-all min-h-[38px] ${
+                className={`px-3.5 py-2 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.96] min-h-[38px] ${
                   active
-                    ? 'bg-[#F4F4F5] text-[#0A0A0C] shadow-sm'
-                    : 'bg-[#141418] text-[#A1A1AA] border border-white/8 hover:text-[#F4F4F5]'
+                    ? 'bg-[#F4F4F5] text-[#0A0A0C] shadow-[0_4px_16px_rgba(244,244,245,0.18)]'
+                    : 'bg-[#121216] text-[#A1A1AA] ring-1 ring-white/[0.05] hover:text-[#F4F4F5] hover:bg-[#18181E]'
                 }`}
               >
                 {era.label}
@@ -628,19 +634,20 @@ export function HomeView({
         </div>
 
         {isEraLoading && eraTracks.length === 0 ? (
-          <div className="bg-[#121216] border border-white/8 rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-[#A1A1AA]">
+          <div className="surface-obsidian ring-1 ring-white/[0.05] rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-[#A1A1AA]">
             <Loader2 size={16} className="animate-spin text-[#F4F4F5]" />
             <span>Memuat koleksi lagu pilihan...</span>
           </div>
         ) : (
-          <div className="divide-y divide-white/6 bg-[#121216] rounded-2xl border border-white/8 overflow-hidden">
-            {eraTracks.slice(0, 8).map((track) => {
+          <div className="divide-y divide-white/[0.05] surface-obsidian rounded-2xl ring-1 ring-white/[0.05] overflow-hidden">
+            {eraTracks.slice(0, 8).map((track, idx) => {
               const isCurrent = currentTrack?.id === track.id;
               return (
                 <div
                   key={`era_${selectedEra}_${track.id}`}
-                  className={`flex items-center gap-3 px-3 py-2.5 transition-colors ${
-                    isCurrent ? 'bg-white/[0.07]' : 'hover:bg-white/[0.03]'
+                  style={{ '--stagger-delay': `${Math.min(idx, 8) * 35}ms` } as CSSProperties}
+                  className={`flex items-center gap-3 px-3 py-2.5 animate-stagger-in active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                    isCurrent ? 'bg-white/[0.08]' : 'hover:bg-white/[0.04]'
                   }`}
                 >
                   <button
@@ -661,11 +668,12 @@ export function HomeView({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        {isCurrent && (
-                          <span
-                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                            aria-hidden="true"
-                          />
+                        {isCurrent && isPlaying && !isLoading && (
+                          <span className="flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
+                            <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
+                            <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
+                          </span>
                         )}
                         <p className="text-sm font-medium text-[#F4F4F5] truncate">
                           {track.title}

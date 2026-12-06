@@ -1,5 +1,20 @@
-import { AnimatePresence, motion } from 'motion/react';
-import { Pause, Play, SkipForward } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AnimatePresence,
+  motion,
+  useMotionValue,
+  useTransform,
+  type PanInfo,
+} from 'motion/react';
+import { Pause, Play, SkipBack, SkipForward } from 'lucide-react';
+import { soundclubEngine } from '../audio/soundclubEngine';
+import {
+  computeDurationDeltaOffset,
+  evaluateLyricsTimeline,
+  fetchTrackLyrics,
+  getCachedLyrics,
+  type LyricsResult,
+} from '../services/lyricsService';
 import type { SoundEffectMode, Track } from '../types/music';
 import { getEffectLabel } from '../utils/musicHelpers';
 import { TrackArtwork } from './TrackArtwork';
@@ -9,11 +24,119 @@ interface MiniPlayerProps {
   isPlaying: boolean;
   isLoading: boolean;
   effect: SoundEffectMode;
+  eightDActive?: boolean;
   progressPercent: number;
+  duration?: number;
   glowColor?: string;
   onExpand: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
+  onPrev: () => void;
+}
+
+const RING_SIZE = 44;
+const RING_STROKE = 2.4;
+const RING_RADIUS = (RING_SIZE - RING_STROKE * 2) / 2;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+function getSonicModeLabel(effect: SoundEffectMode, eightDActive: boolean): string {
+  if (eightDActive) return '8D Spatial';
+  if (effect === 'original') return 'Studio';
+  return getEffectLabel(effect);
+}
+
+function LiveMicroEqualizer({
+  isPlaying,
+  isLoading,
+  effect,
+  glowColor,
+}: {
+  isPlaying: boolean;
+  isLoading: boolean;
+  effect: SoundEffectMode;
+  glowColor: string;
+}) {
+  const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const levelsRef = useRef<number[]>([0.28, 0.45, 0.35, 0.42]);
+  const phaseRef = useRef(0);
+
+  useEffect(() => {
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (!isPlaying || isLoading || reducedMotion) {
+      const resting = isPlaying ? [0.42, 0.78, 0.56, 0.68] : [0.24, 0.32, 0.26, 0.3];
+      resting.forEach((h, idx) => {
+        const el = barRefs.current[idx];
+        if (el) el.style.transform = `scaleY(${h})`;
+      });
+      return;
+    }
+
+    let rafId = 0;
+    const speed =
+      effect === 'sped_up'
+        ? 1.35
+        : effect === 'slowed_reverb'
+        ? 0.64
+        : effect === 'bass_boost'
+        ? 1.18
+        : 1.0;
+
+    const tick = () => {
+      phaseRef.current += 0.09 * speed;
+      const t = phaseRef.current;
+      const spectrum = soundclubEngine.getSpectrumLevels(4);
+      const hasLive = spectrum.length === 4;
+
+      for (let i = 0; i < 4; i++) {
+        let target = 0.24;
+        if (hasLive) {
+          target = Math.max(0.22, Math.min(1, spectrum[i] * 1.18));
+        } else {
+          const wave =
+            Math.sin(t * 2.25 + i * 1.2) * 0.3 +
+            Math.cos(t * 1.55 - i * 0.9) * 0.22;
+          const bias = i === 1 || i === 2 ? 0.54 : 0.42;
+          target = Math.max(0.2, Math.min(1, bias + wave));
+        }
+        const coeff = target > levelsRef.current[i] ? 0.34 : 0.18;
+        levelsRef.current[i] += (target - levelsRef.current[i]) * coeff;
+        const el = barRefs.current[i];
+        if (el) {
+          el.style.transform = `scaleY(${levelsRef.current[i].toFixed(3)})`;
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, isLoading, effect]);
+
+  return (
+    <span
+      className="inline-flex items-end gap-[2px] h-3 shrink-0 pr-0.5"
+      aria-hidden="true"
+    >
+      {[0, 1, 2, 3].map((idx) => (
+        <span
+          key={idx}
+          ref={(el) => {
+            barRefs.current[idx] = el;
+          }}
+          className="w-[2px] h-full rounded-full origin-bottom transition-opacity duration-200"
+          style={{
+            background: `linear-gradient(to top, ${glowColor}, #F4F4F5)`,
+            opacity: isPlaying && !isLoading ? 0.95 : 0.38,
+            transform: 'scaleY(0.26)',
+          }}
+        />
+      ))}
+    </span>
+  );
 }
 
 export function MiniPlayer({
@@ -21,120 +144,416 @@ export function MiniPlayer({
   isPlaying,
   isLoading,
   effect,
+  eightDActive = false,
   progressPercent,
+  duration = 0,
   glowColor = '#E4E4E7',
   onExpand,
   onTogglePlay,
   onNext,
+  onPrev,
 }: MiniPlayerProps) {
   const clamped = Math.min(100, Math.max(0, progressPercent));
+  const strokeDashoffset = RING_CIRCUMFERENCE * (1 - clamped / 100);
+  const modeLabel = useMemo(
+    () => getSonicModeLabel(effect, eightDActive),
+    [effect, eightDActive]
+  );
+
+  // Bass-reactive (40Hz–150Hz) ambient cover aura
+  const underglowRef = useRef<HTMLDivElement | null>(null);
+  const bassSmoothedRef = useRef(0);
+  const bassPhaseRef = useRef(0);
+
+  useEffect(() => {
+    const el = underglowRef.current;
+    if (!el) return;
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (!isPlaying || isLoading || reducedMotion) {
+      el.style.opacity = isPlaying ? '0.52' : '0.32';
+      el.style.transform = 'scale(0.985)';
+      return;
+    }
+
+    let rafId = 0;
+    const pulseSpeed =
+      effect === 'sped_up'
+        ? 1.32
+        : effect === 'slowed_reverb'
+        ? 0.68
+        : effect === 'bass_boost'
+        ? 1.15
+        : 0.96;
+
+    const tick = () => {
+      bassPhaseRef.current += 0.055 * pulseSpeed;
+      const bass = soundclubEngine.getLowBassLevel();
+      let target = 0.14;
+
+      if (bass.hasLiveAudioData) {
+        target = Math.pow(bass.level, 1.25);
+      } else {
+        target = 0.22 + 0.16 * (0.5 + 0.5 * Math.sin(bassPhaseRef.current * 2.1));
+      }
+
+      const coeff = target > bassSmoothedRef.current ? 0.38 : 0.13;
+      bassSmoothedRef.current += (target - bassSmoothedRef.current) * coeff;
+      const energy = bassSmoothedRef.current;
+
+      const opacity = Math.min(0.96, 0.34 + energy * 0.62);
+      const scale = 0.98 + energy * 0.065;
+      el.style.opacity = opacity.toFixed(3);
+      el.style.transform = `scale(${scale.toFixed(4)})`;
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, isLoading, effect, track.id]);
+
+  // Synced lyrics hydration & live ticker alternation
+  const [lyricsData, setLyricsData] = useState<LyricsResult | null>(() =>
+    getCachedLyrics(track.title, track.artist)
+  );
+  const [activeLyricLine, setActiveLyricLine] = useState<string>('');
+  const [showArtistSlice, setShowArtistSlice] = useState<boolean>(false);
+
+  useEffect(() => {
+    const cached = getCachedLyrics(track.title, track.artist);
+    setLyricsData(cached);
+    setActiveLyricLine('');
+    setShowArtistSlice(false);
+
+    if (cached) return;
+
+    const controller = new AbortController();
+    fetchTrackLyrics(track.title, track.artist, controller.signal, track.duration)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setLyricsData(res);
+        }
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [track.id, track.title, track.artist, track.duration]);
+
+  useEffect(() => {
+    const lines = lyricsData?.syncedLines;
+    if (!lines || lines.length === 0 || !isPlaying || isLoading) {
+      setActiveLyricLine('');
+      return;
+    }
+
+    const updateActiveLine = () => {
+      const clock = soundclubEngine.getLiveLyricsClock();
+      const totalDur = duration > 20 ? duration : track.duration;
+      const durationOffset = computeDurationDeltaOffset(
+        duration > 20 ? duration : undefined,
+        lyricsData?.matchedDuration
+      );
+      const calibratedTime = Math.max(0, clock.time - durationOffset);
+      const timeline = evaluateLyricsTimeline(lines, calibratedTime, totalDur);
+
+      if (timeline.mode === 'line' && timeline.activeIndex >= 0) {
+        const lineText = lines[timeline.activeIndex]?.text?.trim() || '';
+        setActiveLyricLine((prev) => (prev === lineText ? prev : lineText));
+      } else {
+        setActiveLyricLine((prev) => (prev === '' ? prev : ''));
+      }
+    };
+
+    updateActiveLine();
+    const timer = window.setInterval(updateActiveLine, 160);
+    return () => window.clearInterval(timer);
+  }, [lyricsData, isPlaying, isLoading, duration, track.duration]);
+
+  // Periodically alternate between Live Lyric Ticker and Artist · Sonic Mode
+  useEffect(() => {
+    if (!activeLyricLine || !isPlaying || isLoading) {
+      setShowArtistSlice(false);
+      return;
+    }
+
+    let timeoutId = 0;
+    const cycle = (showArtistNext: boolean) => {
+      setShowArtistSlice(showArtistNext);
+      timeoutId = window.setTimeout(
+        () => cycle(!showArtistNext),
+        showArtistNext ? 2500 : 7600
+      );
+    };
+
+    timeoutId = window.setTimeout(() => cycle(true), 7600);
+    return () => window.clearTimeout(timeoutId);
+  }, [Boolean(activeLyricLine), isPlaying, isLoading, track.id]);
+
+  // Horizontal swipe gestures (left = next, right = previous) with spring physics
+  const dragX = useMotionValue(0);
+  const prevHintOpacity = useTransform(dragX, [14, 56], [0, 1]);
+  const nextHintOpacity = useTransform(dragX, [-56, -14], [1, 0]);
+  const isDraggingRef = useRef(false);
+
+  const handleDragStart = () => {
+    isDraggingRef.current = true;
+  };
+
+  const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    if (info.offset.x <= -54 || info.velocity.x <= -360) {
+      onNext();
+    } else if (info.offset.x >= 54 || info.velocity.x >= 360) {
+      onPrev();
+    }
+    window.setTimeout(() => {
+      isDraggingRef.current = false;
+    }, 120);
+  };
+
+  const handleExpandClick = () => {
+    if (isDraggingRef.current) return;
+    onExpand();
+  };
+
+  const displayingLyric = Boolean(isPlaying && !isLoading && activeLyricLine && !showArtistSlice);
+  const subtitleKey = isLoading
+    ? 'loading'
+    : displayingLyric
+    ? `lyric:${activeLyricLine}`
+    : `meta:${track.id}:${modeLabel}`;
 
   return (
-    <div
-      className="relative bg-[#121218]/86 backdrop-blur-xl border border-white/10 rounded-2xl overflow-hidden shadow-[0_14px_40px_rgba(0,0,0,0.72)] transition-[background-image] duration-500"
-      style={{
-        backgroundImage: `radial-gradient(circle at 12% 50%, ${glowColor}22 0%, transparent 55%)`,
-      }}
-    >
-      {/* Glowing hairline progress bar */}
-      <div className="absolute top-0 left-0 right-0 h-[2.5px] bg-white/10">
-        <div
-          className="h-full bg-[#F4F4F5] transition-[width] duration-200 rounded-r-full"
-          style={{
-            width: `${clamped}%`,
-            boxShadow: `0 0 10px ${glowColor}, 0 0 5px rgba(244, 244, 245, 0.75)`,
-          }}
-        />
-      </div>
+    <div className="relative">
+      {/* Adaptive Ambient Underglow pulsing to 40Hz–150Hz bass frequencies */}
+      <div
+        ref={underglowRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute -inset-x-1 -bottom-2 top-1.5 rounded-full blur-xl transition-colors duration-500 will-change-transform"
+        style={{
+          background: `radial-gradient(62% 115% at 18% 60%, ${glowColor}90 0%, ${glowColor}3D 46%, rgba(10,10,12,0) 82%)`,
+          opacity: 0.38,
+          transform: 'scale(0.985)',
+        }}
+      />
 
-      <div className="flex items-center justify-between gap-2 px-3 py-2 pt-2.5">
-        <button
-          type="button"
-          onClick={onExpand}
-          aria-label={`Buka pemutar penuh untuk ${track.title}`}
-          className="flex items-center gap-3 flex-1 min-w-0 text-left min-h-[44px]"
-        >
-          <div className="relative w-10 h-10 rounded-xl overflow-hidden shrink-0 ring-1 ring-white/10">
-            <AnimatePresence mode="popLayout">
-              <motion.div
-                key={track.id}
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-                className="w-full h-full"
-              >
-                <TrackArtwork
-                  src={track.artworkUrl}
-                  alt={track.title}
-                  className="w-full h-full"
-                  iconSize={16}
-                />
-              </motion.div>
-            </AnimatePresence>
-            {isLoading && (
+      {/* Swipe directional feedback behind capsule */}
+      <motion.div
+        aria-hidden="true"
+        style={{ opacity: prevHintOpacity }}
+        className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 flex items-center gap-1 text-[11px] font-medium text-[#E4E4F5]"
+      >
+        <SkipBack size={13} />
+        <span>Prev</span>
+      </motion.div>
+      <motion.div
+        aria-hidden="true"
+        style={{ opacity: nextHintOpacity }}
+        className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 flex items-center gap-1 text-[11px] font-medium text-[#E4E4F5]"
+      >
+        <span>Next</span>
+        <SkipForward size={13} />
+      </motion.div>
+
+      {/* Floating Sonic Pill Capsule */}
+      <motion.div
+        drag="x"
+        dragConstraints={{ left: 0, right: 0 }}
+        dragElastic={0.34}
+        dragMomentum={false}
+        dragSnapToOrigin
+        onDragStart={handleDragStart}
+        onDragEnd={handleDragEnd}
+        whileDrag={{ scale: 0.985 }}
+        transition={{ type: 'spring', stiffness: 420, damping: 28, mass: 0.75 }}
+        style={{
+          x: dragX,
+          border: '1px solid rgba(255,255,255,0.12)',
+          backgroundImage: `radial-gradient(circle at 12% 50%, ${glowColor}26 0%, transparent 56%)`,
+          boxShadow: `0 16px 38px rgba(0, 0, 0, 0.76), 0 0 24px -8px ${glowColor}45`,
+        }}
+        className="relative rounded-full bg-[#101015]/82 backdrop-blur-2xl overflow-hidden touch-pan-y select-none cursor-grab active:cursor-grabbing transition-[background-image,box-shadow] duration-500 will-change-transform"
+      >
+        {/* Subtle top inner glass specular highlight */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-6 top-0 h-px bg-gradient-to-r from-transparent via-white/25 to-transparent"
+        />
+
+        <div className="flex items-center justify-between gap-2.5 pl-2 pr-2 py-2">
+          {/* Rotating Vinyl Disc + Title & Live Lyric/Equalizer Row */}
+          <button
+            type="button"
+            onClick={handleExpandClick}
+            aria-label={`Buka pemutar penuh untuk ${track.title}. Geser kiri untuk lagu berikutnya, kanan untuk sebelumnya.`}
+            className="flex items-center gap-3 flex-1 min-w-0 text-left min-h-[44px] rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35"
+          >
+            {/* Minimalist Rotating Vinyl Disc Thumbnail */}
+            <div className="relative w-11 h-11 rounded-full shrink-0 p-[1.5px] bg-gradient-to-br from-white/25 via-white/8 to-transparent shadow-[0_4px_14px_rgba(0,0,0,0.65)]">
               <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 overflow-hidden"
+                className="relative w-full h-full rounded-full overflow-hidden bg-[#0A0A0C] animate-vinyl-spin"
+                style={{
+                  animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
+                }}
               >
+                <AnimatePresence mode="popLayout">
+                  <motion.div
+                    key={track.id}
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+                    className="w-full h-full"
+                  >
+                    <TrackArtwork
+                      src={track.artworkUrl}
+                      alt={track.title}
+                      className="w-full h-full rounded-full"
+                      iconSize={16}
+                    />
+                  </motion.div>
+                </AnimatePresence>
+
+                {/* Subtle concentric vinyl grooves */}
                 <div
-                  className="animate-shimmer absolute inset-y-0 left-0 w-[70%]"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 rounded-full"
                   style={{
                     background:
-                      'linear-gradient(110deg, transparent 20%, rgba(255,255,255,0.3) 50%, transparent 80%)',
+                      'repeating-radial-gradient(circle at center, transparent 0px, transparent 3px, rgba(0,0,0,0.22) 3.5px, transparent 4px)',
                   }}
                 />
               </div>
-            )}
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold text-[#F4F4F5] truncate leading-tight">
-              {track.title}
-            </p>
-            <p className="text-xs text-[#A1A1AA] truncate mt-0.5">
-              {isLoading ? 'Menyiapkan audio...' : `${track.artist} · ${getEffectLabel(effect)}`}
-            </p>
-          </div>
-        </button>
 
-        <div className="flex items-center gap-1 shrink-0">
+              {/* Center Vinyl Spindle */}
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 m-auto w-2.5 h-2.5 rounded-full bg-[#0A0A0C] ring-1 ring-white/40 shadow-[0_0_4px_rgba(0,0,0,0.9)]"
+              />
+
+              {isLoading && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 rounded-full overflow-hidden"
+                >
+                  <div
+                    className="animate-shimmer absolute inset-y-0 left-0 w-[70%]"
+                    style={{
+                      background:
+                        'linear-gradient(110deg, transparent 20%, rgba(255,255,255,0.34) 50%, transparent 80%)',
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Track Title + 4-Bar Micro-Equalizer + Alternating Artist/Lyric Ticker */}
+            <div className="min-w-0 flex-1 pr-1">
+              <p className="text-[13.5px] font-semibold text-[#F4F4F5] truncate leading-tight tracking-tight">
+                {track.title}
+              </p>
+
+              <div className="flex items-center gap-1.5 min-w-0 mt-0.5 h-4 overflow-hidden">
+                <LiveMicroEqualizer
+                  isPlaying={isPlaying}
+                  isLoading={isLoading}
+                  effect={effect}
+                  glowColor={glowColor}
+                />
+
+                <div className="min-w-0 flex-1 overflow-hidden">
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.p
+                      key={subtitleKey}
+                      initial={{ opacity: 0, y: 5 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -5 }}
+                      transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                      className={`text-xs truncate leading-tight ${
+                        displayingLyric
+                          ? 'text-[#F4F4F5]/92 font-medium'
+                          : 'text-[#A1A1AA]'
+                      }`}
+                    >
+                      {isLoading
+                        ? 'Menyiapkan audio...'
+                        : displayingLyric
+                        ? activeLyricLine
+                        : `${track.artist} · ${modeLabel}`}
+                    </motion.p>
+                  </AnimatePresence>
+                </div>
+              </div>
+            </div>
+          </button>
+
+          {/* Interactive Circular SVG Progress Ring + Play/Pause Button */}
           <button
             type="button"
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={onTogglePlay}
             aria-label={isLoading ? 'Menyiapkan audio' : isPlaying ? 'Jeda lagu' : 'Putar lagu'}
-            className="relative min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[#F4F4F5] hover:bg-white/10 active:scale-95 transition-all"
+            className="relative w-11 h-11 rounded-full flex items-center justify-center text-[#F4F4F5] hover:bg-white/[0.06] active:scale-95 transition-transform shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
           >
-            {isLoading ? (
-              <span className="flex items-center justify-center gap-1" aria-hidden="true">
-                <span
-                  className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot"
-                  style={{ animationDelay: '0ms' }}
-                />
-                <span
-                  className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot"
-                  style={{ animationDelay: '150ms' }}
-                />
-                <span
-                  className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot"
-                  style={{ animationDelay: '300ms' }}
-                />
-              </span>
-            ) : isPlaying ? (
-              <Pause size={19} />
-            ) : (
-              <Play size={19} className="ml-0.5" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={onNext}
-            aria-label="Lagu berikutnya"
-            className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-white/10 active:scale-95 transition-all"
-          >
-            <SkipForward size={18} />
+            <svg
+              width={RING_SIZE}
+              height={RING_SIZE}
+              viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`}
+              aria-hidden="true"
+              className="absolute inset-0 -rotate-90 pointer-events-none"
+            >
+              <circle
+                cx={RING_SIZE / 2}
+                cy={RING_SIZE / 2}
+                r={RING_RADIUS}
+                fill="rgba(255,255,255,0.05)"
+                stroke="rgba(255,255,255,0.14)"
+                strokeWidth={RING_STROKE}
+              />
+              <circle
+                cx={RING_SIZE / 2}
+                cy={RING_SIZE / 2}
+                r={RING_RADIUS}
+                fill="none"
+                stroke="#F4F4F5"
+                strokeWidth={RING_STROKE}
+                strokeLinecap="round"
+                strokeDasharray={RING_CIRCUMFERENCE}
+                strokeDashoffset={strokeDashoffset}
+                style={{
+                  transition: 'stroke-dashoffset 180ms linear',
+                  filter: `drop-shadow(0 0 5px rgba(255,255,255,0.72)) drop-shadow(0 0 8px ${glowColor}99)`,
+                }}
+              />
+            </svg>
+
+            <span className="relative z-10 flex items-center justify-center">
+              {isLoading ? (
+                <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
+                  <span
+                    className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot"
+                    style={{ animationDelay: '0ms' }}
+                  />
+                  <span
+                    className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot"
+                    style={{ animationDelay: '150ms' }}
+                  />
+                  <span
+                    className="w-1 h-1 rounded-full bg-[#F4F4F5] micro-wave-dot"
+                    style={{ animationDelay: '300ms' }}
+                  />
+                </span>
+              ) : isPlaying ? (
+                <Pause size={16} fill="currentColor" strokeWidth={1.8} />
+              ) : (
+                <Play size={16} fill="currentColor" strokeWidth={1.8} className="ml-0.5" />
+              )}
+            </span>
           </button>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 }

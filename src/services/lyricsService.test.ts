@@ -4,9 +4,7 @@ import {
   buildLineWordTimings,
   buildServerWordTimeline,
   computeExactEnhancedWordProgress,
-  detectRepeatedTailStartIndex,
-  estimateWordSyllables,
-  getPunctuationBreathPauseSeconds,
+  parseKrcLyrics,
   parseLrcLyrics,
   parseYrcLyrics,
   pickBestSearchMatch,
@@ -103,52 +101,36 @@ test('pickBestSearchMatch strongly prioritizes word-synced Enhanced LRC over pla
   assert.ok(match?.syncedLyrics?.includes('<00:10.00>'));
 });
 
-test('estimateWordSyllables counts consecutive vocalic clusters (a,i,u,e,o) ignoring consonants', () => {
-  assert.equal(estimateWordSyllables('beautiful'), 3); // eau, i, u
-  assert.equal(estimateWordSyllables('kau'), 1); // au
-  assert.equal(estimateWordSyllables('sayang'), 2); // a, a
-  assert.equal(estimateWordSyllables('strengths'), 1); // many consonants, 1 vowel
-  assert.equal(estimateWordSyllables('fly'), 1); // y fallback
-  assert.equal(estimateWordSyllables('forever'), 3); // o, e, e
-});
+test('parseKrcLyrics parses KuGou KRC syllable tags, merges contiguous syllables, and keeps plain LRC Line-Only (zero math guessing)', () => {
+  const sampleKrc = [
+    '[ti:Evaluasi]',
+    '[ar:Hindia]',
+    '[5000,1200]<0,400,0>作词: Hindia',
+    '[12000,2600]<0,250,0>to<250,250,0>ge<500,300,0>ther <850,450,0>now<1400,1000,0>!',
+    '[15000,2200]<0,500,0>Shine <500,700,0>bright',
+  ].join('\n');
 
-test('Phonetic & Punctuation Timing Model applies 220ms comma, 350ms period/question, and repeated tail acceleration', () => {
-  assert.equal(getPunctuationBreathPauseSeconds('you,'), 0.22);
-  assert.equal(getPunctuationBreathPauseSeconds('why?'), 0.35);
-  assert.equal(getPunctuationBreathPauseSeconds('now.'), 0.35);
-  assert.equal(getPunctuationBreathPauseSeconds('hello'), 0);
+  const krcLines = parseKrcLyrics(sampleKrc);
+  assert.equal(krcLines.length, 2);
+  assert.equal(krcLines[0].time, 12);
+  assert.equal(krcLines[0].text, 'together now!');
+  assert.equal(krcLines[0].words?.length, 2);
+  assert.equal(krcLines[0].words?.[0].text, 'together');
+  assert.equal(krcLines[0].words?.[0].syllables?.length, 3);
+  assert.equal(krcLines[0].words?.[0].startTime, 12.0);
+  assert.equal(krcLines[0].words?.[0].endTime, 12.8);
+  assert.ok((krcLines[0].words?.[1].endTime ?? 0) < krcLines[1].time);
 
-  assert.equal(
-    detectRepeatedTailStartIndex(['I', 'wanna', 'tell', 'you,', 'tell', 'you']),
-    4
-  );
-  assert.equal(
-    detectRepeatedTailStartIndex(['I', 'could', 'sell', 'you,', 'sell', 'you']),
-    4
-  );
-
-  const meta = buildLineWordTimings('I wanna tell you, tell you');
-  const schedules = resolveLineWordSchedules(meta, 10.0, 2.6);
-  assert.equal(schedules.length, 6);
-
-  // Gap between "you," (index 3) and second "tell" (index 4) must be ~220ms
-  const commaPause = schedules[4].startSec - schedules[3].endSec;
-  assert.ok(Math.abs(commaPause - 0.22) < 0.01, `expected ~0.22s pause, got ${commaPause}`);
-
-  // Repeated tail words ("tell", "you" at indices 4,5) must be faster than first "tell", "you" (indices 2,3)
-  const firstTellDur = schedules[2].endSec - schedules[2].startSec;
-  const secondTellDur = schedules[4].endSec - schedules[4].startSec;
-  assert.ok(secondTellDur < firstTellDur * 0.8, 'repeated tail should accelerate');
-
-  // Question mark mid-line gives 350ms pause
-  const metaQ = buildLineWordTimings('Why? Tell me');
-  const schedQ = resolveLineWordSchedules(metaQ, 5.0, 2.0);
-  const qPause = schedQ[1].startSec - schedQ[0].endSec;
-  assert.ok(Math.abs(qPause - 0.35) < 0.01, `expected ~0.35s pause, got ${qPause}`);
+  // Plain LRC must never be split mathematically into fake per-word timings
+  const plainMeta = buildLineWordTimings('I wanna tell you, tell you');
+  assert.equal(plainMeta.hasEnhancedTimestamps, false);
+  assert.equal(plainMeta.words.length, 0);
+  assert.deepEqual(resolveLineWordSchedules(plainMeta, 10.0, 2.6), []);
 });
 
 test('KaraokeTracker Vocal Energy Gate holds next word on silence and releases on vocal onset burst', () => {
-  const meta = buildLineWordTimings('Hold me close');
+  const parsed = parseLrcLyrics('[00:10.00]<00:10.00>Hold <00:10.50>me <00:11.00>close <00:11.80>');
+  const meta = buildLineWordTimings(parsed[0].text, parsed[0].words);
   const schedules = resolveLineWordSchedules(meta, 10.0, 1.8);
   const state = createInitialKaraokeTrackerState();
 
@@ -194,8 +176,9 @@ test('KaraokeTracker Vocal Energy Gate holds next word on silence and releases o
   assert.ok(burstRes.wordProgresses[0] > 0 && burstRes.wordProgresses[0] < 0.2);
 });
 
-test('KaraokeTracker Dynamic Sweep Velocity accelerates on rapid bursts and slows on sustained belting', () => {
-  const meta = buildLineWordTimings('Shine forever');
+test('KaraokeTracker Dynamic Sweep Velocity & Vocal Sustain Hold throttles sweep during active vocal belting', () => {
+  const parsed = parseLrcLyrics('[00:00.00]<00:00.00>Shine <00:01.00>forever <00:02.00>');
+  const meta = buildLineWordTimings(parsed[0].text, parsed[0].words);
   const schedules = resolveLineWordSchedules(meta, 0.0, 2.0);
 
   const rapidState = createInitialKaraokeTrackerState();
@@ -287,21 +270,29 @@ test('parseYrcLyrics parses NetEase word/syllable YRC timestamps, skips metadata
   assert.ok((lines[0].words?.[1].endTime ?? 0) < lines[1].time);
 });
 
-test('buildServerWordTimeline generates wordTimeline and trims singing end strictly before instrumental breaks', () => {
-  const rawLines = parseLrcLyrics(
+test('buildServerWordTimeline preserves Line-Only LRC without guessing and populates wordTimeline from authentic KRC/YRC words', () => {
+  const plainLines = parseLrcLyrics(
     ['[00:10.00]Wait for the drop', '[00:26.00]Back again'].join('\n')
   );
-  const { syncedLines, wordTimeline, hasEnhancedWords } = buildServerWordTimeline(rawLines, 180);
-  assert.equal(hasEnhancedWords, false);
-  assert.equal(syncedLines.length, 2);
-  assert.equal(wordTimeline.length, 6);
-  assert.equal(wordTimeline[0].lineIndex, 0);
-  assert.equal(wordTimeline[4].lineIndex, 1);
+  const plainTimeline = buildServerWordTimeline(plainLines, 180);
+  assert.equal(plainTimeline.hasEnhancedWords, false);
+  assert.equal(plainTimeline.syncedLines.length, 2);
+  assert.equal(plainTimeline.wordTimeline.length, 0);
+  assert.equal(plainTimeline.syncedLines[0].words, undefined);
 
-  // Even though next line is at 26.0s (16s instrumental gap), last word of line 0 finishes <= 13.5s
-  const lastWordLine0 = wordTimeline[3];
+  const krcLines = parseKrcLyrics(
+    ['[10000,3500]<0,400,0>Wait <400,400,0>for <800,400,0>the <1200,1800,0>drop', '[26000,2000]<0,600,0>Back <600,900,0>again'].join('\n')
+  );
+  const krcTimeline = buildServerWordTimeline(krcLines, 180);
+  assert.equal(krcTimeline.hasEnhancedWords, true);
+  assert.equal(krcTimeline.syncedLines.length, 2);
+  assert.equal(krcTimeline.wordTimeline.length, 6);
+  assert.equal(krcTimeline.wordTimeline[0].lineIndex, 0);
+  assert.equal(krcTimeline.wordTimeline[4].lineIndex, 1);
+
+  const lastWordLine0 = krcTimeline.wordTimeline[3];
   assert.equal(lastWordLine0.word, 'drop');
-  assert.ok(lastWordLine0.end <= 13.6, `expected trimmed end before break, got ${lastWordLine0.end}`);
+  assert.ok(lastWordLine0.end <= 13.5, `expected end <= 13.5, got ${lastWordLine0.end}`);
 });
 
 test('stepAutoVocalOnsetAlignment silently detects late (+1.1s) and early (-0.8s) vocal spikes within ±2.5s window', () => {
@@ -347,3 +338,74 @@ test('stepAutoVocalOnsetAlignment silently detects late (+1.1s) and early (-0.8s
   assert.equal(resetAfterScrub.locked, false);
   assert.equal(resetAfterScrub.autoSyncOffset, 0);
 });
+
+test('stepKaraokeWordTracker holds final word at 100% with warm sustain glow during vibrato/long note until vocal releases or next line nears', () => {
+  const parsed = parseLrcLyrics('[00:10.00]<00:10.00>Hold <00:10.50>me <00:11.00>close <00:11.80>');
+  const meta = buildLineWordTimings(parsed[0].text, parsed[0].words);
+  const schedules = resolveLineWordSchedules(meta, 10.0, 5.88);
+  const state = createInitialKaraokeTrackerState();
+
+  // Reach near the final word smoothly
+  stepKaraokeWordTracker(state, {
+    lineIndex: 0,
+    wordMeta: meta,
+    schedules,
+    calibratedTime: 11.4,
+    dtSec: 0.016,
+    nowMs: 1000,
+    frozen: false,
+    vocal: makeVocal({ isVocalActive: true, energy: 0.25 }),
+    nextLineStartTime: 16.0,
+  });
+
+  // Past lastWord.endSec (11.80s) while singer holds long note / vibrato (sustainedIntensity may fluctuate low)
+  const holdRes = stepKaraokeWordTracker(state, {
+    lineIndex: 0,
+    wordMeta: meta,
+    schedules,
+    calibratedTime: 12.6,
+    dtSec: 0.016,
+    nowMs: 2200,
+    frozen: false,
+    vocal: makeVocal({
+      isVocalActive: true,
+      energy: 0.28,
+      ambientFloor: 0.06,
+      sustainedIntensity: 0.01,
+    }),
+    nextLineStartTime: 16.0,
+  });
+  assert.equal(holdRes.isLastWordVocalHold, true);
+  assert.equal(holdRes.wordProgresses[meta.words.length - 1], 1);
+  assert.equal(holdRes.isSustainingVocal, true);
+  assert.ok(holdRes.sustainGlow >= 0.5);
+
+  // Near nextLineStartTime - 0.10s (15.92s), sustain hold releases cleanly
+  const cutoffRes = stepKaraokeWordTracker(state, {
+    lineIndex: 0,
+    wordMeta: meta,
+    schedules,
+    calibratedTime: 15.92,
+    dtSec: 0.016,
+    nowMs: 5500,
+    frozen: false,
+    vocal: makeVocal({ isVocalActive: true, energy: 0.28 }),
+    nextLineStartTime: 16.0,
+  });
+  assert.equal(cutoffRes.isLastWordVocalHold, false);
+
+  // When vocal energy drops earlier (t = 13.5s), hold also releases smoothly
+  const releasedRes = stepKaraokeWordTracker(state, {
+    lineIndex: 0,
+    wordMeta: meta,
+    schedules,
+    calibratedTime: 13.5,
+    dtSec: 0.016,
+    nowMs: 3100,
+    frozen: false,
+    vocal: makeVocal({ isVocalActive: false, energy: 0.03, ambientFloor: 0.06, sustainedIntensity: 0 }),
+    nextLineStartTime: 16.0,
+  });
+  assert.equal(releasedRes.isLastWordVocalHold, false);
+});
+

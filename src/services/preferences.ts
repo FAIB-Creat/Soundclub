@@ -1,7 +1,14 @@
 import type { SoundEffectMode, Track } from '../types/music';
 
-const STORAGE_TASTE_KEY = 'soundclub_user_taste_profile_v1';
+export const STORAGE_TASTE_KEY = 'sounway_user_taste';
+const LEGACY_STORAGE_TASTE_V1_KEY = 'sounway_user_taste_profile_v1';
+const LEGACY_STORAGE_TASTE_KEY = 'soundclub_user_taste_profile_v1';
 const LEGACY_STORAGE_PREFS_KEY = 'soundclub_user_preferences_v1';
+
+export function getTasteStorageKey(uid?: string | null): string {
+  const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+  return cleanUid ? `${STORAGE_TASTE_KEY}_${cleanUid}` : STORAGE_TASTE_KEY;
+}
 
 export type TrackRegion = 'id' | 'global';
 
@@ -12,6 +19,7 @@ export interface UserTasteProfile {
   effectScores: Partial<Record<SoundEffectMode, number>>;
   recentTracks: Track[];
   totalInteractions: number;
+  dominantGenre?: string;
 }
 
 const GENERIC_ARTISTS = new Set([
@@ -306,24 +314,30 @@ function emptyTasteProfile(): UserTasteProfile {
   };
 }
 
-function persistTasteProfile(profile: UserTasteProfile): void {
+function persistTasteProfile(profile: UserTasteProfile, uid?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_TASTE_KEY, JSON.stringify(profile));
+    localStorage.setItem(getTasteStorageKey(uid), JSON.stringify(profile));
   } catch {
     // ignore storage quota errors
   }
 }
 
-export function readUserTasteProfile(): UserTasteProfile {
+export function readUserTasteProfile(uid?: string | null): UserTasteProfile {
   if (typeof window === 'undefined') {
     return emptyTasteProfile();
   }
+  const storageKey = getTasteStorageKey(uid);
   try {
-    const raw = localStorage.getItem(STORAGE_TASTE_KEY);
+    const raw =
+      localStorage.getItem(storageKey) ||
+      (!uid
+        ? localStorage.getItem(LEGACY_STORAGE_TASTE_V1_KEY) ||
+          localStorage.getItem(LEGACY_STORAGE_TASTE_KEY)
+        : null);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<UserTasteProfile>;
-      return {
+      const profile: UserTasteProfile = {
         artistScores:
           parsed.artistScores && typeof parsed.artistScores === 'object' ? parsed.artistScores : {},
         genreScores:
@@ -337,11 +351,20 @@ export function readUserTasteProfile(): UserTasteProfile {
         recentTracks: Array.isArray(parsed.recentTracks) ? parsed.recentTracks.slice(0, 12) : [],
         totalInteractions:
           typeof parsed.totalInteractions === 'number' ? parsed.totalInteractions : 0,
+        ...(typeof parsed.dominantGenre === 'string' && parsed.dominantGenre
+          ? { dominantGenre: parsed.dominantGenre }
+          : {}),
       };
+      if (!uid && !localStorage.getItem(storageKey)) {
+        persistTasteProfile(profile, uid);
+        localStorage.removeItem(LEGACY_STORAGE_TASTE_V1_KEY);
+        localStorage.removeItem(LEGACY_STORAGE_TASTE_KEY);
+      }
+      return profile;
     }
 
-    // One-time migration from v1 play-count preferences
-    const legacyRaw = localStorage.getItem(LEGACY_STORAGE_PREFS_KEY);
+    // One-time migration from v1 play-count preferences (guest device only)
+    const legacyRaw = !uid ? localStorage.getItem(LEGACY_STORAGE_PREFS_KEY) : null;
     if (legacyRaw) {
       const legacy = JSON.parse(legacyRaw) as {
         artistCounts?: Record<string, number>;
@@ -357,7 +380,8 @@ export function readUserTasteProfile(): UserTasteProfile {
         recentTracks: Array.isArray(legacy.recentTracks) ? legacy.recentTracks.slice(0, 12) : [],
         totalInteractions: typeof legacy.totalPlays === 'number' ? legacy.totalPlays : 0,
       };
-      persistTasteProfile(migrated);
+      persistTasteProfile(migrated, uid);
+      localStorage.removeItem(LEGACY_STORAGE_PREFS_KEY);
       return migrated;
     }
   } catch {
@@ -409,6 +433,10 @@ export function applyTrackEngagementScore(
       ? [track, ...prev.recentTracks.filter((t) => t.id !== track.id)].slice(0, 12)
       : prev.recentTracks;
 
+  const topGenreEntry = Object.entries(nextGenres)
+    .filter(([, score]) => score > 0)
+    .sort((a, b) => b[1] - a[1])[0];
+
   return {
     artistScores: trimScoreMap(nextArtists, 32),
     genreScores: nextGenres,
@@ -416,26 +444,28 @@ export function applyTrackEngagementScore(
     effectScores: nextEffects,
     recentTracks: nextRecent,
     totalInteractions: prev.totalInteractions + 1,
+    dominantGenre: topGenreEntry ? topGenreEntry[0] : prev.dominantGenre || genreBucket,
   };
 }
 
 export function recordTrackCompletionOrLike(
   track: Track,
-  activeEffect: SoundEffectMode = 'original'
+  activeEffect: SoundEffectMode = 'original',
+  uid?: string | null
 ): UserTasteProfile {
   const next = applyTrackEngagementScore(
-    readUserTasteProfile(),
+    readUserTasteProfile(uid),
     track,
     'complete_or_like',
     activeEffect
   );
-  persistTasteProfile(next);
+  persistTasteProfile(next, uid);
   return next;
 }
 
-export function recordTrackQuickSkip(track: Track): UserTasteProfile {
-  const next = applyTrackEngagementScore(readUserTasteProfile(), track, 'quick_skip');
-  persistTasteProfile(next);
+export function recordTrackQuickSkip(track: Track, uid?: string | null): UserTasteProfile {
+  const next = applyTrackEngagementScore(readUserTasteProfile(uid), track, 'quick_skip');
+  persistTasteProfile(next, uid);
   return next;
 }
 

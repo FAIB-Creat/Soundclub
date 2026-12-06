@@ -15,7 +15,7 @@ import { soundclubEngine, type EngineSnapshot } from './audio/soundclubEngine';
 import { useAudioOutputDevice } from './hooks/useAudioOutputDevice';
 import {
   appendRecommendationsToQueueTail,
-  buildSmartAutoDjQueue,
+  buildPersonalizedRadioQueue,
   fetchBackendViralTikTok,
   fetchExploreEraOrGenre,
   fetchLiveViralCharts,
@@ -23,10 +23,12 @@ import {
   fetchPersonalizedRecommendations,
   fetchSmartAutoDjExpansion,
   filterUnplayedTracks,
+  getCachedPlayableTrack,
   getLastViralCacheMeta,
   isCleanQualityTrack,
   normalizeTitleDedupeKey,
   prefetchTracksInBackground,
+  resolveFreshBackupStreams,
   resolveNextQueueStep,
   resolvePrevQueueStep,
   resolveTrackPlayable,
@@ -36,9 +38,11 @@ import {
   type MultiPlatformChartsResult,
 } from './services/musicCatalog';
 import {
+  evaluateLyricsTimeline,
   extractLyricBoundaryTimes,
   fetchTrackLyrics,
   getCachedLyrics,
+  type SyncedLyricLine,
 } from './services/lyricsService';
 import {
   getRelatedGenreArtistsAndQueries,
@@ -49,8 +53,17 @@ import {
   recordTrackQuickSkip,
   type UserTasteProfile,
 } from './services/preferences';
+import {
+  isDocumentPipSupported,
+  registerMediaSessionHandlers,
+  syncMediaSessionMetadata,
+  syncMediaSessionPosition,
+  type DocumentPipWindowApi,
+} from './services/mediaSessionService';
 import type {
   ActiveTab,
+  CapsuleCornerPosition,
+  CapsuleDisplayMode,
   LyricsTextSize,
   MoodCategory,
   Playlist,
@@ -59,6 +72,16 @@ import type {
   SoundEffectMode,
   Track,
 } from './types/music';
+import {
+  CAPSULE_CORNER_STORAGE_KEY,
+  CAPSULE_MODE_STORAGE_KEY,
+  detectSystemCapsuleCapability,
+  persistCapsuleCorner,
+  persistCapsuleMode,
+  readStoredCapsuleCorner,
+  readStoredCapsuleMode,
+  resolveEffectiveCapsuleMode,
+} from './utils/capsuleDisplay';
 import {
   addSearchHistoryItem,
   addTrackToPlaylist,
@@ -78,6 +101,7 @@ import { SearchView } from './components/SearchView';
 import { LibraryView } from './components/LibraryView';
 import { MiniPlayer } from './components/MiniPlayer';
 import { FullPlayer } from './components/FullPlayer';
+import { AmbientMeshGlow } from './components/AmbientMeshGlow';
 import { useAdaptiveGlowColor } from './components/TrackArtwork';
 
 const EffectsModal = lazy(() =>
@@ -93,16 +117,61 @@ const PlayerSettingsSheet = lazy(() =>
   import('./components/PlayerSettingsSheet').then((m) => ({ default: m.PlayerSettingsSheet }))
 );
 
-const STORAGE_PLAYLISTS_KEY = 'soundclub_playlists_v1';
-const STORAGE_HISTORY_KEY = 'soundclub_search_history_v1';
-const STORAGE_LIKED_KEY = 'soundclub_liked_v1';
-const STORAGE_TASTE_KEY = 'soundclub_user_taste_profile_v1';
-const STORAGE_REPEAT_KEY = 'soundclub_repeat_mode_v1';
-const STORAGE_LYRICS_SIZE_KEY = 'soundclub_lyrics_size_v1';
+const STORAGE_PLAYLISTS_KEY = 'sounway_playlists_v1';
+const STORAGE_HISTORY_KEY = 'sounway_search_history_v1';
+const STORAGE_LIKED_KEY = 'sounway_liked_v1';
+const STORAGE_TASTE_KEY = 'sounway_user_taste';
+const STORAGE_REPEAT_KEY = 'sounway_repeat_mode_v1';
+const STORAGE_LYRICS_SIZE_KEY = 'sounway_lyrics_size_v1';
+const STORAGE_VOLUME_KEY = 'sounway_volume';
+const DEFAULT_MASTER_VOLUME = 0.8;
+
+const LEGACY_USER_KEY_MIGRATIONS: Array<[string, string]> = [
+  ['soundclub_playlists_v1', STORAGE_PLAYLISTS_KEY],
+  ['soundclub_search_history_v1', STORAGE_HISTORY_KEY],
+  ['soundclub_liked_v1', STORAGE_LIKED_KEY],
+  ['soundclub_user_taste_profile_v1', STORAGE_TASTE_KEY],
+  ['sounway_user_taste_profile_v1', STORAGE_TASTE_KEY],
+  ['soundclub_repeat_mode_v1', STORAGE_REPEAT_KEY],
+  ['soundclub_lyrics_size_v1', STORAGE_LYRICS_SIZE_KEY],
+  ['soundclub_lyrics_tr_enabled', 'sounway_lyrics_tr_enabled'],
+  ['soundclub_lyrics_tr_v1', 'sounway_lyrics_tr_v1'],
+  ['soundclub_8d_enabled', 'sounway_8d_enabled'],
+  ['soundclub_master_volume', STORAGE_VOLUME_KEY],
+  ['sounway_master_volume', STORAGE_VOLUME_KEY],
+  ['soundclub_night_comfort', 'sounway_night_comfort'],
+  ['soundclub_auto_skip', 'sounway_auto_skip'],
+];
+
+function readWithLegacyFallback(newKey: string, legacyKey: string): string | null {
+  const current = localStorage.getItem(newKey);
+  if (current !== null) return current;
+  const legacy = localStorage.getItem(legacyKey);
+  if (legacy !== null) {
+    localStorage.setItem(newKey, legacy);
+    return legacy;
+  }
+  return null;
+}
+
+function readStoredMasterVolume(): number {
+  try {
+    const raw =
+      readWithLegacyFallback(STORAGE_VOLUME_KEY, 'sounway_master_volume') ??
+      readWithLegacyFallback(STORAGE_VOLUME_KEY, 'soundclub_master_volume');
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_MASTER_VOLUME;
+}
 
 function readStoredRepeatMode(): RepeatMode {
   try {
-    const raw = localStorage.getItem(STORAGE_REPEAT_KEY);
+    const raw = readWithLegacyFallback(STORAGE_REPEAT_KEY, 'soundclub_repeat_mode_v1');
     if (raw === 'off' || raw === 'all' || raw === 'one') return raw;
   } catch {
     // ignore
@@ -112,7 +181,7 @@ function readStoredRepeatMode(): RepeatMode {
 
 function readStoredLyricsSize(): LyricsTextSize {
   try {
-    const raw = localStorage.getItem(STORAGE_LYRICS_SIZE_KEY);
+    const raw = readWithLegacyFallback(STORAGE_LYRICS_SIZE_KEY, 'soundclub_lyrics_size_v1');
     if (raw === 'small' || raw === 'medium' || raw === 'large') return raw;
   } catch {
     // ignore
@@ -131,7 +200,7 @@ function isLegacyOrBlockedTrack(track: unknown): boolean {
 
 function readStoredPlaylists(): Playlist[] {
   try {
-    const raw = localStorage.getItem(STORAGE_PLAYLISTS_KEY);
+    const raw = readWithLegacyFallback(STORAGE_PLAYLISTS_KEY, 'soundclub_playlists_v1');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -148,7 +217,7 @@ function readStoredPlaylists(): Playlist[] {
 
 function readStoredHistory(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_HISTORY_KEY);
+    const raw = readWithLegacyFallback(STORAGE_HISTORY_KEY, 'soundclub_search_history_v1');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -159,7 +228,7 @@ function readStoredHistory(): string[] {
 
 function readStoredLiked(): Track[] {
   try {
-    const raw = localStorage.getItem(STORAGE_LIKED_KEY);
+    const raw = readWithLegacyFallback(STORAGE_LIKED_KEY, 'soundclub_liked_v1');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
@@ -180,7 +249,7 @@ export default function App() {
   const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>([]);
   const [crossPlatformHitTracks, setCrossPlatformHitTracks] = useState<Track[]>([]);
 
-  const [userTaste, setUserTaste] = useState<UserTasteProfile>(readUserTasteProfile);
+  const [userTaste, setUserTaste] = useState<UserTasteProfile>(() => readUserTasteProfile());
   const userTasteRef = useRef<UserTasteProfile>(userTaste);
   useEffect(() => {
     userTasteRef.current = userTaste;
@@ -247,14 +316,32 @@ export default function App() {
     ready: false,
   });
 
-  // Purge all legacy soundclub_ localStorage caches on startup (preserving user data & server version key)
+  // Migrate user data to sounway_ keys and purge all legacy soundclub_ & stale sounway_ caches on startup
   useEffect(() => {
     try {
+      for (const [legacyKey, nextKey] of LEGACY_USER_KEY_MIGRATIONS) {
+        if (localStorage.getItem(nextKey) === null) {
+          const val = localStorage.getItem(legacyKey);
+          if (val !== null) {
+            localStorage.setItem(nextKey, val);
+          }
+        }
+      }
+
       const preservedUserKeys = new Set([
         STORAGE_PLAYLISTS_KEY,
         STORAGE_HISTORY_KEY,
         STORAGE_LIKED_KEY,
         STORAGE_TASTE_KEY,
+        STORAGE_REPEAT_KEY,
+        STORAGE_LYRICS_SIZE_KEY,
+        STORAGE_VOLUME_KEY,
+        'sounway_lyrics_tr_enabled',
+        'sounway_8d_enabled',
+        'sounway_night_comfort',
+        'sounway_auto_skip',
+        CAPSULE_MODE_STORAGE_KEY,
+        CAPSULE_CORNER_STORAGE_KEY,
         VIRAL_DATA_VERSION_STORAGE_KEY,
       ]);
       const keysToRemove: string[] = [];
@@ -262,15 +349,30 @@ export default function App() {
         const key = localStorage.key(i);
         if (
           key &&
-          key.startsWith('soundclub_') &&
-          !preservedUserKeys.has(key) &&
-          !key.startsWith('soundclub_lyrics_')
+          (key.startsWith('soundclub_') ||
+            (key.startsWith('sounway_') &&
+              !preservedUserKeys.has(key) &&
+              !key.startsWith('sounway_user_taste') &&
+              !key.startsWith('sounway_lyrics_')))
         ) {
           keysToRemove.push(key);
         }
       }
       for (const k of keysToRemove) {
         localStorage.removeItem(k);
+      }
+
+      if (typeof sessionStorage !== 'undefined') {
+        const sessionKeysToRemove: string[] = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const key = sessionStorage.key(i);
+          if (key && (key.startsWith('soundclub_') || key.startsWith('sounway_'))) {
+            sessionKeysToRemove.push(key);
+          }
+        }
+        for (const k of sessionKeysToRemove) {
+          sessionStorage.removeItem(k);
+        }
       }
     } catch {
       // ignore storage errors
@@ -445,6 +547,9 @@ export default function App() {
   const [fullPlayerOpen, setFullPlayerOpen] = useState(false);
   const [trackTransitionDir, setTrackTransitionDir] = useState<1 | -1>(1);
 
+  const masterVolumeRef = useRef<number>(readStoredMasterVolume());
+  const [masterVolume, setMasterVolume] = useState<number>(() => masterVolumeRef.current);
+
   const [engineState, setEngineState] = useState<EngineSnapshot>({
     isPlaying: false,
     isLoading: false,
@@ -457,7 +562,7 @@ export default function App() {
       eightDActive: false,
     },
     usingFallbackSynth: false,
-    masterVolume: 1,
+    masterVolume: masterVolumeRef.current,
     nightComfortActive: false,
     autoSkipIntroOutro: true,
     autoDjMixActive: false,
@@ -506,6 +611,31 @@ export default function App() {
     }
   }, [lyricsTextSize]);
 
+  // Adaptive Capsule & Lock Screen display settings
+  const [capsuleDisplayMode, setCapsuleDisplayMode] = useState<CapsuleDisplayMode>(
+    readStoredCapsuleMode
+  );
+  const [capsuleCorner, setCapsuleCorner] = useState<CapsuleCornerPosition>(
+    readStoredCapsuleCorner
+  );
+  const [capsuleDismissedTemp, setCapsuleDismissedTemp] = useState(false);
+  const [activeTrackLyrics, setActiveTrackLyrics] = useState<SyncedLyricLine[]>([]);
+  const pipWindowRef = useRef<Window | null>(null);
+  const capsuleCapability = useMemo(() => detectSystemCapsuleCapability(), []);
+  const documentPipSupported = useMemo(() => isDocumentPipSupported(), []);
+  const effectiveCapsule = useMemo(
+    () => resolveEffectiveCapsuleMode(capsuleDisplayMode, capsuleCapability),
+    [capsuleDisplayMode, capsuleCapability]
+  );
+
+  useEffect(() => {
+    persistCapsuleMode(capsuleDisplayMode);
+  }, [capsuleDisplayMode]);
+
+  useEffect(() => {
+    persistCapsuleCorner(capsuleCorner);
+  }, [capsuleCorner]);
+
   const [sleepTimerState, setSleepTimerState] = useState<{
     preset: SleepTimerPreset;
     totalMs: number;
@@ -524,6 +654,7 @@ export default function App() {
 
   // Optional Google Auth & Backup
   const [user, setUser] = useState<User | null>(null);
+  const userUidRef = useRef<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [audioToast, setAudioToast] = useState<string | null>(null);
@@ -662,7 +793,8 @@ export default function App() {
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }, [sleepTimerState]);
 
-  const playbackTokenRef = useRef(0);
+  const playSessionIdRef = useRef(0);
+  const shouldAutoPlayRef = useRef(false);
   const playAbortControllerRef = useRef<AbortController | null>(null);
   const skipDebounceTimerRef = useRef<number | null>(null);
   const lastTrackDispatchAtRef = useRef(0);
@@ -688,17 +820,38 @@ export default function App() {
     mainScrollRef.current?.scrollTo({ top: 0 });
   }, [activeTab]);
 
-  // Subscribe to Web Audio Engine & TWS auto-disable notifications
+  // Subscribe to Web Audio Engine, Backup Stream Reconnect & TWS auto-disable notifications
   useEffect(() => {
-    const unsubEngine = soundclubEngine.subscribe(setEngineState);
+    soundclubEngine.setBackupStreamResolver(resolveFreshBackupStreams);
+    const unsubEngine = soundclubEngine.subscribe((snap) => {
+      masterVolumeRef.current = snap.masterVolume;
+      setMasterVolume(snap.masterVolume);
+      setEngineState(snap);
+    });
     const unsubAutoDisable = soundclubEngine.subscribeEightDAutoDisable((msg) => {
       showAudioToast(msg);
     });
     return () => {
+      soundclubEngine.setBackupStreamResolver(null);
       unsubEngine();
       unsubAutoDisable();
     };
   }, [showAudioToast]);
+
+  const handleChangeMasterVolume = useCallback((vol: number) => {
+    const clamped = Math.max(
+      0,
+      Math.min(1, Number.isFinite(vol) ? vol : masterVolumeRef.current)
+    );
+    masterVolumeRef.current = clamped;
+    setMasterVolume(clamped);
+    try {
+      localStorage.setItem(STORAGE_VOLUME_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+    soundclubEngine.setMasterVolume(clamped);
+  }, []);
 
   // Sync real-time useAudioOutputDevice status with soundclubEngine
   useEffect(() => {
@@ -740,11 +893,14 @@ export default function App() {
     }
   }, [searchHistory]);
 
-  // Optional Firebase Auth + connection test
+  // Optional Firebase Auth + connection test + per-account isolated taste profile
   useEffect(() => {
     void testFirestoreConnection();
     const unsub = subscribeAuth(async (nextUser) => {
       setUser(nextUser);
+      const nextUid = nextUser?.uid || null;
+      userUidRef.current = nextUid;
+      setUserTaste(readUserTasteProfile(nextUid));
       if (nextUser) {
         try {
           const cloud = await fetchCloudPlaylists(nextUser.uid);
@@ -781,7 +937,7 @@ export default function App() {
 
     if (!session.credited && effectiveDur > 20 && session.maxSec / effectiveDur > 0.7) {
       session.credited = true;
-      setUserTaste(recordTrackCompletionOrLike(currentTrack, engineState.effect));
+      setUserTaste(recordTrackCompletionOrLike(currentTrack, engineState.effect, userUidRef.current));
     }
   }, [
     currentTrack,
@@ -803,7 +959,7 @@ export default function App() {
         return [track, ...prev];
       });
       if (!wasLiked) {
-        setUserTaste(recordTrackCompletionOrLike(track, engineState.effect));
+        setUserTaste(recordTrackCompletionOrLike(track, engineState.effect, userUidRef.current));
       }
     },
     [likedTracks, engineState.effect]
@@ -884,7 +1040,7 @@ export default function App() {
         prevSession.maxSec < 15
       ) {
         prevSession.penalized = true;
-        setUserTaste(recordTrackQuickSkip(prevTrack));
+        setUserTaste(recordTrackQuickSkip(prevTrack, userUidRef.current));
       }
 
       if (prevTrack && prevTrack.id !== track.id) {
@@ -900,16 +1056,16 @@ export default function App() {
         playedNormalizedTitlesRef.current.add(currentTitleKey);
       }
 
-      // 1. Atomic Playback Lock & Cancellation:
+      // 1. Atomic Playback Session Lock & Cancellation:
       //    - Clear pending skip debounce timer
-      //    - Advance global playbackTokenRef
+      //    - Advance global playSessionIdRef
       //    - Abort all previous stream fetch requests
-      //    - Apply smooth audio transition (2.5s auto crossfade vs 120ms micro-fade out + 250ms attack fade-in)
+      //    - Apply smooth audio transition (2.5s auto crossfade vs 180ms linear fade-out + 250ms fade-in)
       if (skipDebounceTimerRef.current !== null) {
         window.clearTimeout(skipDebounceTimerRef.current);
         skipDebounceTimerRef.current = null;
       }
-      const token = ++playbackTokenRef.current;
+      const sessionId = ++playSessionIdRef.current;
       playAbortControllerRef.current?.abort();
       const controller = new AbortController();
       playAbortControllerRef.current = controller;
@@ -928,17 +1084,19 @@ export default function App() {
       setTrackTransitionDir(options?.direction ?? 1);
       currentTrackRef.current = track;
       setCurrentTrack(track);
+      soundclubEngine.lockMasterVolume(masterVolumeRef.current);
       if (options?.transitionMode === 'auto_crossfade') {
-        soundclubEngine.prepareAutoCrossfade(track, token, resolvedEffect);
+        soundclubEngine.prepareAutoCrossfade(track, sessionId, resolvedEffect);
       } else {
-        soundclubEngine.prepareUiForPendingTrack(track, token, resolvedEffect);
+        soundclubEngine.prepareUiForPendingTrack(track, sessionId, resolvedEffect);
       }
 
       const executeResolveAndPlay = async () => {
-        if (controller.signal.aborted || token !== playbackTokenRef.current) return;
+        if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
 
         // Forward cached or live-fetched word-level lyrics boundary times & lock stream duration to lyricTrackDuration
         const cachedLyrics = getCachedLyrics(track.title, track.artist);
+        setActiveTrackLyrics(cachedLyrics?.syncedLines || []);
         let lockedLyricDuration =
           cachedLyrics?.matchedDuration && cachedLyrics.matchedDuration > 20
             ? cachedLyrics.matchedDuration
@@ -948,7 +1106,7 @@ export default function App() {
           soundclubEngine.setTrackLyricBounds(
             track.id,
             extractLyricBoundaryTimes(cachedLyrics),
-            token,
+            sessionId,
             cachedLyrics.syncedLines
           );
         } else {
@@ -959,11 +1117,12 @@ export default function App() {
             track.duration
           )
             .then((res) => {
-              if (!controller.signal.aborted && token === playbackTokenRef.current) {
+              if (!controller.signal.aborted && sessionId === playSessionIdRef.current) {
+                setActiveTrackLyrics(res.syncedLines || []);
                 soundclubEngine.setTrackLyricBounds(
                   track.id,
                   extractLyricBoundaryTimes(res),
-                  token,
+                  sessionId,
                   res.syncedLines
                 );
                 if (res.matchedDuration && res.matchedDuration > 20) {
@@ -977,35 +1136,49 @@ export default function App() {
         }
 
         try {
+          const durationLockedInitial =
+            lockedLyricDuration > 20 ? { ...track, duration: lockedLyricDuration } : track;
+          const cachedReady = getCachedPlayableTrack(durationLockedInitial);
+          if (cachedReady) {
+            if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
+            currentTrackRef.current = cachedReady;
+            setCurrentTrack(cachedReady);
+            soundclubEngine.lockMasterVolume(masterVolumeRef.current);
+            await soundclubEngine.playTrack(cachedReady, resolvedEffect, sessionId);
+            return;
+          }
+
           if (!lockedLyricDuration && lyricsReadyPromise) {
             const fastDur = await Promise.race([
               lyricsReadyPromise,
               new Promise<number>((resolve) => window.setTimeout(() => resolve(0), 380)),
             ]);
-            if (controller.signal.aborted || token !== playbackTokenRef.current) return;
+            if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
             if (fastDur > 20) lockedLyricDuration = fastDur;
           }
 
           const durationLockedTrack =
             lockedLyricDuration > 20 ? { ...track, duration: lockedLyricDuration } : track;
           const resolved = await resolveTrackPlayable(durationLockedTrack, controller.signal);
-          if (controller.signal.aborted || token !== playbackTokenRef.current) return;
+          if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
           currentTrackRef.current = resolved;
           setCurrentTrack(resolved);
-          await soundclubEngine.playTrack(resolved, resolvedEffect, token);
+          soundclubEngine.lockMasterVolume(masterVolumeRef.current);
+          await soundclubEngine.playTrack(resolved, resolvedEffect, sessionId);
         } catch (err) {
           if (
             controller.signal.aborted ||
-            token !== playbackTokenRef.current ||
+            sessionId !== playSessionIdRef.current ||
             (err instanceof DOMException && err.name === 'AbortError')
           ) {
             return;
           }
-          await soundclubEngine.playTrack(track, resolvedEffect, token);
+          soundclubEngine.lockMasterVolume(masterVolumeRef.current);
+          await soundclubEngine.playTrack(track, resolvedEffect, sessionId);
         }
       };
 
-      // 2. Smart Debounce (250ms) on rapid skip / spam tap
+      // Synchronous immediate dispatch on normal clicks; short debounce only on rapid multi-taps
       if (debounceMs > 0) {
         skipDebounceTimerRef.current = window.setTimeout(() => {
           skipDebounceTimerRef.current = null;
@@ -1025,6 +1198,10 @@ export default function App() {
       effectOverride?: SoundEffectMode,
       isCustomPlaylist = false
     ) => {
+      // Immediate synchronous audio unlock inside user click gesture
+      shouldAutoPlayRef.current = true;
+      soundclubEngine.unlockAudioForUserGesture();
+
       // Zero-cancel guard: if user taps the currently loaded/loading track, toggle play/pause cleanly
       if (currentTrackRef.current?.id === track.id) {
         if (skipDebounceTimerRef.current === null && soundclubEngine.isTrackLoading(track.id)) {
@@ -1040,7 +1217,7 @@ export default function App() {
       }
 
       const now = Date.now();
-      const isRapidTap = now - lastTrackDispatchAtRef.current < 250;
+      const isRapidTap = now - lastTrackDispatchAtRef.current < 180;
       lastTrackDispatchAtRef.current = now;
 
       queueContextIdRef.current += 1;
@@ -1060,8 +1237,9 @@ export default function App() {
           ...personalizedTracksRef.current,
           ...viralTracksRef.current,
           ...homeTracksRef.current,
+          ...likedTracksRef.current,
         ];
-        const smartQueueRaw = buildSmartAutoDjQueue(track, rawPool, userTasteRef.current, {
+        const smartQueueRaw = buildPersonalizedRadioQueue(track, rawPool, userTasteRef.current, {
           isCustomPlaylist: false,
           playedTrackIds: playedTrackIdsRef.current,
           playedNormalizedTitles: playedNormalizedTitlesRef.current,
@@ -1087,7 +1265,7 @@ export default function App() {
         }
       }
 
-      startLockedTrackPlayback(track, effectOverride, isRapidTap ? 250 : 0, {
+      startLockedTrackPlayback(track, effectOverride, isRapidTap ? 180 : 0, {
         transitionMode: 'manual',
         direction: 1,
       });
@@ -1221,6 +1399,11 @@ export default function App() {
 
   const handleNextTrack = useCallback(
     (fromAutoEnded = false) => {
+      if (!fromAutoEnded) {
+        shouldAutoPlayRef.current = true;
+        soundclubEngine.unlockAudioForUserGesture();
+      }
+
       if (fromAutoEnded && sleepTimerRef.current?.preset === 'end_of_track') {
         soundclubEngine.pausePlayback();
         soundclubEngine.setSleepFadeFactor(1);
@@ -1276,12 +1459,14 @@ export default function App() {
         playedNormalizedTitlesRef.current = curKey ? new Set([curKey]) : new Set();
       }
 
+      const now = Date.now();
+      const isRapidSkip = !fromAutoEnded && now - lastTrackDispatchAtRef.current < 180;
       currentQueueIndexRef.current = step.nextIndex;
-      lastTrackDispatchAtRef.current = Date.now();
+      lastTrackDispatchAtRef.current = now;
       startLockedTrackPlayback(
         step.nextTrack,
         step.nextTrack.preferredEffect,
-        fromAutoEnded ? 0 : 250,
+        isRapidSkip ? 180 : 0,
         {
           transitionMode: fromAutoEnded ? 'auto_crossfade' : 'manual',
           direction: 1,
@@ -1296,6 +1481,9 @@ export default function App() {
   );
 
   const handlePrevTrack = useCallback(() => {
+    shouldAutoPlayRef.current = true;
+    soundclubEngine.unlockAudioForUserGesture();
+
     const activeQueue = queueRef.current;
     if (activeQueue.length === 0) return;
 
@@ -1308,6 +1496,10 @@ export default function App() {
       return;
     }
 
+    const now = Date.now();
+    const isRapidSkip = now - lastTrackDispatchAtRef.current < 180;
+    const debounceMs = isRapidSkip ? 180 : 0;
+
     const step = resolvePrevQueueStep({
       queue: activeQueue,
       currentTrack: currentTrackRef.current,
@@ -1316,8 +1508,8 @@ export default function App() {
 
     if (step && !step.wasAtStart) {
       currentQueueIndexRef.current = step.prevIndex;
-      lastTrackDispatchAtRef.current = Date.now();
-      startLockedTrackPlayback(step.prevTrack, step.prevTrack.preferredEffect, 250, {
+      lastTrackDispatchAtRef.current = now;
+      startLockedTrackPlayback(step.prevTrack, step.prevTrack.preferredEffect, debounceMs, {
         transitionMode: 'manual',
         direction: -1,
       });
@@ -1330,11 +1522,11 @@ export default function App() {
       if (idxInQ >= 0) {
         currentQueueIndexRef.current = idxInQ;
       }
-      lastTrackDispatchAtRef.current = Date.now();
+      lastTrackDispatchAtRef.current = now;
       startLockedTrackPlayback(
         lastFromHistory,
         lastFromHistory.preferredEffect,
-        250,
+        debounceMs,
         {
           transitionMode: 'manual',
           direction: -1,
@@ -1345,8 +1537,8 @@ export default function App() {
 
     if (step) {
       currentQueueIndexRef.current = step.prevIndex;
-      lastTrackDispatchAtRef.current = Date.now();
-      startLockedTrackPlayback(step.prevTrack, step.prevTrack.preferredEffect, 250, {
+      lastTrackDispatchAtRef.current = now;
+      startLockedTrackPlayback(step.prevTrack, step.prevTrack.preferredEffect, debounceMs, {
         transitionMode: 'manual',
         direction: -1,
       });
@@ -1357,6 +1549,249 @@ export default function App() {
     soundclubEngine.setOnEnded(() => handleNextTrack(true));
     return () => soundclubEngine.setOnEnded(null);
   }, [handleNextTrack]);
+
+  const activeCapsuleLyric = useMemo(() => {
+    if (!currentTrack || activeTrackLyrics.length === 0) return '';
+    const dur = engineState.duration > 0 ? engineState.duration : currentTrack.duration;
+    const state = evaluateLyricsTimeline(activeTrackLyrics, engineState.currentTime, dur);
+    if (state.mode === 'line' && state.activeIndex >= 0) {
+      return activeTrackLyrics[state.activeIndex]?.text || '';
+    }
+    return '';
+  }, [currentTrack, activeTrackLyrics, engineState.currentTime, engineState.duration]);
+
+  // Native MediaSession integration for iOS Dynamic Island, Android Live Alerts, Notification Panel & Lock Screen
+  useEffect(() => {
+    return registerMediaSessionHandlers({
+      onPlay: () => {
+        if (!soundclubEngine.getLiveLyricsClock().isPlaying) handleTogglePlay();
+      },
+      onPause: () => {
+        if (soundclubEngine.getLiveLyricsClock().isPlaying) soundclubEngine.pausePlayback();
+      },
+      onNext: () => handleNextTrack(false),
+      onPrev: () => handlePrevTrack(),
+      onSeekTo: (timeSec) => soundclubEngine.seekTo(timeSec),
+      onSeekBy: (deltaSec) => {
+        const cur = soundclubEngine.getLiveLyricsClock().time;
+        soundclubEngine.seekTo(Math.max(0, cur + deltaSec));
+      },
+    });
+  }, [handleTogglePlay, handleNextTrack, handlePrevTrack]);
+
+  useEffect(() => {
+    syncMediaSessionMetadata(
+      currentTrack,
+      engineState.isPlaying,
+      effectiveCapsule.showActiveLyricsInCapsule ? activeCapsuleLyric : undefined
+    );
+  }, [
+    currentTrack,
+    engineState.isPlaying,
+    effectiveCapsule.showActiveLyricsInCapsule,
+    activeCapsuleLyric,
+  ]);
+
+  const lastMediaPosSyncRef = useRef(0);
+  useEffect(() => {
+    if (!currentTrack || engineState.duration <= 0) return;
+    const now = Date.now();
+    if (now - lastMediaPosSyncRef.current < 900) return;
+    lastMediaPosSyncRef.current = now;
+    syncMediaSessionPosition(engineState.duration, engineState.currentTime);
+  }, [currentTrack, engineState.duration, engineState.currentTime, engineState.isPlaying]);
+
+  const renderPipWindowContent = useCallback(
+    (pipWin: Window) => {
+      if (!pipWin || pipWin.closed) return;
+      const doc = pipWin.document;
+      const root = doc.getElementById('sounway-pip-root');
+      if (!root) return;
+      const titleEl = doc.getElementById('sounway-pip-title');
+      const subEl = doc.getElementById('sounway-pip-sub');
+      const lyricEl = doc.getElementById('sounway-pip-lyric');
+      const playBtn = doc.getElementById('sounway-pip-play');
+      const artEl = doc.getElementById('sounway-pip-art') as HTMLImageElement | null;
+
+      if (titleEl) titleEl.textContent = currentTrack?.title || 'Sounway';
+      if (subEl) subEl.textContent = currentTrack?.artist || 'Pemutar Musik';
+      if (lyricEl) {
+        const showLyric = effectiveCapsule.showActiveLyricsInCapsule && Boolean(activeCapsuleLyric);
+        lyricEl.textContent = showLyric ? activeCapsuleLyric : '';
+        lyricEl.style.display = showLyric ? 'block' : 'none';
+      }
+      if (playBtn) {
+        playBtn.textContent = engineState.isPlaying ? 'Jeda' : 'Putar';
+      }
+      if (artEl) {
+        if (currentTrack?.artworkUrl) {
+          artEl.src = currentTrack.artworkUrl;
+          artEl.style.display = 'block';
+        } else {
+          artEl.style.display = 'none';
+        }
+      }
+    },
+    [
+      currentTrack,
+      engineState.isPlaying,
+      effectiveCapsule.showActiveLyricsInCapsule,
+      activeCapsuleLyric,
+    ]
+  );
+
+  useEffect(() => {
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      if (capsuleDisplayMode === 'notification_only') {
+        pipWindowRef.current.close();
+        pipWindowRef.current = null;
+      } else {
+        renderPipWindowContent(pipWindowRef.current);
+      }
+    }
+  }, [capsuleDisplayMode, renderPipWindowContent]);
+
+  const handleOpenDocumentPip = useCallback(async () => {
+    const pipApi = (window as unknown as DocumentPipWindowApi).documentPictureInPicture;
+    if (!pipApi) return;
+    try {
+      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+        pipWindowRef.current.focus();
+        return;
+      }
+      const pipWin = await pipApi.requestWindow({ width: 340, height: 136 });
+      pipWindowRef.current = pipWin;
+      const doc = pipWin.document;
+      doc.body.style.margin = '0';
+      doc.body.style.padding = '12px';
+      doc.body.style.background = '#0A0A0C';
+      doc.body.style.color = '#F4F4F5';
+      doc.body.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+
+      const card = doc.createElement('div');
+      card.id = 'sounway-pip-root';
+      card.style.display = 'flex';
+      card.style.flexDirection = 'column';
+      card.style.gap = '8px';
+
+      const row = doc.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'center';
+      row.style.gap = '10px';
+
+      const img = doc.createElement('img');
+      img.id = 'sounway-pip-art';
+      img.style.width = '40px';
+      img.style.height = '40px';
+      img.style.borderRadius = '9999px';
+      img.style.objectFit = 'cover';
+      img.style.flexShrink = '0';
+      img.referrerPolicy = 'no-referrer';
+
+      const meta = doc.createElement('div');
+      meta.style.minWidth = '0';
+      meta.style.flex = '1';
+
+      const title = doc.createElement('div');
+      title.id = 'sounway-pip-title';
+      title.style.fontSize = '13px';
+      title.style.fontWeight = '600';
+      title.style.whiteSpace = 'nowrap';
+      title.style.overflow = 'hidden';
+      title.style.textOverflow = 'ellipsis';
+
+      const sub = doc.createElement('div');
+      sub.id = 'sounway-pip-sub';
+      sub.style.fontSize = '11px';
+      sub.style.color = '#A1A1AA';
+      sub.style.whiteSpace = 'nowrap';
+      sub.style.overflow = 'hidden';
+      sub.style.textOverflow = 'ellipsis';
+
+      meta.appendChild(title);
+      meta.appendChild(sub);
+
+      const controls = doc.createElement('div');
+      controls.style.display = 'flex';
+      controls.style.gap = '6px';
+      controls.style.flexShrink = '0';
+
+      const playBtn = doc.createElement('button');
+      playBtn.id = 'sounway-pip-play';
+      playBtn.type = 'button';
+      playBtn.style.padding = '6px 10px';
+      playBtn.style.borderRadius = '9999px';
+      playBtn.style.border = 'none';
+      playBtn.style.background = '#F4F4F5';
+      playBtn.style.color = '#0A0A0C';
+      playBtn.style.fontSize = '11px';
+      playBtn.style.fontWeight = '600';
+      playBtn.style.cursor = 'pointer';
+      playBtn.onclick = () => handleTogglePlay();
+
+      const nextBtn = doc.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.textContent = 'Next';
+      nextBtn.style.padding = '6px 10px';
+      nextBtn.style.borderRadius = '9999px';
+      nextBtn.style.border = '1px solid rgba(255,255,255,0.16)';
+      nextBtn.style.background = 'rgba(255,255,255,0.08)';
+      nextBtn.style.color = '#F4F4F5';
+      nextBtn.style.fontSize = '11px';
+      nextBtn.style.fontWeight = '600';
+      nextBtn.style.cursor = 'pointer';
+      nextBtn.onclick = () => handleNextTrack(false);
+
+      controls.appendChild(playBtn);
+      controls.appendChild(nextBtn);
+      row.appendChild(img);
+      row.appendChild(meta);
+      row.appendChild(controls);
+
+      const lyric = doc.createElement('div');
+      lyric.id = 'sounway-pip-lyric';
+      lyric.style.fontSize = '12px';
+      lyric.style.color = '#E4E4E7';
+      lyric.style.whiteSpace = 'nowrap';
+      lyric.style.overflow = 'hidden';
+      lyric.style.textOverflow = 'ellipsis';
+
+      card.appendChild(row);
+      card.appendChild(lyric);
+      doc.body.appendChild(card);
+
+      pipWin.addEventListener('pagehide', () => {
+        if (pipWindowRef.current === pipWin) {
+          pipWindowRef.current = null;
+        }
+      });
+
+      renderPipWindowContent(pipWin);
+    } catch {
+      showAudioToast('Browser tidak mengizinkan jendela Picture-in-Picture saat ini.');
+    }
+  }, [handleNextTrack, handleTogglePlay, renderPipWindowContent, showAudioToast]);
+
+  const handleChangeCapsuleDisplayMode = useCallback(
+    (mode: CapsuleDisplayMode) => {
+      setCapsuleDisplayMode(mode);
+      setCapsuleDismissedTemp(false);
+      const nextResolved = resolveEffectiveCapsuleMode(mode, capsuleCapability);
+      if (mode === 'notification_only') {
+        showAudioToast('Mode bersih aktif · Hanya Panel Notifikasi & Lock Screen');
+      } else if (mode === 'always_mini') {
+        showAudioToast('Kapsul Mini Sounway aktif beserta lirik');
+      } else {
+        showAudioToast(nextResolved.reasonLabel);
+      }
+    },
+    [capsuleCapability, showAudioToast]
+  );
+
+  const handleDismissCapsuleTemporary = useCallback(() => {
+    setCapsuleDismissedTemp(true);
+    showAudioToast('Kapsul disembunyikan sementara · Lagu tetap berputar');
+  }, [showAudioToast]);
 
   const handleSearchSubmit = useCallback(async (term: string) => {
     const clean = term.trim();
@@ -1504,36 +1939,35 @@ export default function App() {
   return (
     <ErrorBoundary>
       <div className="relative h-[100dvh] w-full bg-[#0A0A0C] text-[#F4F4F5] flex flex-col overflow-hidden">
-        {/* Adaptive Ambient Color Glow following currently playing cover with smooth cross-dissolve */}
-        <AnimatePresence>
-          <motion.div
-            key={currentTrack ? activeGlowColor : 'idle-glow'}
-            aria-hidden="true"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
-            className="pointer-events-none fixed inset-x-0 top-0 h-[380px] will-change-transform"
-            style={{
-              background: currentTrack
-                ? `radial-gradient(ellipse 90% 72% at 50% -5%, ${activeGlowColor}54 0%, ${activeGlowColor}1F 46%, rgba(10, 10, 12, 0) 80%)`
-                : 'radial-gradient(ellipse 75% 55% at 50% -10%, rgba(244, 244, 245, 0.06) 0%, rgba(10, 10, 12, 0) 75%)',
-            }}
-          />
-        </AnimatePresence>
-        {/* Top Interactive Dynamic Island */}
-        <DynamicIsland
-          currentTrack={currentTrack}
+        {/* Dynamic Album Mesh Gradient breathing softly with 40-140Hz low bass */}
+        <AmbientMeshGlow
+          glowColor={currentTrack ? activeGlowColor : '#64748B'}
           isPlaying={engineState.isPlaying}
           isLoading={engineState.isLoading}
-          effect={engineState.effect}
-          deviceStatus={engineState.deviceStatus}
-          glowColor={activeGlowColor}
-          onTogglePlay={handleTogglePlay}
-          onNext={() => handleNextTrack(false)}
-          onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
-          onToggleEightD={handleToggleEightD}
+          variant="hero"
         />
+        {/* Top / Corner Adaptive Dynamic Island & Floating Capsule */}
+        {effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp && (
+          <DynamicIsland
+            currentTrack={currentTrack}
+            isPlaying={engineState.isPlaying}
+            isLoading={engineState.isLoading}
+            effect={engineState.effect}
+            deviceStatus={engineState.deviceStatus}
+            glowColor={activeGlowColor}
+            activeLyricText={activeCapsuleLyric}
+            showActiveLyrics={effectiveCapsule.showActiveLyricsInCapsule}
+            cornerPosition={capsuleCorner}
+            onChangeCornerPosition={setCapsuleCorner}
+            onDismissTemporary={handleDismissCapsuleTemporary}
+            documentPipSupported={documentPipSupported}
+            onOpenDocumentPip={() => void handleOpenDocumentPip()}
+            onTogglePlay={handleTogglePlay}
+            onNext={() => handleNextTrack(false)}
+            onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
+            onToggleEightD={handleToggleEightD}
+          />
+        )}
 
         {/* Main Scrollable Content Area */}
         <main
@@ -1541,7 +1975,11 @@ export default function App() {
           className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden touch-pan-y overscroll-y-contain"
         >
           <div
-            className={`relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-14 ${
+            className={`relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 ${
+              effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp
+                ? 'pt-14'
+                : 'pt-4 sm:pt-6'
+            } ${
               activeTab === 'beranda'
                 ? currentTrack
                   ? 'pb-12'
@@ -1658,27 +2096,42 @@ export default function App() {
           </div>
         </main>
 
-        {/* Bottom Persistent Mini-Player + 3-Tab Navigation Bar */}
+        {/* Bottom Persistent Floating Sonic Pill + 3-Tab Navigation Bar */}
         <div className="fixed bottom-0 left-0 right-0 z-40 pointer-events-none">
-          {currentTrack && (
-            <div className="max-w-lg mx-auto px-3 pb-2 pointer-events-auto">
-              <MiniPlayer
-                track={currentTrack}
-                isPlaying={engineState.isPlaying}
-                isLoading={engineState.isLoading}
-                effect={engineState.effect}
-                progressPercent={progressPercent}
-                glowColor={activeGlowColor}
-                onExpand={() => setFullPlayerOpen(true)}
-                onTogglePlay={handleTogglePlay}
-                onNext={() => handleNextTrack(false)}
-              />
-            </div>
-          )}
+          <AnimatePresence>
+            {currentTrack && (
+              <motion.div
+                key="floating-sonic-pill"
+                initial={{ opacity: 0, y: 18, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 16, scale: 0.96 }}
+                transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                className="max-w-lg mx-auto px-3.5 pb-2.5 pointer-events-auto"
+              >
+                <MiniPlayer
+                  track={currentTrack}
+                  isPlaying={engineState.isPlaying}
+                  isLoading={engineState.isLoading}
+                  effect={engineState.effect}
+                  eightDActive={
+                    engineState.deviceStatus.eightDActive &&
+                    engineState.deviceStatus.twsConnected
+                  }
+                  progressPercent={progressPercent}
+                  duration={engineState.duration}
+                  glowColor={activeGlowColor}
+                  onExpand={() => setFullPlayerOpen(true)}
+                  onTogglePlay={handleTogglePlay}
+                  onNext={() => handleNextTrack(false)}
+                  onPrev={handlePrevTrack}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           <nav
             aria-label="Navigasi utama"
-            className="pointer-events-auto bg-[#0A0A0C]/92 backdrop-blur-xl border-t border-white/8 pb-[env(safe-area-inset-bottom)]"
+            className="pointer-events-auto bg-[#0A0A0C]/92 backdrop-blur-2xl border-t border-white/[0.06] pb-[env(safe-area-inset-bottom)]"
           >
             <div className="max-w-lg mx-auto grid grid-cols-3 h-14">
               {(
@@ -1696,7 +2149,7 @@ export default function App() {
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                    className={`flex flex-col items-center justify-center gap-0.5 transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.94] ${
                       active ? 'text-[#F4F4F5]' : 'text-[#71717A] hover:text-[#A1A1AA]'
                     }`}
                   >
@@ -1759,8 +2212,8 @@ export default function App() {
               onClose={() => setPlayerSettingsOpen(false)}
               track={currentTrack}
               duration={engineState.duration}
-              masterVolume={engineState.masterVolume}
-              onChangeMasterVolume={(vol) => soundclubEngine.setMasterVolume(vol)}
+              masterVolume={masterVolume}
+              onChangeMasterVolume={handleChangeMasterVolume}
               lyricsTextSize={lyricsTextSize}
               onChangeLyricsTextSize={setLyricsTextSize}
               nightComfortActive={engineState.nightComfortActive}
@@ -1769,6 +2222,13 @@ export default function App() {
               onToggleAutoSkipIntroOutro={(enabled) =>
                 soundclubEngine.setAutoSkipIntroOutroEnabled(enabled)
               }
+              capsuleDisplayMode={capsuleDisplayMode}
+              onChangeCapsuleDisplayMode={handleChangeCapsuleDisplayMode}
+              capsuleCapability={capsuleCapability}
+              capsuleDismissedTemp={
+                effectiveCapsule.showFloatingCapsule && capsuleDismissedTemp
+              }
+              onRestoreCapsule={() => setCapsuleDismissedTemp(false)}
               sleepTimer={
                 sleepTimerState
                   ? {

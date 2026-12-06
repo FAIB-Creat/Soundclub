@@ -3,6 +3,9 @@ import { STARTER_TRACKS_BY_MOOD } from '../data/starterTracks';
 import {
   areTitlesSimilar,
   deduplicateTracks,
+  estimateTrackBpm,
+  extractMashupTitleParts,
+  isMashupOrVariantTitle,
   normalizeItunesTrack,
   normalizePipedTrack,
   normalizeTitle,
@@ -977,7 +980,7 @@ const YOUTUBE_TOP_100_INDONESIA_PLAYLIST_ID = 'PL4fGSI1pDJn5ObxTlEPlkkornHXUiKX1
 
 export type ChartPlatform = 'youtube' | 'deezer' | 'apple' | 'lastfm';
 
-export const MULTI_CHART_STORAGE_KEY = 'soundclub_multi_charts_v1';
+export const MULTI_CHART_STORAGE_KEY = 'sounway_multi_charts_v1';
 export const MULTI_CHART_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 jam
 const CHART_SOURCE_TIMEOUT_MS = 3000;
 
@@ -1631,13 +1634,20 @@ async function enrichTracksWithItunesHdMetadata(
     });
 }
 
-export const VIRAL_DATA_VERSION_STORAGE_KEY = 'soundclub_viral_data_version_v1';
+export const VIRAL_DATA_VERSION_STORAGE_KEY = 'sounway_viral_data_version_v1';
 
 const PRESERVED_USER_STORAGE_KEYS = new Set([
-  'soundclub_playlists_v1',
-  'soundclub_search_history_v1',
-  'soundclub_liked_v1',
-  'soundclub_user_taste_profile_v1',
+  'sounway_playlists_v1',
+  'sounway_search_history_v1',
+  'sounway_liked_v1',
+  'sounway_user_taste_profile_v1',
+  'sounway_repeat_mode_v1',
+  'sounway_lyrics_size_v1',
+  'sounway_lyrics_tr_enabled',
+  'sounway_8d_enabled',
+  'sounway_volume',
+  'sounway_night_comfort',
+  'sounway_auto_skip',
   VIRAL_DATA_VERSION_STORAGE_KEY,
 ]);
 
@@ -1664,15 +1674,29 @@ export function syncBrowserViralCacheVersion(dataVersion?: string): boolean {
       const key = localStorage.key(i);
       if (
         key &&
-        key.startsWith('soundclub_') &&
-        !PRESERVED_USER_STORAGE_KEYS.has(key) &&
-        !key.startsWith('soundclub_lyrics_')
+        (key.startsWith('soundclub_') ||
+          (key.startsWith('sounway_') &&
+            !PRESERVED_USER_STORAGE_KEYS.has(key) &&
+            !key.startsWith('sounway_lyrics_')))
       ) {
         keysToDelete.push(key);
       }
     }
     for (const k of keysToDelete) {
       localStorage.removeItem(k);
+    }
+
+    if (typeof sessionStorage !== 'undefined') {
+      const sessionKeysToDelete: string[] = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (key && (key.startsWith('soundclub_') || key.startsWith('sounway_'))) {
+          sessionKeysToDelete.push(key);
+        }
+      }
+      for (const k of sessionKeysToDelete) {
+        sessionStorage.removeItem(k);
+      }
     }
 
     moodChartCache.clear();
@@ -2014,9 +2038,20 @@ function matchesPlayedTitle(
   const candKey = normalizeTitleDedupeKey(cand.title, cand.artist);
   if (!candKey) return true;
   if (playedNormalizedTitles.has(candKey)) return true;
+
+  const mashupParts = extractMashupTitleParts(cand.title, cand.artist);
+  for (const part of mashupParts) {
+    if (playedNormalizedTitles.has(part)) return true;
+  }
+
   for (const playedKey of playedNormalizedTitles) {
     if (areTitlesSimilar(playedKey, cand.title, 0.8, undefined, cand.artist)) {
       return true;
+    }
+    for (const part of mashupParts) {
+      if (areTitlesSimilar(playedKey, part, 0.8)) {
+        return true;
+      }
     }
   }
   return false;
@@ -2024,7 +2059,7 @@ function matchesPlayedTitle(
 
 /**
  * Strictly excludes 100% of already-played track IDs AND already-played/similar (>80%) titles
- * (plus the currently playing track) to eliminate 2-song loops and same-title re-uploads across Next transitions.
+ * (plus the currently playing track and mashup sub-parts) to eliminate 2-song loops and same-title re-uploads across Next transitions.
  */
 export function filterUnplayedTracks(
   currentTrack: Track,
@@ -2040,6 +2075,12 @@ export function filterUnplayedTracks(
     if (!candKey || candKey === currentKey) return false;
     if (areTitlesSimilar(currentTrack.title, cand.title, 0.8, currentTrack.artist, cand.artist)) {
       return false;
+    }
+    const mashupParts = extractMashupTitleParts(cand.title, cand.artist);
+    for (const part of mashupParts) {
+      if (part === currentKey || areTitlesSimilar(currentTrack.title, part, 0.8)) {
+        return false;
+      }
     }
     if (matchesPlayedTitle(cand, playedNormalizedTitles)) return false;
     return true;
@@ -2218,7 +2259,216 @@ export function buildSmartAutoDjQueue(
 }
 
 /**
- * Fetches fresh Smart Auto-DJ Radio candidates from iTunes Related Artists / Genre Top Tracks
+ * Personalized Sounway Radio Queue Builder (60% Same-Genre Diverse Artists / 40% User Taste Match):
+ * - Custom playlists (`isCustomPlaylist = true`) preserve user playlist order faithfully.
+ * - Radio mode strictly filters out played IDs, played/similar (>80%) titles, mashups ("x"), covers, live variants, and re-uploads.
+ * - Guarantees NO two consecutive tracks share the same primary artist.
+ */
+export function buildPersonalizedRadioQueue(
+  currentTrack: Track,
+  rawCandidates: Track[],
+  tasteProfile: UserTasteProfile,
+  options?: {
+    isCustomPlaylist?: boolean;
+    playedTrackIds?: Set<string>;
+    playedNormalizedTitles?: Set<string>;
+    likedTracks?: Track[];
+    maxUpcoming?: number;
+  }
+): Track[] {
+  if (options?.isCustomPlaylist) {
+    return deduplicateTracks([
+      currentTrack,
+      ...rawCandidates.filter((t) => t.id !== currentTrack.id),
+    ]);
+  }
+
+  const maxUpcoming = options?.maxUpcoming ?? 15;
+  const currentGenre = inferTrackGenreBucket(currentTrack);
+  const currentSubVibe = inferTrackSubVibe(currentTrack);
+  const currentRegion = inferTrackRegion(currentTrack);
+  const currentBpm = estimateTrackBpm(currentTrack);
+  const allowRemix = currentSubVibe === 'dj_remix';
+  const likedTracks = options?.likedTracks || [];
+  const likedIdSet = new Set(likedTracks.map((t) => t.id));
+  const recentTasteIds = new Set((tasteProfile.recentTracks || []).map((t) => t.id));
+
+  const mergedPool = [...rawCandidates, ...likedTracks, ...(tasteProfile.recentTracks || [])];
+  const unplayedCandidates = filterUnplayedTracks(
+    currentTrack,
+    mergedPool,
+    options?.playedTrackIds,
+    options?.playedNormalizedTitles
+  ).filter((t) => isCleanQualityTrack(t) && !isMashupOrVariantTitle(t.title, allowRemix));
+
+  const uniqueByTitle = deduplicateTracksByTitle(unplayedCandidates);
+
+  const topTasteArtists = new Set(
+    Object.entries(tasteProfile.artistScores)
+      .filter(([, sc]) => sc > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([name]) => name.toLowerCase())
+  );
+  const dominantGenre =
+    tasteProfile.dominantGenre ||
+    Object.entries(tasteProfile.genreScores)
+      .filter(([, sc]) => sc > 0)
+      .sort((a, b) => b[1] - a[1])[0]?.[0] ||
+    '';
+
+  const scored = uniqueByTitle.map((cand) => {
+    const candGenre = inferTrackGenreBucket(cand);
+    const candSubVibe = inferTrackSubVibe(cand);
+    const candRegion = inferTrackRegion(cand);
+    const candBpm = estimateTrackBpm(cand);
+    const bpmDiff = Math.abs(candBpm - currentBpm);
+    const candArtists = splitCleanArtists(cand.artist).map((a) => a.toLowerCase());
+    const isSameArtistAsCurrent = artistsOverlap(currentTrack.artist, cand.artist);
+
+    const sameGenreMatch =
+      candSubVibe === currentSubVibe ||
+      candGenre === currentGenre ||
+      (candRegion === currentRegion && bpmDiff <= 25);
+
+    let artistTasteScore = 0;
+    for (const art of splitCleanArtists(cand.artist)) {
+      artistTasteScore += tasteProfile.artistScores[art] || 0;
+    }
+
+    const isFavArtist = candArtists.some((a) => topTasteArtists.has(a)) || artistTasteScore > 0;
+    const isUserTasteCandidate =
+      likedIdSet.has(cand.id) ||
+      recentTasteIds.has(cand.id) ||
+      isFavArtist ||
+      (Boolean(dominantGenre) && candGenre === dominantGenre && bpmDiff <= 22);
+
+    let genreScore = 0;
+    if (candSubVibe === currentSubVibe) genreScore += 55;
+    if (candGenre === currentGenre) genreScore += 32;
+    if (candRegion === currentRegion) genreScore += 16;
+    genreScore += Math.max(0, 24 - bpmDiff);
+    if (isSameArtistAsCurrent) genreScore -= 18; // Strongly prefer varied artists in same genre
+
+    let tasteScore = 0;
+    if (likedIdSet.has(cand.id)) tasteScore += 48;
+    if (recentTasteIds.has(cand.id)) tasteScore += 28;
+    tasteScore += Math.max(-25, Math.min(55, artistTasteScore * 1.5));
+    if (dominantGenre && candGenre === dominantGenre) tasteScore += 22;
+    if (candSubVibe === currentSubVibe || candGenre === currentGenre) tasteScore += 18;
+    tasteScore += Math.max(0, 20 - bpmDiff);
+    if (isSameArtistAsCurrent) tasteScore -= 10;
+
+    return {
+      track: cand,
+      sameGenreMatch,
+      isUserTasteCandidate,
+      genreScore,
+      tasteScore,
+    };
+  });
+
+  // 60% pool: same genre/sub-vibe varied artists (exclude strict user-taste-only items first, fallback to all)
+  const genrePool = diversifyVibeOrder(
+    scored
+      .filter((s) => s.sameGenreMatch || !s.isUserTasteCandidate)
+      .sort((a, b) => b.genreScore - a.genreScore)
+      .map((s) => s.track)
+  );
+
+  // 40% pool: user taste match (liked, recent completed, top artists, dominant genre + tempo fit)
+  const tastePool = diversifyVibeOrder(
+    scored
+      .filter((s) => s.isUserTasteCandidate)
+      .sort((a, b) => b.tasteScore - a.tasteScore)
+      .map((s) => s.track)
+  );
+
+  const upcoming: Track[] = [];
+  const usedIds = new Set<string>([currentTrack.id]);
+  const usedEntries: Array<{ title: string; artist: string; key: string }> = [
+    {
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      key: normalizeTitleDedupeKey(currentTrack.title, currentTrack.artist),
+    },
+  ];
+  let lastArtistKey = extractPrimaryArtistKey(currentTrack.artist);
+
+  const takeNextFromPool = (pool: Track[], requireDifferentArtist: boolean): Track | null => {
+    for (let i = 0; i < pool.length; i++) {
+      const cand = pool[i];
+      if (!cand || usedIds.has(cand.id)) continue;
+      const candArtistKey = extractPrimaryArtistKey(cand.artist);
+      if (requireDifferentArtist && lastArtistKey && candArtistKey === lastArtistKey) {
+        continue;
+      }
+      const key = normalizeTitleDedupeKey(cand.title, cand.artist);
+      if (!key || isSimilarToAnyTitle(cand, usedEntries, 0.8)) continue;
+      const mashupParts = extractMashupTitleParts(cand.title, cand.artist);
+      if (
+        mashupParts.some((part) =>
+          usedEntries.some((ex) => ex.key === part || areTitlesSimilar(ex.title, part, 0.8))
+        )
+      ) {
+        continue;
+      }
+      usedIds.add(cand.id);
+      usedEntries.push({ title: cand.title, artist: cand.artist, key });
+      lastArtistKey = candArtistKey;
+      return cand;
+    }
+    return null;
+  };
+
+  // Strict 3:2 interleaving (60% Same-Genre Diverse : 40% User Taste Match)
+  const fallbackAllPool = scored
+    .sort((a, b) => Math.max(b.genreScore, b.tasteScore) - Math.max(a.genreScore, a.tasteScore))
+    .map((s) => s.track);
+
+  while (upcoming.length < maxUpcoming) {
+    let addedInCycle = false;
+
+    // 3 tracks from Same-Genre Diverse Pool (60%)
+    for (let g = 0; g < 3 && upcoming.length < maxUpcoming; g++) {
+      const picked =
+        takeNextFromPool(genrePool, true) ||
+        takeNextFromPool(tastePool, true) ||
+        takeNextFromPool(fallbackAllPool, true);
+      if (picked) {
+        upcoming.push(picked);
+        addedInCycle = true;
+      }
+    }
+
+    // 2 tracks from User Taste Match Pool (40%)
+    for (let u = 0; u < 2 && upcoming.length < maxUpcoming; u++) {
+      const picked =
+        takeNextFromPool(tastePool, true) ||
+        takeNextFromPool(genrePool, true) ||
+        takeNextFromPool(fallbackAllPool, true);
+      if (picked) {
+        upcoming.push(picked);
+        addedInCycle = true;
+      }
+    }
+
+    if (!addedInCycle) {
+      // Final safety pass if remaining candidate all shares one artist
+      const lastResort =
+        takeNextFromPool(genrePool, false) ||
+        takeNextFromPool(tastePool, false) ||
+        takeNextFromPool(fallbackAllPool, false);
+      if (!lastResort) break;
+      upcoming.push(lastResort);
+    }
+  }
+
+  return [currentTrack, ...upcoming.slice(0, maxUpcoming)];
+}
+
+/**
+ * Fetches fresh Smart Radio candidates from iTunes Related Artists / Genre Top Tracks
  * AND Piped Music Mix matching the current song's exact sub-vibe (different unplayed song titles!) + user's liked taste.
  */
 export async function fetchSmartAutoDjExpansion(
@@ -2258,7 +2508,7 @@ export async function fetchSmartAutoDjExpansion(
     })
     .filter((t) => isCleanQualityTrack(t));
 
-  return buildSmartAutoDjQueue(
+  return buildPersonalizedRadioQueue(
     currentTrack,
     [...existingQueue, ...itunesTracks, ...cleanedPipedMix],
     tasteProfile,
@@ -2971,6 +3221,88 @@ export function hasCachedStream(track: Pick<Track, 'id' | 'title' | 'artist' | '
   if (track.source === 'local') return true;
   const keyByTitle = getTrackCacheKey(track);
   return streamCache.has(track.id) || streamCache.has(keyByTitle);
+}
+
+export function getCachedPlayableTrack(track: Track): Track | null {
+  if (track.source === 'local') return track;
+  const keyByTitle = getTrackCacheKey(track);
+  const cached = streamCache.get(track.id) || streamCache.get(keyByTitle);
+  if (!cached || !cached.streamUrl) return null;
+  return {
+    ...track,
+    streamUrl: cached.streamUrl,
+    fallbackUrls: cached.fallbackUrls,
+    candidateVideoIds: mergeVideoIds(
+      cached.candidateVideoIds,
+      track.candidateVideoIds,
+      !cached.candidateVideoIds?.length && track.source === 'piped'
+        ? [track.pipedVideoId]
+        : undefined
+    ),
+    artworkUrl: track.artworkUrl || cached.artworkUrl || '',
+    duration: cached.duration || track.duration,
+  };
+}
+
+export async function resolveFreshBackupStreams(
+  track: Track
+): Promise<{ urls: string[]; videoIds: string[]; duration: number } | null> {
+  if (track.source === 'local') return null;
+
+  const keyByTitle = getTrackCacheKey(track);
+  streamCache.delete(track.id);
+  streamCache.delete(keyByTitle);
+
+  const candidateVideoIds = mergeVideoIds(
+    track.candidateVideoIds,
+    track.source === 'piped' ? [track.pipedVideoId] : undefined
+  );
+  const collectedUrls: string[] = [];
+  let resolvedDuration = track.duration;
+
+  if (candidateVideoIds.length > 0) {
+    for (const vid of candidateVideoIds.slice(0, 3)) {
+      const meta = await resolvePipedStreamWithMeta(vid).catch(() => ({ urls: [], duration: 0 }));
+      for (const u of meta.urls) {
+        if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
+      }
+      if (meta.duration >= 50 && !resolvedDuration) {
+        resolvedDuration = meta.duration;
+      }
+      if (collectedUrls.length >= 3) break;
+    }
+  }
+
+  if (collectedUrls.length === 0) {
+    const fresh = await resolveTrackInternal(track).catch(() => null);
+    if (fresh) {
+      const urls = [fresh.streamUrl, ...(fresh.fallbackUrls || [])].filter(Boolean);
+      if (urls.length > 0) {
+        return {
+          urls,
+          videoIds: fresh.candidateVideoIds || candidateVideoIds,
+          duration: fresh.duration || resolvedDuration,
+        };
+      }
+    }
+    return null;
+  }
+
+  const entry: CachedStreamEntry = {
+    streamUrl: collectedUrls[0],
+    fallbackUrls: collectedUrls.slice(1),
+    candidateVideoIds,
+    artworkUrl: track.artworkUrl,
+    duration: resolvedDuration,
+  };
+  setStreamCache(track.id, entry);
+  setStreamCache(keyByTitle, entry);
+
+  return {
+    urls: collectedUrls,
+    videoIds: candidateVideoIds,
+    duration: resolvedDuration,
+  };
 }
 
 export async function resolveTrackPlayable(

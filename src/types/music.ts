@@ -10,6 +10,10 @@ export type LyricsTextSize = 'small' | 'medium' | 'large';
 
 export type SleepTimerPreset = 15 | 30 | 45 | 60 | 'end_of_track';
 
+export type CapsuleDisplayMode = 'auto' | 'always_mini' | 'notification_only';
+
+export type CapsuleCornerPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
 export interface Track {
   id: string;
   title: string;

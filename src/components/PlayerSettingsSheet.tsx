@@ -1,20 +1,28 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  BellOff,
+  Check,
   Disc3,
   FastForward,
   Moon,
+  PictureInPicture2,
+  RotateCcw,
   SlidersHorizontal,
+  Smartphone,
+  Sparkles,
   Type,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import type {
+  CapsuleDisplayMode,
   LyricsTextSize,
   SleepTimerPreset,
   Track,
 } from '../types/music';
+import type { SystemCapsuleCapability } from '../utils/capsuleDisplay';
 import { estimateTrackBpm, formatDuration } from '../utils/musicHelpers';
 
 export interface ActiveSleepTimerInfo {
@@ -37,6 +45,11 @@ interface PlayerSettingsSheetProps {
   onToggleNightComfort: (enabled: boolean) => void;
   autoSkipIntroOutro: boolean;
   onToggleAutoSkipIntroOutro: (enabled: boolean) => void;
+  capsuleDisplayMode: CapsuleDisplayMode;
+  onChangeCapsuleDisplayMode: (mode: CapsuleDisplayMode) => void;
+  capsuleCapability: SystemCapsuleCapability;
+  capsuleDismissedTemp?: boolean;
+  onRestoreCapsule?: () => void;
   sleepTimer: ActiveSleepTimerInfo | null;
   onSelectSleepTimer: (preset: SleepTimerPreset) => void;
   onCancelSleepTimer: () => void;
@@ -54,6 +67,31 @@ const LYRIC_SIZE_OPTIONS: Array<{ value: LyricsTextSize; label: string }> = [
   { value: 'small', label: 'Kecil' },
   { value: 'medium', label: 'Sedang' },
   { value: 'large', label: 'Besar' },
+];
+
+const CAPSULE_MODE_OPTIONS: Array<{
+  value: CapsuleDisplayMode;
+  title: string;
+  description: string;
+}> = [
+  {
+    value: 'auto',
+    title: 'Otomatis (Direkomendasikan)',
+    description:
+      'Gunakan kapsul sistem bawaan jika perangkat mendukung; jika belum ada, tampilkan kapsul mini melayang ringkas.',
+  },
+  {
+    value: 'always_mini',
+    title: 'Selalu Kapsul Mini Sounway',
+    description:
+      'Tampilkan kapsul melayang Sounway beserta lirik aktif, menyusut ke sudut setelah 4 detik tidak disentuh.',
+  },
+  {
+    value: 'notification_only',
+    title: 'Hanya Panel Notifikasi & Lock Screen',
+    description:
+      'Matikan semua elemen melayang di layar agar 100% bersih saat bermain game atau mengetik.',
+  },
 ];
 
 function formatTimerClock(ms: number): string {
@@ -77,6 +115,11 @@ export function PlayerSettingsSheet({
   onToggleNightComfort,
   autoSkipIntroOutro,
   onToggleAutoSkipIntroOutro,
+  capsuleDisplayMode,
+  onChangeCapsuleDisplayMode,
+  capsuleCapability,
+  capsuleDismissedTemp = false,
+  onRestoreCapsule,
   sleepTimer,
   onSelectSleepTimer,
   onCancelSleepTimer,
@@ -250,7 +293,7 @@ export function PlayerSettingsSheet({
                       style={{
                         background: `linear-gradient(to right, #F4F4F5 ${volumePercent}%, rgba(255,255,255,0.14) ${volumePercent}%)`,
                       }}
-                      className="w-full h-1.5 rounded-full soundclub-slider"
+                      className="w-full h-1.5 rounded-full sounway-slider"
                     />
 
                     <div className="grid grid-cols-2 gap-2">
@@ -375,7 +418,90 @@ export function PlayerSettingsSheet({
                     </div>
                   </section>
 
-                  {/* 3. Full Song Details (Clean Hairline List) */}
+                  {/* 3. Dynamic Island & Tampilan Luar Aplikasi */}
+                  <section
+                    className="rounded-2xl bg-white/[0.03] border border-white/8 p-4 space-y-3"
+                    aria-label="Tampilan Kapsul dan Layar Kunci"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#F4F4F5]">
+                        <Smartphone size={14} className="text-[#A1A1AA] shrink-0" />
+                        <span>Tampilan Kapsul &amp; Layar Kunci</span>
+                      </div>
+                      <p className="text-[11px] text-[#A1A1AA] leading-snug">
+                        {capsuleCapability.detectedLabel}
+                        {capsuleCapability.hasMediaSession ? ' · MediaSession aktif' : ''}
+                      </p>
+                    </div>
+
+                    <div
+                      className="space-y-2"
+                      role="radiogroup"
+                      aria-label="Mode tampilan kapsul dan layar kunci"
+                    >
+                      {CAPSULE_MODE_OPTIONS.map((opt) => {
+                        const active = capsuleDisplayMode === opt.value;
+                        const ModeIcon =
+                          opt.value === 'auto'
+                            ? Sparkles
+                            : opt.value === 'always_mini'
+                            ? PictureInPicture2
+                            : BellOff;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            onClick={() => onChangeCapsuleDisplayMode(opt.value)}
+                            className={`w-full min-h-[54px] text-left rounded-xl border px-3.5 py-2.5 flex items-start gap-3 transition-all active:scale-[0.99] ${
+                              active
+                                ? 'bg-white/[0.11] border-white/30 text-[#F4F4F5]'
+                                : 'bg-white/[0.02] border-white/8 text-[#D4D4D8] hover:bg-white/[0.06]'
+                            }`}
+                          >
+                            <span
+                              className={`mt-0.5 w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                                active
+                                  ? 'bg-[#F4F4F5] text-[#0A0A0C]'
+                                  : 'bg-white/[0.06] text-[#A1A1AA]'
+                              }`}
+                            >
+                              <ModeIcon size={14} aria-hidden="true" />
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block text-xs font-semibold leading-snug">
+                                {opt.title}
+                              </span>
+                              <span className="block text-[11px] text-[#A1A1AA] mt-0.5 leading-snug">
+                                {opt.description}
+                              </span>
+                            </span>
+                            {active && (
+                              <Check
+                                size={15}
+                                className="mt-1 text-[#F4F4F5] shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {capsuleDismissedTemp && onRestoreCapsule && (
+                      <button
+                        type="button"
+                        onClick={onRestoreCapsule}
+                        className="w-full min-h-[44px] rounded-xl bg-white/[0.07] border border-white/12 text-xs font-semibold text-[#F4F4F5] hover:bg-white/[0.12] flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <RotateCcw size={14} aria-hidden="true" />
+                        <span>Tampilkan Kembali Kapsul Melayang</span>
+                      </button>
+                    )}
+                  </section>
+
+                  {/* 4. Full Song Details (Clean Hairline List) */}
                   <section className="rounded-2xl bg-white/[0.03] border border-white/8 p-4 space-y-2.5">
                     <div className="flex items-center gap-2 text-xs font-semibold text-[#F4F4F5] pb-1 border-b border-white/8">
                       <Disc3 size={14} className="text-[#A1A1AA]" />

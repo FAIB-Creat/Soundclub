@@ -134,7 +134,7 @@ export function ProfileModal({
         )}
 
         <p className="text-center text-xs text-[#71717A]">
-          Soundclub v{APP_VERSION}
+          Sounway v{APP_VERSION}
         </p>
       </div>
     </div>

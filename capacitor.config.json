@@ -1,6 +1,6 @@
 {
-  "appId": "com.soundclub.app",
-  "appName": "Soundclub",
+  "appId": "com.sounway.app",
+  "appName": "Sounway",
   "webDir": "dist",
   "bundledWebRuntime": false,
   "server": {
