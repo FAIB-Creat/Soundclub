@@ -16,6 +16,7 @@ import {
   buildServerWordTimeline,
   filterMandarinLyricLines,
   filterMandarinPlainLyrics,
+  isStrictLyricRecordMatch,
   parseKrcLyrics,
   parseLrcLyrics,
   parseYrcLyrics,
@@ -2891,43 +2892,30 @@ async function startServer() {
     cleanArtist: string,
     officialDuration: number
   ): Promise<LrclibRecord | null> {
-    const searchParams = new URLSearchParams({ track_name: cleanTitle });
-    if (cleanArtist) searchParams.set('artist_name', cleanArtist);
-
     const getUrl =
       cleanTitle && cleanArtist
-        ? `https://lrclib.net/api/get?track_name=${encodeURIComponent(
-            cleanTitle
-          )}&artist_name=${encodeURIComponent(cleanArtist)}${
+        ? `https://lrclib.net/api/get?artist_name=${encodeURIComponent(
+            cleanArtist
+          )}&track_name=${encodeURIComponent(cleanTitle)}${
             officialDuration > 20 ? `&duration=${Math.round(officialDuration)}` : ''
           }`
         : '';
 
-    const [exactRes, searchRes] = await Promise.allSettled([
-      getUrl ? fetchJsonWithTimeout<LrclibRecord>(getUrl, 2800) : Promise.resolve(null),
-      fetchJsonWithTimeout<LrclibRecord[]>(
-        `https://lrclib.net/api/search?${searchParams.toString()}`,
-        2800
-      ),
-    ]);
-
-    const pool: LrclibRecord[] = [];
-    if (exactRes.status === 'fulfilled' && exactRes.value) pool.push(exactRes.value);
-    if (searchRes.status === 'fulfilled' && Array.isArray(searchRes.value)) {
-      pool.push(...searchRes.value);
+    const exactRes = getUrl ? await fetchJsonWithTimeout<LrclibRecord>(getUrl, 2800) : null;
+    if (exactRes && isStrictLyricRecordMatch(exactRes, cleanTitle, cleanArtist, officialDuration)) {
+      return exactRes;
     }
 
-    let best = pickBestSearchMatch(pool, cleanTitle, cleanArtist, officialDuration);
-    if (!best && cleanArtist) {
-      const broad = await fetchJsonWithTimeout<LrclibRecord[]>(
-        `https://lrclib.net/api/search?q=${encodeURIComponent(`${cleanTitle} ${cleanArtist}`.trim())}`,
-        2800
-      );
-      if (Array.isArray(broad)) {
-        best = pickBestSearchMatch(broad, cleanTitle, cleanArtist, officialDuration);
-      }
-    }
-    return best;
+    const searchParams = new URLSearchParams({ track_name: cleanTitle });
+    if (cleanArtist) searchParams.set('artist_name', cleanArtist);
+
+    const searchRes = await fetchJsonWithTimeout<LrclibRecord[]>(
+      `https://lrclib.net/api/search?${searchParams.toString()}`,
+      2800
+    );
+
+    const pool = Array.isArray(searchRes) ? searchRes : [];
+    return pickBestSearchMatch(pool, cleanTitle, cleanArtist, officialDuration);
   }
 
   async function handleLyricsSync(req: express.Request, res: express.Response): Promise<void> {

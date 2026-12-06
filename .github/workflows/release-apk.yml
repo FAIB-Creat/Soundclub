@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag versi rilis (contoh: v4.6.3)'
+        description: 'Tag versi rilis (contoh: v4.6.4)'
         required: true
-        default: 'v4.6.3'
+        default: 'v4.6.4'
 
 permissions:
   contents: write

@@ -18,8 +18,8 @@ import { TrackArtwork } from './TrackArtwork';
 interface LibraryViewProps {
   playlists: Playlist[];
   likedTracks: Track[];
-  isSignedIn: boolean;
   currentTrack: Track | null;
+
   isPlaying: boolean;
   isLoading: boolean;
   onCreatePlaylist: (name: string) => void;
@@ -97,7 +97,6 @@ function PlaylistCollage({ tracks, name }: { tracks: Playlist['tracks']; name: s
 export const LibraryView = memo(function LibraryView({
   playlists,
   likedTracks,
-  isSignedIn,
   currentTrack,
   isPlaying,
   isLoading,
@@ -384,12 +383,6 @@ export const LibraryView = memo(function LibraryView({
         <h1 className="text-[28px] sm:text-3xl font-bold tracking-tight text-[#F4F4F5]">
           Koleksi
         </h1>
-        {isSignedIn && (
-          <span className="inline-flex items-center gap-1.5 text-xs text-[#A1A1AA]">
-            <CloudCheck size={15} />
-            <span>Tersinkron</span>
-          </span>
-        )}
       </header>
 
       {/* Create New Playlist Button or Form */}

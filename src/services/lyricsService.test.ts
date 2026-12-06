@@ -9,6 +9,7 @@ import {
   filterMandarinLyricLines,
   filterMandarinPlainLyrics,
   hasCjkMetadata,
+  isStrictLyricRecordMatch,
   parseKrcLyrics,
   parseLrcLyrics,
   parseYrcLyrics,
@@ -494,6 +495,87 @@ test('stepKaraokeWordTracker never stalls at 50% on final syllable during sustai
   assert.equal(lastRes.wordProgresses[1], 1);
   assert.equal(lastRes.wordProgresses[2], 1);
   assert.equal(lastRes.isLastWordVocalHold, true);
+});
+
+test('isStrictLyricRecordMatch and pickBestSearchMatch reject wrong artist, wrong title, and >10s duration mismatch', () => {
+  const validRecord = {
+    trackName: 'Komang',
+    artistName: 'Raim Laode',
+    duration: 222,
+    syncedLyrics: '[00:10.00]Dari kejauhan tergambar cerita tentang kita',
+  };
+  assert.equal(isStrictLyricRecordMatch(validRecord, 'Komang', 'Raim Laode', 225), true);
+  assert.equal(isStrictLyricRecordMatch(validRecord, 'Komang', 'Raim Laode', 232), true);
+
+  // Wrong artist must be rejected even if title & duration match
+  assert.equal(
+    isStrictLyricRecordMatch(
+      {
+        trackName: 'Komang',
+        artistName: 'Cover Band Lain',
+        duration: 222,
+        syncedLyrics: '[00:10.00]Lirik salah artis',
+      },
+      'Komang',
+      'Raim Laode',
+      222
+    ),
+    false
+  );
+
+  // Wrong title must be rejected
+  assert.equal(
+    isStrictLyricRecordMatch(
+      {
+        trackName: 'Sialan',
+        artistName: 'Raim Laode',
+        duration: 222,
+        syncedLyrics: '[00:10.00]Lirik salah judul',
+      },
+      'Komang',
+      'Raim Laode',
+      222
+    ),
+    false
+  );
+
+  // Duration difference > 10s must be rejected
+  assert.equal(
+    isStrictLyricRecordMatch(
+      {
+        trackName: 'Komang',
+        artistName: 'Raim Laode',
+        duration: 250,
+        syncedLyrics: '[00:10.00]Versi remix durasi jauh berbeda',
+      },
+      'Komang',
+      'Raim Laode',
+      222
+    ),
+    false
+  );
+
+  // pickBestSearchMatch returns null when only mismatched records exist
+  const noMatch = pickBestSearchMatch(
+    [
+      {
+        trackName: 'Komang',
+        artistName: 'Penyanyi Salah',
+        duration: 222,
+        syncedLyrics: '[00:10.00]Salah artis',
+      },
+      {
+        trackName: 'Komang',
+        artistName: 'Raim Laode',
+        duration: 260,
+        syncedLyrics: '[00:10.00]Durasi terlalu jauh',
+      },
+    ],
+    'Komang',
+    'Raim Laode',
+    222
+  );
+  assert.equal(noMatch, null);
 });
 
 

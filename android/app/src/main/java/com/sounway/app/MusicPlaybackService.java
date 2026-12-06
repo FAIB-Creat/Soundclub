@@ -807,7 +807,7 @@ public class MusicPlaybackService extends Service {
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(5000);
             conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", "Soundway-Android/4.6.3");
+            conn.setRequestProperty("User-Agent", "Soundway-Android/4.6.4");
             if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
                 return null;
             }

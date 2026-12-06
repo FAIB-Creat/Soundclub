@@ -33,7 +33,6 @@ interface HomeViewProps {
   onPlayTrack: (track: Track, queue: Track[]) => void;
   onTogglePlay: () => void;
   onOpenEffects: () => void;
-  onOpenProfile: () => void;
   onOpenFullPlayer: () => void;
 }
 
@@ -59,7 +58,6 @@ export const HomeView = memo(function HomeView({
   onPlayTrack,
   onTogglePlay,
   onOpenEffects,
-  onOpenProfile,
   onOpenFullPlayer,
 }: HomeViewProps) {
   const activeMoodTracks =
@@ -101,14 +99,6 @@ export const HomeView = memo(function HomeView({
             className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[#D4D4D8] hover:text-white hover:bg-white/[0.06] active:scale-[0.94] active:opacity-75 transition-all duration-150"
           >
             <SlidersHorizontal size={20} strokeWidth={1.8} />
-          </button>
-          <button
-            type="button"
-            onClick={onOpenProfile}
-            aria-label="Profil dan Cadangan"
-            className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[#D4D4D8] hover:text-white hover:bg-white/[0.06] active:scale-[0.94] active:opacity-75 transition-all duration-150"
-          >
-            <User size={20} strokeWidth={1.8} />
           </button>
         </div>
       </header>

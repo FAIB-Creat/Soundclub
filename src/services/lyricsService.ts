@@ -841,6 +841,71 @@ function toLyricsResult(
   };
 }
 
+function normalizeLyricMatchTokens(raw: string): string[] {
+  const cleaned = stripBracketsAndFeat(raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return [];
+  const words = cleaned.split(' ').filter(Boolean);
+  const meaningful = words.filter((w) => w.length >= 2);
+  return meaningful.length > 0 ? meaningful : words;
+}
+
+function normalizeLyricPlain(raw: string): string {
+  return stripBracketsAndFeat(raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isStrictLyricRecordMatch(
+  record: LrclibRecord | null | undefined,
+  cleanTitle: string,
+  cleanArtist: string,
+  expectedDuration?: number
+): boolean {
+  if (!record) return false;
+  if (!record.syncedLyrics && !record.plainLyrics && !record.instrumental) return false;
+
+  const rTitle = normalizeLyricPlain(record.trackName || '');
+  const qTitle = normalizeLyricPlain(cleanTitle || '');
+  if (!rTitle || !qTitle) return false;
+
+  const titleKeywords = normalizeLyricMatchTokens(cleanTitle);
+  const titleMatch =
+    rTitle === qTitle ||
+    rTitle.includes(qTitle) ||
+    (qTitle.includes(rTitle) && rTitle.length >= 3) ||
+    (titleKeywords.length > 0 && titleKeywords.every((kw) => rTitle.includes(kw)));
+  if (!titleMatch) return false;
+
+  const rArtist = normalizeLyricPlain(record.artistName || '');
+  const qArtist = normalizeLyricPlain(cleanArtist || '');
+  if (qArtist) {
+    if (!rArtist) return false;
+    const artistKeywords = normalizeLyricMatchTokens(cleanArtist);
+    const artistMatch =
+      rArtist === qArtist ||
+      rArtist.includes(qArtist) ||
+      (qArtist.includes(rArtist) && rArtist.length >= 2) ||
+      (artistKeywords.length > 0 && artistKeywords.every((kw) => rArtist.includes(kw)));
+    if (!artistMatch) return false;
+  }
+
+  const hasExpectedDuration =
+    typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
+  if (hasExpectedDuration && typeof record.duration === 'number' && record.duration > 0) {
+    if (Math.abs(record.duration - (expectedDuration as number)) > 10) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function pickBestSearchMatch(
   records: LrclibRecord[],
   cleanTitle: string,
@@ -854,6 +919,7 @@ export function pickBestSearchMatch(
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
 
   const scored = records
+    .filter((r) => isStrictLyricRecordMatch(r, cleanTitle, cleanArtist, expectedDuration))
     .filter((r) => Boolean(r.syncedLyrics || r.plainLyrics))
     .map((r) => {
       const rTitle = (r.trackName || '').toLowerCase();
@@ -886,7 +952,7 @@ export function pickBestSearchMatch(
         score += 30;
       }
 
-      // 3. Strict Studio Duration Precision Match (Math.abs(item.duration - audioElement.duration) <= 2)
+      // 3. Strict Studio Duration Precision Match (<= 10s verified above, <= 2s strongly prioritized)
       let durationDiff = Number.POSITIVE_INFINITY;
       if (hasExpectedDuration && typeof r.duration === 'number' && r.duration > 0) {
         durationDiff = Math.abs(r.duration - (expectedDuration as number));
@@ -896,12 +962,8 @@ export function pickBestSearchMatch(
           score += r.syncedLyrics ? 105 - durationDiff * 6 : 55 - durationDiff * 4;
         } else if (durationDiff <= 5) {
           score += 44 - durationDiff * 2;
-        } else if (durationDiff <= 10) {
-          score += 18;
-        } else if (durationDiff <= 20) {
-          score += 2;
         } else {
-          score -= Math.min(95, durationDiff * 1.8);
+          score += 18;
         }
       }
 
@@ -1063,42 +1125,56 @@ async function fetchTrackLyricsInternal(
     }
   }
 
-  // 1. Parallel LRCLIB duration-aware lookup: /api/search?track_name=...&artist_name=... + /api/get
-  const searchParams = new URLSearchParams({ track_name: cleanTitle });
-  if (cleanArtist) searchParams.set('artist_name', cleanArtist);
-
+  // 1. Strict LRCLIB exact match (/api/get?artist_name=...&track_name=...) first,
+  //    then /api/search?track_name=...&artist_name=... validated strictly (title + artist + <=10s duration)
   const getUrl =
     cleanTitle && cleanArtist
-      ? `https://lrclib.net/api/get?track_name=${encodeURIComponent(
-          cleanTitle
-        )}&artist_name=${encodeURIComponent(cleanArtist)}${
+      ? `https://lrclib.net/api/get?artist_name=${encodeURIComponent(
+          cleanArtist
+        )}&track_name=${encodeURIComponent(cleanTitle)}${
           hasExpectedDuration ? `&duration=${Math.round(expectedDuration as number)}` : ''
         }`
       : '';
 
-  const [exactRes, structuredSearchRes] = await Promise.allSettled([
-    getUrl ? fetchJsonWithTimeout<LrclibRecord>(getUrl, 4500, undefined) : Promise.resolve(null),
-    fetchJsonWithTimeout<LrclibRecord[]>(
-      `https://lrclib.net/api/search?${searchParams.toString()}`,
-      4800,
-      undefined
-    ),
-  ]);
-
-  const candidates: LrclibRecord[] = [];
-  if (exactRes.status === 'fulfilled' && exactRes.value) {
-    candidates.push(exactRes.value);
+  const exactRes = getUrl ? await fetchJsonWithTimeout<LrclibRecord>(getUrl, 4500, undefined) : null;
+  if (exactRes && isStrictLyricRecordMatch(exactRes, cleanTitle, cleanArtist, expectedDuration)) {
+    const parsedExact = toLyricsResult(exactRes, title, artist);
+    if (parsedExact) {
+      const timeline = buildServerWordTimeline(
+        parsedExact.syncedLines,
+        parsedExact.matchedDuration || expectedDuration
+      );
+      const enriched = sanitizeLyricsResultForLanguage(
+        {
+          ...parsedExact,
+          syncedLines: timeline.syncedLines,
+          wordTimeline: timeline.wordTimeline,
+          wordLevelSource: timeline.hasEnhancedWords
+            ? 'enhanced_lrc'
+            : timeline.syncedLines.length > 0
+            ? 'line_sync'
+            : 'none',
+        },
+        title,
+        artist
+      );
+      setBoundedMap(lyricsCache, cacheKey, enriched, MAX_LYRICS_CACHE);
+      return enriched;
+    }
   }
-  if (structuredSearchRes.status === 'fulfilled' && Array.isArray(structuredSearchRes.value)) {
-    candidates.push(...structuredSearchRes.value);
-  }
 
-  const bestStructured = pickBestSearchMatch(
-    candidates,
-    cleanTitle,
-    cleanArtist,
-    expectedDuration
+  const searchParams = new URLSearchParams({ track_name: cleanTitle });
+  if (cleanArtist) searchParams.set('artist_name', cleanArtist);
+
+  const structuredList = await fetchJsonWithTimeout<LrclibRecord[]>(
+    `https://lrclib.net/api/search?${searchParams.toString()}`,
+    4800,
+    undefined
   );
+
+  const bestStructured = structuredList
+    ? pickBestSearchMatch(structuredList, cleanTitle, cleanArtist, expectedDuration)
+    : null;
   const parsedStructured = toLyricsResult(bestStructured, title, artist);
   if (parsedStructured) {
     const timeline = buildServerWordTimeline(
@@ -1121,41 +1197,6 @@ async function fetchTrackLyricsInternal(
     );
     setBoundedMap(lyricsCache, cacheKey, enriched, MAX_LYRICS_CACHE);
     return enriched;
-  }
-
-  // 2. Fallback broad search via LRCLIB /api/search?q=...
-  const searchQueries = [`${cleanTitle} ${cleanArtist}`.trim(), cleanTitle].filter(Boolean);
-
-  for (const q of searchQueries) {
-    const list = await fetchJsonWithTimeout<LrclibRecord[]>(
-      `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`,
-      5000,
-      undefined
-    );
-    const best = list ? pickBestSearchMatch(list, cleanTitle, cleanArtist, expectedDuration) : null;
-    const parsed = toLyricsResult(best, title, artist);
-    if (parsed) {
-      const timeline = buildServerWordTimeline(
-        parsed.syncedLines,
-        parsed.matchedDuration || expectedDuration
-      );
-      const enriched = sanitizeLyricsResultForLanguage(
-        {
-          ...parsed,
-          syncedLines: timeline.syncedLines,
-          wordTimeline: timeline.wordTimeline,
-          wordLevelSource: timeline.hasEnhancedWords
-            ? 'enhanced_lrc'
-            : timeline.syncedLines.length > 0
-            ? 'line_sync'
-            : 'none',
-        },
-        title,
-        artist
-      );
-      setBoundedMap(lyricsCache, cacheKey, enriched, MAX_LYRICS_CACHE);
-      return enriched;
-    }
   }
 
   const empty: LyricsResult = { syncedLines: [], plainLyrics: '', wordTimeline: [], wordLevelSource: 'none' };
@@ -1695,5 +1736,45 @@ export function computeSmartIntroTarget(
     return null;
   }
   return target;
+}
+
+const INDONESIAN_STOPWORDS = new Set([
+  'yang', 'dan', 'di', 'dari', 'ini', 'itu', 'untuk', 'dengan', 'tidak', 'aku', 'kamu', 'dia', 'kita', 'mereka',
+  'ada', 'ke', 'pada', 'adalah', 'sebagai', 'oleh', 'karena', 'bisa', 'tak', 'ku', 'mu', 'nya', 'cinta', 'hati',
+  'hidup', 'mati', 'satu', 'semua', 'sudah', 'belum', 'ingin', 'mau', 'saja', 'juga', 'kalau', 'bila', 'saat',
+  'ketika', 'seperti', 'tersebut', 'lagi', 'tapi', 'namun', 'hanya', 'pun', 'terlalu', 'selalu', 'pernah', 'selamanya',
+  'rindu', 'sayang', 'senyum', 'malam', 'pagi', 'hari', 'bulan', 'bintang', 'bumi', 'langit', 'air', 'api', 'angin'
+]);
+
+export function isIndonesianLyricsOrTrack(
+  lines: string[] | SyncedLyricLine[],
+  title?: string,
+  artist?: string,
+  detectedSourceLang?: string
+): boolean {
+  if (detectedSourceLang === 'id' || detectedSourceLang === 'ms') return true;
+  const combinedMeta = `${title || ''} ${artist || ''}`.toLowerCase();
+  if (/\b(indonesia|indo|dangdut|koplo|melayu)\b/i.test(combinedMeta)) return true;
+
+  const textTokens: string[] = [];
+  const lineArray = Array.isArray(lines) ? lines : [];
+  for (const item of lineArray) {
+    const rawText = typeof item === 'string' ? item : item.text;
+    if (!rawText) continue;
+    const words = rawText.toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
+    for (const w of words) {
+      textTokens.push(w);
+    }
+  }
+
+  if (textTokens.length === 0) return false;
+  let indoMatches = 0;
+  for (const t of textTokens) {
+    if (INDONESIAN_STOPWORDS.has(t)) {
+      indoMatches++;
+    }
+  }
+  const ratio = indoMatches / textTokens.length;
+  return (indoMatches >= 3 && ratio >= 0.12) || indoMatches >= 5;
 }
 

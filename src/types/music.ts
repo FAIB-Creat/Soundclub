@@ -35,8 +35,7 @@ export interface Track {
   pipedVideoId?: string;
   candidateVideoIds?: string[];
   listeners?: number;
-  previewUrl?: string;
-  isPreviewFallback?: boolean;
+
 }
 
 export interface PlaylistTrackItem {

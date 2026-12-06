@@ -7,7 +7,6 @@ import {
   Heart,
   Languages,
   Loader2,
-  Lock,
   Mic2,
   Moon,
   Pause,
@@ -28,6 +27,7 @@ import {
   fetchTrackLyrics,
   getCachedLyrics,
   getCachedTranslation,
+  isIndonesianLyricsOrTrack,
   resolveLineWordSchedules,
   translateLyricsToIndonesian,
   type LyricsResult,
@@ -1377,11 +1377,16 @@ export const FullPlayer = memo(function FullPlayer({
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: '100%' }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: '100%' }}
-      transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
-      className="fixed inset-0 z-50 bg-[#0A0A0C] flex flex-col overflow-y-auto touch-pan-y overscroll-y-contain"
+      initial={{ transform: 'translate3d(0, 100%, 0)' }}
+      animate={{ transform: 'translate3d(0, 0, 0)' }}
+      exit={{ transform: 'translate3d(0, 100%, 0)' }}
+      transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+      style={{
+        willChange: 'transform',
+        backfaceVisibility: 'hidden',
+        WebkitBackfaceVisibility: 'hidden',
+      }}
+      className="fixed inset-0 z-50 bg-[#121215]/95 flex flex-col overflow-y-auto touch-pan-y overscroll-y-contain"
       role="dialog"
       aria-label="Pemutar Lagu Penuh"
     >
@@ -1462,47 +1467,42 @@ export const FullPlayer = memo(function FullPlayer({
           </div>
         </div>
 
-        {/* Cover Art + Aurora Wave OR Frosted Glass Interactive Lyrics Panel */}
-        <div className="shrink-0 flex flex-col items-center w-full">
-          <AnimatePresence mode="wait">
-            {lyricsOpen ? (
-              <motion.div
-                key="lyrics-panel"
-                initial={{ opacity: 0, scale: 0.96 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.96 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-                onAnimationComplete={() => {
-                  if (lyricsOpen && !lyricsLoading && activeLyricIndex >= 0) {
-                    scrollToActiveLyric('auto');
-                    needsInstantJumpRef.current = false;
-                  }
-                }}
-                className="w-full h-[346px] sm:h-[388px] rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-[0_24px_60px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden"
-              >
+        {/* Cover Art + Aurora Wave & Lyrics Panel rendered simultaneously (opacity + visibility 200ms, zero black flash) */}
+        <div className="shrink-0 relative w-full h-[356px] sm:h-[398px] flex items-center justify-center">
+          <div
+            aria-hidden={!lyricsOpen}
+            style={{
+              opacity: lyricsOpen ? 1 : 0,
+              visibility: lyricsOpen ? 'visible' : 'hidden',
+              pointerEvents: lyricsOpen ? 'auto' : 'none',
+            }}
+            className="absolute inset-0 w-full h-full rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-[0_24px_60px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden transition-[opacity,visibility] duration-200 ease-out"
+          >
                 <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-2.5 border-b border-white/10 shrink-0">
                   <span className="text-xs font-semibold tracking-wide text-white/95 truncate">
                     Lirik Lagu
                   </span>
 
-                  <button
-                    type="button"
-                    onClick={() => setTranslateIdEnabled((prev) => !prev)}
-                    aria-pressed={translateIdEnabled}
-                    aria-label="Aktifkan atau matikan terjemahan lirik Bahasa Indonesia"
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] sm:text-xs font-medium transition-all shrink-0 active:scale-95 h-7 ${
-                      translateIdEnabled
-                        ? 'bg-white text-black shadow-sm'
-                        : 'bg-white/10 text-white/85 hover:bg-white/18 border border-white/12'
-                    }`}
-                  >
-                    {translationLoading ? (
-                      <Loader2 size={12} className="animate-spin" />
-                    ) : (
-                      <Languages size={12} />
-                    )}
-                    <span className="whitespace-nowrap">Terjemahan ID</span>
-                  </button>
+                  {(!lyricsLoading && lyricSourceLines.length > 0 && !isIndonesianLyricsOrTrack(lyricSourceLines, track.title, track.artist, translationData?.sourceLang)) && (
+                    <button
+                      type="button"
+                      onClick={() => setTranslateIdEnabled((prev) => !prev)}
+                      aria-pressed={translateIdEnabled}
+                      aria-label="Aktifkan atau matikan terjemahan lirik Bahasa Indonesia"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] sm:text-xs font-medium transition-all shrink-0 active:scale-95 h-7 ${
+                        translateIdEnabled
+                          ? 'bg-white text-black shadow-sm'
+                          : 'bg-white/10 text-white/85 hover:bg-white/18 border border-white/12'
+                      }`}
+                    >
+                      {translationLoading ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Languages size={12} />
+                      )}
+                      <span className="whitespace-nowrap">Terjemahan ID</span>
+                    </button>
+                  )}
                 </div>
 
                 <div
@@ -1722,7 +1722,7 @@ export const FullPlayer = memo(function FullPlayer({
                           <p className="text-sm font-medium text-white/75">
                             {lyricsData?.instrumental
                               ? 'Track instrumental tanpa lirik'
-                              : 'Lirik belum tersedia untuk lagu ini'}
+                              : 'Lirik belum tersedia'}
                           </p>
                           <p className="text-xs text-white/45">
                             Ketuk ikon mikrofon di atas untuk kembali ke sampul album
@@ -1732,15 +1732,16 @@ export const FullPlayer = memo(function FullPlayer({
                     </AnimatePresence>
                   )}
                 </div>
-              </motion.div>
-            ) : (
-              <motion.div
-                key="cover-aurora"
-                initial={{ opacity: 0, scale: 0.96 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.96 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-                className="w-full space-y-2 flex flex-col items-center"
+              </div>
+
+              <div
+                aria-hidden={lyricsOpen}
+                style={{
+                  opacity: lyricsOpen ? 0 : 1,
+                  visibility: lyricsOpen ? 'hidden' : 'visible',
+                  pointerEvents: lyricsOpen ? 'none' : 'auto',
+                }}
+                className="w-full h-full space-y-2 flex flex-col items-center justify-center transition-[opacity,visibility] duration-200 ease-out"
               >
                 <div
                   onMouseMove={handleMouseMove}
@@ -1800,61 +1801,35 @@ export const FullPlayer = memo(function FullPlayer({
                   glowColor={glowColor}
                   onBassBeat={setCoverScale}
                 />
-              </motion.div>
-            )}
-          </AnimatePresence>
+              </div>
         </div>
 
-        {/* Title, Artist, Manual Permanent 8D Toggle, Like & Progress Scrubber */}
+        {/* Title, Artist, Active TWS 8D Toggle, Like & Progress Scrubber */}
         <div className="space-y-3 shrink-0">
           <div className="flex items-center justify-between gap-3">
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={track.id}
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-                className="min-w-0 flex-1"
-              >
-                <h2 className="text-xl sm:text-2xl font-bold text-[#F4F4F5] truncate">
-                  {track.title}
-                </h2>
-                <p className="text-sm text-[#A1A1AA] truncate mt-0.5">{track.artist}</p>
-              </motion.div>
-            </AnimatePresence>
+            <div className="min-w-0 flex-1">
+              <h2 className="text-xl sm:text-2xl font-bold text-[#F4F4F5] truncate">
+                {track.title}
+              </h2>
+              <p className="text-sm text-[#A1A1AA] truncate mt-0.5">{track.artist}</p>
+            </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={onToggleEightD}
-                aria-pressed={deviceStatus.twsConnected && deviceStatus.eightDActive}
-                aria-label={
-                  !deviceStatus.twsConnected
-                    ? '8D Audio terkunci, hubungkan TWS atau headset terlebih dahulu'
-                    : deviceStatus.eightDActive
-                    ? 'Matikan 8D Audio'
-                    : 'Nyalakan 8D Audio'
-                }
-                className={`min-h-[40px] px-3 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold border transition-all active:scale-95 ${
-                  !deviceStatus.twsConnected
-                    ? 'opacity-50 bg-white/6 text-[#A1A1AA] border-white/10 hover:bg-white/10'
-                    : deviceStatus.eightDActive
-                    ? 'bg-white text-black border-white shadow-[0_0_18px_rgba(255,255,255,0.3)]'
-                    : 'bg-white/10 text-[#F4F4F5] border-white/15 hover:bg-white/16'
-                }`}
-              >
-                {!deviceStatus.twsConnected ? (
-                  <>
-                    <Lock size={12} aria-hidden="true" />
-                    <span className="whitespace-nowrap">8D · Pakai TWS</span>
-                  </>
-                ) : (
-                  <>
-                    <Headphones size={14} aria-hidden="true" />
-                    <span className="whitespace-nowrap">8D Audio</span>
-                  </>
-                )}
-              </button>
+              {deviceStatus.twsConnected && (
+                <button
+                  type="button"
+                  onClick={onToggleEightD}
+                  aria-pressed={deviceStatus.eightDActive}
+                  aria-label={deviceStatus.eightDActive ? 'Matikan 8D Audio' : 'Nyalakan 8D Audio'}
+                  className={`min-h-[40px] px-3 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold border transition-all active:scale-95 ${
+                    deviceStatus.eightDActive
+                      ? 'bg-white text-black border-white shadow-[0_0_18px_rgba(255,255,255,0.3)]'
+                      : 'bg-white/10 text-[#F4F4F5] border-white/15 hover:bg-white/16'
+                  }`}
+                >
+                  <Headphones size={14} aria-hidden="true" />
+                  <span className="whitespace-nowrap">8D Audio</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onToggleLike(track)}

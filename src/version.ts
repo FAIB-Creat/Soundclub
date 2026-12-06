@@ -1,4 +1,4 @@
-export const APP_VERSION = "4.6.3";
+export const APP_VERSION = "4.6.4";
 
 export interface ChangelogEntry {
   version: string;
@@ -8,6 +8,17 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "4.6.4",
+    date: "Desember 2026",
+    title: "Audio Full-Track Instan, Lirik Presisi & Pemutar Tanpa Kedipan",
+    notes: [
+      "Resolusi stream paralel 3 mirror sekaligus berbatas waktu ketat 2 detik dengan pre-fetch otomatis 3 lagu Beranda dan 2 lagu antrean berikutnya.",
+      "Pencocokan lirik tersinkronisasi yang lebih akurat berdasarkan judul, artis, dan toleransi durasi maksimal 10 detik agar lirik tidak tertukar.",
+      "Layanan pemutaran latar belakang Android dengan kontrol notifikasi aktif dan ketahanan layar terkunci.",
+      "Transisi pemutar penuh dan pergantian sampul ke panel lirik yang mulus tanpa kedipan serta tampilan kontrol audio yang lebih bersih."
+    ]
+  },
   {
     version: "4.6.3",
     date: "Desember 2026",

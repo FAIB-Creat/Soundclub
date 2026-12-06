@@ -68,7 +68,7 @@ const INVIDIOUS_INSTANCES = [
   'https://yewtu.be',
 ];
 
-const PARALLEL_RACE_TIMEOUT_MS = 2500;
+const PARALLEL_RACE_TIMEOUT_MS = 2000;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 
@@ -251,7 +251,7 @@ export function deduplicateBestStudioByTitle(rankedTracks: Track[]): Track[] {
     .map((c) => c.best);
 }
 
-const RACE_TIMEOUT_MS = 2500;
+const RACE_TIMEOUT_MS = 2000;
 interface InFlightTrackResolution {
   promise: Promise<Track>;
   controller: AbortController;
@@ -3648,36 +3648,6 @@ async function resolveOfficialStudioDurationClient(track: Track): Promise<number
   return 0;
 }
 
-async function fetchItunesPreviewFallbackUrl(
-  track: Track,
-  signal?: AbortSignal
-): Promise<string | null> {
-  if (track.previewUrl && /^https?:\/\//i.test(track.previewUrl)) {
-    return track.previewUrl;
-  }
-  const term = `${track.title} ${track.artist}`.trim();
-  if (!term) return null;
-
-  try {
-    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=1`;
-    const res = await fetchJsonWithTimeout<{ results?: Record<string, unknown>[] }>(
-      url,
-      PARALLEL_RACE_TIMEOUT_MS,
-      signal
-    );
-    if (!res.ok || !res.data) return null;
-    const rawItems = Array.isArray(res.data.results) ? res.data.results : [];
-    const firstValid = rawItems.find(
-      (item) => typeof item.previewUrl === 'string' && /^https?:\/\//i.test(item.previewUrl.trim())
-    );
-    if (firstValid && typeof firstValid.previewUrl === 'string') {
-      return firstValid.previewUrl.trim();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
 
 async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise<Track> {
   if (signal?.aborted) {
@@ -3940,23 +3910,23 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
 
     const jioSaavnClientPromise = resolveJioSaavnStreamClient();
 
-    // Tier 1: parallel 2.5s tight match on Topic / Official Audio raced against JioSaavn full-track .mp4
-    const tierIds =
-      collectedVideoIds.length > 0
-        ? [...collectedVideoIds]
-        : await runClientSearchTier([studioQueries[0] || query, studioQueries[1] || ''], 1.5);
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    // Tier 1: parallel 2.0s tight match on Piped/Invidious search+stream raced directly against JioSaavn full-track .mp4
+    let tierIds: string[] = collectedVideoIds.length > 0 ? [...collectedVideoIds] : [];
+    const tier1PipedTask = (async (): Promise<{ urls: string[]; duration: number }> => {
+      if (tierIds.length === 0) {
+        tierIds = await runClientSearchTier([studioQueries[0] || query, studioQueries[1] || ''], 1.5);
+      }
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (tierIds.length === 0) throw new Error('No tier1 video candidates');
+      const res = await verifyClientCandidateStreams(tierIds, 1.5);
+      if (!res || res.urls.length === 0) throw new Error('No tier1 Piped/Invidious stream');
+      return res;
+    })();
+
     let chosenMeta: { urls: string[]; duration: number } | null = null;
     try {
       chosenMeta = await Promise.any([
-        ...(tierIds.length > 0
-          ? [
-              verifyClientCandidateStreams(tierIds, 1.5).then((res) => {
-                if (!res || res.urls.length === 0) throw new Error('No tier1 Piped/Invidious stream');
-                return res;
-              }),
-            ]
-          : []),
+        tier1PipedTask,
         jioSaavnClientPromise.then((res) => {
           if (!res || res.urls.length === 0) throw new Error('No JioSaavn stream');
           return res;
@@ -3966,7 +3936,9 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       chosenMeta = null;
     }
 
-    // Tier 2: fallback parallel search only if Tier 1 + JioSaavn yielded no results and wasn't aborted
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    // Tier 2: fallback parallel search only if Tier 1 + JioSaavn all failed after 2s and wasn't aborted
     if (!chosenMeta && !signal?.aborted) {
       const tier2Ids = await runClientSearchTier(
         [studioQueries[2] || studioQueries[0] || '', studioQueries[3] || ''],
@@ -4022,25 +3994,10 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       fallbackUrls: entry.fallbackUrls,
       candidateVideoIds: collectedVideoIds,
       duration: finalDuration,
-      isPreviewFallback: false,
       ...(finalOfficialDuration ? { officialDuration: finalOfficialDuration } : {}),
     };
   }
 
-  // 3. Instant high-quality iTunes Search previewUrl fallback when all primary stream mirrors fail or timeout
-  const previewFallback = await fetchItunesPreviewFallbackUrl(track, signal);
-  if (previewFallback) {
-    return {
-      ...track,
-      streamUrl: previewFallback,
-      fallbackUrls: [],
-      candidateVideoIds: collectedVideoIds,
-      previewUrl: previewFallback,
-      isPreviewFallback: true,
-      duration: finalDuration,
-      ...(finalOfficialDuration ? { officialDuration: finalOfficialDuration } : {}),
-    };
-  }
 
   if (collectedVideoIds.length > 0) {
     return {
@@ -4134,7 +4091,7 @@ export async function resolveFreshBackupStreams(
         resolvedDuration = winner.meta.duration;
       }
     } catch {
-      // fall through immediately to iTunes previewUrl rescue
+      // ignore backup resolution errors
     } finally {
       clearTimeout(timer);
       backupCtrl.abort();
@@ -4142,15 +4099,6 @@ export async function resolveFreshBackupStreams(
   }
 
   if (collectedUrls.length === 0) {
-    const previewFallback = await fetchItunesPreviewFallbackUrl(track);
-    if (previewFallback) {
-      return {
-        urls: [previewFallback],
-        videoIds: candidateVideoIds,
-        duration: 30,
-        isPreviewFallback: true,
-      };
-    }
     return null;
   }
 
@@ -4271,16 +4219,16 @@ let prefetchJobSeq = 0;
 
 export function prefetchTracksInBackground(tracks: Track[]): void {
   const jobSeq = ++prefetchJobSeq;
-  const targets = tracks.filter((t) => !hasCachedStream(t)).slice(0, 4);
+  const targets = tracks.filter((t) => !hasCachedStream(t)).slice(0, 5);
   if (targets.length === 0) return;
 
-  // Smart Pre-fetch: resolve the next 2 queue tracks in parallel immediately, then warm remaining targets
+  // Smart Pre-fetch: resolve up to 3 top/upcoming tracks in parallel immediately, then warm remaining targets
   void (async () => {
-    const immediateTwo = targets.slice(0, 2);
-    const remaining = targets.slice(2);
-    if (immediateTwo.length > 0 && jobSeq === prefetchJobSeq) {
+    const immediateBatch = targets.slice(0, 3);
+    const remaining = targets.slice(3);
+    if (immediateBatch.length > 0 && jobSeq === prefetchJobSeq) {
       await Promise.allSettled(
-        immediateTwo.map((t) => resolveTrackPlayable(t).catch(() => {}))
+        immediateBatch.map((t) => resolveTrackPlayable(t).catch(() => {}))
       );
     }
     const queue = [...remaining];

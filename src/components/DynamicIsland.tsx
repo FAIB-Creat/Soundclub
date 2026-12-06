@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronUp, Disc3, Headphones, Lock, Pause, Play, SkipForward } from 'lucide-react';
+import { ChevronUp, Disc3, Headphones, Pause, Play, SkipForward } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
 import {
   createInitialAutoSyncAnchorState,
@@ -785,7 +785,7 @@ export const DynamicIsland = memo(function DynamicIsland({
         >
           {!expanded ? (
             isCompact ? (
-              /* Auto-shrunk centered compact pill after 4s idle */
+              /* Auto-shrunk centered compact pill after 4s idle - title remains locked alongside artwork */
               <div
                 role="button"
                 tabIndex={0}
@@ -797,29 +797,40 @@ export const DynamicIsland = memo(function DynamicIsland({
                     setExpanded(true);
                   }
                 }}
-                className="flex items-center justify-center gap-2 min-h-[22px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
+                className="flex items-center justify-center gap-2 min-h-[22px] max-w-full min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
               >
-                {currentTrack ? (
-                  <span
-                    className="w-5 h-5 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
-                    style={{
-                      animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
-                    }}
-                  >
-                    <TrackArtwork
-                      src={currentTrack.artworkUrl}
-                      alt={currentTrack.title}
-                      className="w-full h-full"
-                      iconSize={11}
-                    />
-                  </span>
-                ) : (
-                  <Disc3 size={14} className="text-[#A1A1AA] shrink-0" aria-hidden="true" />
-                )}
+                <span
+                  className="w-5 h-5 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
+                  style={{
+                    animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
+                  }}
+                >
+                  <TrackArtwork
+                    src={currentTrack.artworkUrl}
+                    alt={currentTrack.title}
+                    className="w-full h-full"
+                    iconSize={11}
+                  />
+                </span>
 
-                {!currentTrack ? (
-                  <span className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap">
-                    Soundway
+                <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[140px]">
+                  {currentTrack.title}
+                </p>
+
+                {isLoading ? (
+                  <span className="flex items-center gap-1 pr-0.5 shrink-0" aria-hidden="true">
+                    <span
+                      className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                      style={{ animationDelay: '0ms' }}
+                    />
+                    <span
+                      className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                      style={{ animationDelay: '150ms' }}
+                    />
+                    <span
+                      className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                      style={{ animationDelay: '300ms' }}
+                    />
                   </span>
                 ) : (
                   <FluidSpectrumWaveform
@@ -832,7 +843,7 @@ export const DynamicIsland = memo(function DynamicIsland({
                 )}
               </div>
             ) : (
-              /* Centered Compact Pill with optional live lyric preview */
+              /* Centered Compact Pill with locked track.title & optional live lyric preview */
               <div
                 role="button"
                 tabIndex={0}
@@ -850,81 +861,68 @@ export const DynamicIsland = memo(function DynamicIsland({
                     <ChevronUp size={14} className="shrink-0" aria-hidden="true" />
                     <span>Lepas untuk sembunyikan</span>
                   </span>
-                ) : twsBannerActive ? (
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#F4F4F5] whitespace-nowrap truncate max-w-[260px]">
-                    <Headphones size={13} className="shrink-0" aria-hidden="true" />
-                    <span className="truncate">
-                      {deviceStatus.deviceLabel}
-                      {deviceStatus.eightDActive ? ' · 8D Ready' : ' Terhubung · 8D Ready'}
-                    </span>
-                  </span>
                 ) : (
-                  <AnimatePresence mode="wait" initial={false}>
-                    <motion.div
-                      key={currentTrack?.id || 'idle_pill'}
-                      initial={{ opacity: 0, y: 3 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -3 }}
-                      transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-                      className="flex items-center justify-center gap-2.5 min-w-0 flex-1"
+                  <div className="flex items-center justify-center gap-2.5 min-w-0 flex-1">
+                    <span
+                      className="w-5 h-5 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
+                      style={{
+                        animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
+                      }}
                     >
-                      {currentTrack ? (
-                        <span
-                          className="w-5 h-5 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
-                          style={{
-                            animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
-                          }}
-                        >
-                          <TrackArtwork
-                            src={currentTrack.artworkUrl}
-                            alt={currentTrack.title}
-                            className="w-full h-full"
-                            iconSize={11}
-                          />
-                        </span>
-                      ) : (
-                        <Disc3 size={15} className="text-[#A1A1AA] shrink-0" aria-hidden="true" />
-                      )}
+                      <TrackArtwork
+                        src={currentTrack.artworkUrl}
+                        alt={currentTrack.title}
+                        className="w-full h-full"
+                        iconSize={11}
+                      />
+                    </span>
 
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[180px] sm:max-w-[220px]">
-                          {currentTrack ? currentTrack.title : 'Soundway'}
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[140px]">
+                        {currentTrack.title}
+                      </p>
+                      {twsBannerActive ? (
+                        <p className="text-[11px] text-[#D4D4D8] truncate max-w-[180px] leading-tight mt-0.5 flex items-center gap-1">
+                          <Headphones size={10} className="shrink-0" aria-hidden="true" />
+                          <span className="truncate">
+                            {deviceStatus.deviceLabel}
+                            {deviceStatus.eightDActive ? ' · 8D Ready' : ' Terhubung'}
+                          </span>
                         </p>
-                        {hasLiveLyricPreview && (
+                      ) : (
+                        hasLiveLyricPreview && (
                           <p className="text-[11px] text-[#D4D4D8] truncate max-w-[215px] sm:max-w-[245px] leading-tight mt-0.5">
                             {cleanFallbackLyric}
                           </p>
-                        )}
-                      </div>
-
-                      {isLoading ? (
-                        <span className="flex items-center gap-1 pr-0.5 shrink-0" aria-hidden="true">
-                          <span
-                            className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                            style={{ animationDelay: '0ms' }}
-                          />
-                          <span
-                            className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                            style={{ animationDelay: '150ms' }}
-                          />
-                          <span
-                            className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                            style={{ animationDelay: '300ms' }}
-                          />
-                        </span>
-                      ) : (
-                        currentTrack && (
-                          <FluidSpectrumWaveform
-                            isPlaying={isPlaying}
-                            isLoading={isLoading}
-                            effect={effect}
-                            glowColor={glowColor}
-                            barCount={5}
-                          />
                         )
                       )}
-                    </motion.div>
-                  </AnimatePresence>
+                    </div>
+
+                    {isLoading ? (
+                      <span className="flex items-center gap-1 pr-0.5 shrink-0" aria-hidden="true">
+                        <span
+                          className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                          style={{ animationDelay: '0ms' }}
+                        />
+                        <span
+                          className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                          style={{ animationDelay: '150ms' }}
+                        />
+                        <span
+                          className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                          style={{ animationDelay: '300ms' }}
+                        />
+                      </span>
+                    ) : (
+                      <FluidSpectrumWaveform
+                        isPlaying={isPlaying}
+                        isLoading={isLoading}
+                        effect={effect}
+                        glowColor={glowColor}
+                        barCount={5}
+                      />
+                    )}
+                  </div>
                 )}
               </div>
             )
@@ -999,39 +997,24 @@ export const DynamicIsland = memo(function DynamicIsland({
                   <span className="text-[11px] font-medium text-[#E4E4E7] truncate">
                     {activeDeviceSummary}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resetExpandedAutoCollapseTimer();
-                      onToggleEightD();
-                    }}
-                    aria-pressed={deviceStatus.twsConnected && deviceStatus.eightDActive}
-                    aria-label={
-                      !deviceStatus.twsConnected
-                        ? '8D Audio terkunci, hubungkan TWS atau headset terlebih dahulu'
-                        : deviceStatus.eightDActive
-                        ? 'Matikan 8D Audio'
-                        : 'Nyalakan 8D Audio'
-                    }
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold transition-all shrink-0 inline-flex items-center gap-1 ${
-                      !deviceStatus.twsConnected
-                        ? 'opacity-50 bg-white/10 text-[#A1A1AA]'
-                        : deviceStatus.eightDActive
-                        ? 'bg-[#F4F4F5] text-[#0A0A0C]'
-                        : 'bg-white/10 text-[#D4D4D8] hover:bg-white/15'
-                    }`}
-                  >
-                    {!deviceStatus.twsConnected ? (
-                      <>
-                        <Lock size={9} aria-hidden="true" />
-                        <span>8D · Pakai TWS</span>
-                      </>
-                    ) : deviceStatus.eightDActive ? (
-                      '8D ON'
-                    ) : (
-                      '8D Ready'
-                    )}
-                  </button>
+                  {deviceStatus.twsConnected && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetExpandedAutoCollapseTimer();
+                        onToggleEightD();
+                      }}
+                      aria-pressed={deviceStatus.eightDActive}
+                      aria-label={deviceStatus.eightDActive ? 'Matikan 8D Audio' : 'Nyalakan 8D Audio'}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold transition-all shrink-0 inline-flex items-center gap-1 ${
+                        deviceStatus.eightDActive
+                          ? 'bg-[#F4F4F5] text-[#0A0A0C]'
+                          : 'bg-white/10 text-[#D4D4D8] hover:bg-white/15'
+                      }`}
+                    >
+                      {deviceStatus.eightDActive ? '8D ON' : '8D Ready'}
+                    </button>
+                  )}
                 </div>
 
                 {currentTrack && (

@@ -12,7 +12,7 @@ interface SoundwayCapacitorConfig {
 const config: SoundwayCapacitorConfig = {
   appId: 'com.sounway.app',
   appName: 'Soundway',
-  version: '4.6.3',
+  version: '4.6.4',
   webDir: 'dist',
   bundledWebRuntime: false,
   server: {

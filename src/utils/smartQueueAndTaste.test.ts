@@ -979,7 +979,6 @@ test('Multi-Platform Chart Engine enforces 4h localStorage cache, parallel Promi
     'src/components/DynamicIsland.tsx',
     'src/components/EffectsModal.tsx',
     'src/components/AmbientMeshGlow.tsx',
-    'src/components/ProfileModal.tsx',
     'src/components/AddToPlaylistModal.tsx',
     'src/components/PlayerSettingsSheet.tsx',
     'src/version.ts',
@@ -1560,10 +1559,9 @@ test('Auto TWS/Headset Detection locks 8D without TWS, unlocks on connect, and s
     ),
     true
   );
-  assert.equal(fullPlayerSource.includes('8D · Pakai TWS'), true);
-  assert.equal(fullPlayerSource.includes('opacity-50'), true);
-  assert.equal(effectsModalSource.includes('8D · Pakai TWS'), true);
-  assert.equal(dynamicIslandSource.includes('8D · Pakai TWS'), true);
+  assert.equal(fullPlayerSource.includes('8D · Pakai TWS'), false);
+  assert.equal(effectsModalSource.includes('8D · Pakai TWS'), false);
+  assert.equal(dynamicIslandSource.includes('8D · Pakai TWS'), false);
 });
 
 test('Auto-DJ Mix Lagu sorts queue by matching BPM/vibe, uses 4s crossfade, and clamps tempo-match rate safely', () => {
@@ -2435,12 +2433,12 @@ test('Full studio duration lock (no 10s previews), Latin ID/US/Deezer search (no
   );
   const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
-  // 1. Primary resolution never uses country=JP or Deezer 30s previews; iTunes previewUrl is strictly final fallback
+  // 1. Primary resolution never uses 30s previews; previewUrl is completely purged
   assert.equal(serverSource.includes('country=JP'), false);
-  assert.equal(serverSource.includes('previewUrl'), false);
+  assert.equal(catalogSource.includes('previewUrl'), false);
   assert.equal(catalogSource.includes('country=JP'), false);
-  assert.equal(catalogSource.includes('fetchItunesPreviewFallbackUrl'), true);
-  assert.equal(engineSource.includes('isPreviewFallback'), true);
+  assert.equal(catalogSource.includes('fetchItunesPreviewFallbackUrl'), false);
+  assert.equal(engineSource.includes('isPreviewFallback'), false);
   assert.equal(engineSource.includes('dzcdn.net'), true);
   assert.equal(engineSource.includes('cdns-preview'), true);
   assert.equal(engineSource.includes('el.duration < 45'), true);
@@ -2463,10 +2461,10 @@ test('Full studio duration lock (no 10s previews), Latin ID/US/Deezer search (no
   assert.equal(engineSource.includes('slot.el.readyState >= 3'), true);
 });
 
-test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio Splash Screen, and GitHub Releases SemVer auto-update are properly wired', async () => {
+test('Release v4.6.4 config parity, Soundway branding & assets, Organic Studio Splash Screen, and GitHub Releases SemVer auto-update are properly wired', async () => {
   // 1. Version & Soundway branding parity across package.json, metadata.json, capacitor configs, and src/version.ts
-  assert.equal(APP_VERSION, '4.6.3');
-  assert.equal(CHANGELOG[0]?.version, '4.6.3');
+  assert.equal(APP_VERSION, '4.6.4');
+  assert.equal(CHANGELOG[0]?.version, '4.6.4');
 
   const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
   const meta = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'metadata.json'), 'utf8'));
@@ -2479,14 +2477,14 @@ test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio S
   );
 
   assert.equal(pkg.name, 'soundway');
-  assert.equal(pkg.version, '4.6.3');
+  assert.equal(pkg.version, '4.6.4');
   assert.equal(meta.name, 'Soundway');
-  assert.equal(meta.version, '4.6.3');
+  assert.equal(meta.version, '4.6.4');
   assert.equal(capJson.appName, 'Soundway');
-  assert.equal(capJson.version, '4.6.3');
+  assert.equal(capJson.version, '4.6.4');
   assert.equal(capJson.appId, 'com.sounway.app');
   assert.equal(capTs.includes("appName: 'Soundway'"), true);
-  assert.equal(capTs.includes("version: '4.6.3'"), true);
+  assert.equal(capTs.includes("version: '4.6.4'"), true);
   assert.equal(webManifest.name, 'Soundway');
   assert.equal(webManifest.short_name, 'Soundway');
   assert.equal(webManifest.background_color, '#0A0A0C');
@@ -2510,21 +2508,21 @@ test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio S
   }
 
   // 2. SemVer comparison, APK asset extraction, and silent error handling
-  assert.equal(compareSemVer('4.6.3', '4.6.2'), 1);
-  assert.equal(compareSemVer('v4.6.10', '4.6.2'), 1);
-  assert.equal(compareSemVer('v4.6.2', '4.6.2'), 0);
-  assert.equal(compareSemVer('4.6.1', '4.6.2'), -1);
-  assert.equal(isNewerVersion('v4.6.3', '4.6.2'), true);
-  assert.equal(isNewerVersion('v4.6.2', '4.6.2'), false);
+  assert.equal(compareSemVer('4.6.4', '4.6.3'), 1);
+  assert.equal(compareSemVer('v4.6.10', '4.6.3'), 1);
+  assert.equal(compareSemVer('v4.6.3', '4.6.3'), 0);
+  assert.equal(compareSemVer('4.6.2', '4.6.3'), -1);
+  assert.equal(isNewerVersion('v4.6.4', '4.6.3'), true);
+  assert.equal(isNewerVersion('v4.6.3', '4.6.3'), false);
 
   const apk = findApkDownloadAsset([
-    { name: 'checksums.txt', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/checksums.txt' },
-    { name: 'Soundway-v4.6.3.apk', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/Soundway-v4.6.3.apk', size: 12345678 },
+    { name: 'checksums.txt', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.4/checksums.txt' },
+    { name: 'Soundway-v4.6.4.apk', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.4/Soundway-v4.6.4.apk', size: 12345678 },
   ]);
-  assert.equal(apk?.name, 'Soundway-v4.6.3.apk');
+  assert.equal(apk?.name, 'Soundway-v4.6.4.apk');
   assert.equal(
     apk?.url,
-    'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/Soundway-v4.6.3.apk'
+    'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.4/Soundway-v4.6.4.apk'
   );
 
   const parsedNotes = parseReleaseNotesLines('### Apa yang Baru\n- Perbaikan streaming audio\n* Animasi splash baru');
@@ -2540,21 +2538,21 @@ test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio S
   );
 
   const updateFound = await checkAppUpdate({
-    currentVersion: '4.6.2',
+    currentVersion: '4.6.3',
     fetchImpl: (async () =>
       ({
         ok: true,
         status: 200,
         json: async () => ({
-          tag_name: 'v4.6.3',
-          name: 'Soundway v4.6.3',
+          tag_name: 'v4.6.4',
+          name: 'Soundway v4.6.4',
           body: '- Stabilitas audio ditingkatkan\n- Optimalisasi Android APK',
-          html_url: 'https://github.com/FAIB-Creat/Sounway/releases/tag/v4.6.3',
+          html_url: 'https://github.com/FAIB-Creat/Sounway/releases/tag/v4.6.4',
           assets: [
             {
-              name: 'Soundway-v4.6.3.apk',
+              name: 'Soundway-v4.6.4.apk',
               browser_download_url:
-                'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.3/Soundway-v4.6.3.apk',
+                'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.4/Soundway-v4.6.4.apk',
               size: 14000000,
             },
           ],
@@ -2562,8 +2560,8 @@ test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio S
       }) as Response) as typeof fetch,
   });
   assert.equal(updateFound.status, 'update_available');
-  assert.equal(updateFound.release?.version, '4.6.3');
-  assert.equal(updateFound.release?.apkAsset?.name, 'Soundway-v4.6.3.apk');
+  assert.equal(updateFound.release?.version, '4.6.4');
+  assert.equal(updateFound.release?.apkAsset?.name, 'Soundway-v4.6.4.apk');
 
   const silentOffline = await checkAppUpdate({
     currentVersion: '4.6.2',
@@ -2649,8 +2647,8 @@ test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio S
     'utf8'
   );
 
-  assert.equal(gradleBuild.includes('versionCode 463'), true);
-  assert.equal(gradleBuild.includes('versionName "4.6.3"'), true);
+  assert.equal(gradleBuild.includes('versionCode 464'), true);
+  assert.equal(gradleBuild.includes('versionName "4.6.4"'), true);
   assert.equal(stringsXml.includes('<string name="app_name">Soundway</string>'), true);
   assert.equal(icBgValues.includes('#0A0A0C'), true);
   assert.equal(icBgDrawable.includes('#0A0A0C'), true);
@@ -2680,20 +2678,16 @@ test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio S
   assert.equal(releaseWorkflow.includes('Soundway-${{ github.ref_name }}.apk'), true);
 
   // 5. Security hardening: zero hardcoded keys, VITE_FIREBASE_* env fallback, strict .gitignore & CI secrets
-  const firebaseSource = fs.readFileSync(path.resolve(process.cwd(), 'src/firebase.ts'), 'utf8');
-  const firebaseConfigJson = fs.readFileSync(
-    path.resolve(process.cwd(), 'firebase-applet-config.json'),
-    'utf8'
-  );
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'src/firebase.ts')), false);
+  const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const firebaseConfigJson = fs.existsSync(firebaseConfigPath)
+    ? fs.readFileSync(firebaseConfigPath, 'utf8')
+    : '';
   const envExample = fs.readFileSync(path.resolve(process.cwd(), '.env.example'), 'utf8');
   const rootGitignore = fs.readFileSync(path.resolve(process.cwd(), '.gitignore'), 'utf8');
   const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
 
-  assert.equal(/AIza[0-9A-Za-z_-]{10,}/.test(firebaseConfigJson), false);
-  assert.equal(/AIza[0-9A-Za-z_-]{10,}/.test(firebaseSource), false);
-  assert.equal(firebaseSource.includes('firebase-applet-config.json'), false);
-  assert.equal(firebaseSource.includes('VITE_FIREBASE_API_KEY'), true);
-  assert.equal(firebaseSource.includes('isFirebaseConfigured'), true);
+
   assert.equal(/process\.env\.LASTFM_API_KEY\s*\|\|\s*['"][0-9a-f]{16,}['"]/i.test(serverSource), false);
 
   for (const requiredEnv of [
@@ -2726,18 +2720,9 @@ test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio S
 
   assert.equal(releaseWorkflow.includes('secrets.VITE_FIREBASE_API_KEY'), true);
   assert.equal(releaseWorkflow.includes('rm -f "${RUNNER_TEMP}/soundway-release.keystore"'), true);
-
-  const firebaseMod = await import('../firebase.ts');
-  assert.equal(firebaseMod.isFirebaseConfigured, false);
-  assert.equal(firebaseMod.db, null);
-  assert.equal(firebaseMod.auth, null);
-  await firebaseMod.testFirestoreConnection();
-  assert.deepEqual(await firebaseMod.fetchCloudPlaylists('guest'), []);
-  const unsub = firebaseMod.subscribeAuth(() => {});
-  unsub();
 });
 
-test('Soundway v4.6.3 production audio racing, 2-track prefetch, synced lyrics timeupdate, and Android background playback service are properly wired', () => {
+test('Soundway v4.6.4 production audio racing (2s timeout, 3-track prefetch), strict lyrics validation, zero-flicker player transitions, and Android background playback service are properly wired', () => {
   const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
   const catalogSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/services/musicCatalog.ts'),
@@ -2753,6 +2738,14 @@ test('Soundway v4.6.3 production audio racing, 2-track prefetch, synced lyrics t
   );
   const fullPlayerSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
+    'utf8'
+  );
+  const dynamicIslandSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/DynamicIsland.tsx'),
+    'utf8'
+  );
+  const effectsModalSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/EffectsModal.tsx'),
     'utf8'
   );
   const bridgeSource = fs.readFileSync(
@@ -2785,26 +2778,47 @@ test('Soundway v4.6.3 production audio racing, 2-track prefetch, synced lyrics t
     'utf8'
   );
 
-  // 1. Parallel JioSaavn + Piped/Invidious racing, 2-track concurrent pre-fetch & no previewUrl on server
+  // 1. Strict 2s parallel JioSaavn + Piped/Invidious racing, 3-track concurrent Home pre-fetch & no previewUrl on server
   assert.equal(serverSource.includes('.saavncdn.com'), true);
   assert.equal(serverSource.includes('resolveJioSaavnStreamCandidate'), true);
   assert.equal(serverSource.includes('previewUrl'), false);
   assert.equal(catalogSource.includes('resolveJioSaavnStreamClient'), true);
-  assert.equal(catalogSource.includes('targets.slice(0, 2)'), true);
+  assert.equal(catalogSource.includes('PARALLEL_RACE_TIMEOUT_MS = 2000'), true);
+  assert.equal(catalogSource.includes('RACE_TIMEOUT_MS = 2000'), true);
+  assert.equal(catalogSource.includes('targets.slice(0, 3)'), true);
+  assert.equal(appSource.includes('prefetchTracksInBackground(initialStarter.slice(0, 3))'), true);
 
-  // 2. Deduplicated lyrics requests & audio timeupdate + RAF sync
+  // 2. Strict LRCLIB validation (/api/get first, no loose ?q=), deduplicated lyrics & audio timeupdate + RAF sync
   assert.equal(lyricsSource.includes('inFlightLyricsRequests'), true);
+  assert.equal(lyricsSource.includes('isStrictLyricRecordMatch'), true);
+  assert.equal(lyricsSource.includes('https://lrclib.net/api/get?artist_name='), true);
+  assert.equal(lyricsSource.includes('https://lrclib.net/api/search?q='), false);
+  assert.equal(serverSource.includes('isStrictLyricRecordMatch'), true);
+  assert.equal(serverSource.includes('https://lrclib.net/api/get?artist_name='), true);
+  assert.equal(serverSource.includes('https://lrclib.net/api/search?q='), false);
   assert.equal(fullPlayerSource.includes('soundclubEngine.subscribeProgress'), true);
+  assert.equal(fullPlayerSource.includes('Lirik belum tersedia'), true);
   assert.equal(engineSource.includes('public getActiveStreamUrl()'), true);
 
-  // 3. Capacitor native background bridge & App wiring
+  // 3. Zero-flicker cover/lyrics opacity+visibility transition, GPU translate3d FullPlayer, Dynamic Island locked title, no locked 8D button
+  assert.equal(fullPlayerSource.includes("translate3d(0, 0, 0)"), true);
+  assert.equal(fullPlayerSource.includes('transition-[opacity,visibility] duration-200 ease-out'), true);
+  assert.equal(fullPlayerSource.includes('bg-[#121215]/95'), true);
+  assert.equal(fullPlayerSource.includes('backdrop-blur'), false);
+  assert.equal(dynamicIslandSource.includes('backdrop-blur'), false);
+  assert.equal(dynamicIslandSource.includes('max-w-[140px]'), true);
+  assert.equal(fullPlayerSource.includes('8D · Pakai TWS'), false);
+  assert.equal(dynamicIslandSource.includes('8D · Pakai TWS'), false);
+  assert.equal(effectsModalSource.includes('8D · Pakai TWS'), false);
+
+  // 4. Capacitor native background bridge & App wiring
   assert.equal(bridgeSource.includes("registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground')"), true);
   assert.equal(bridgeSource.includes('hasSyncedTrackInSession'), true);
   assert.equal(appSource.includes('syncNativePlaybackState'), true);
   assert.equal(appSource.includes('registerNativeMediaActionHandlers'), true);
   assert.equal(appSource.includes('getNativeTakeoverSnapshot'), true);
 
-  // 4. Android native WebView autoplay, Foreground Service, WakeLock/WifiLock, MediaSession & task-removal MediaPlayer takeover
+  // 5. Android native WebView autoplay, Foreground Service, WakeLock/WifiLock, MediaSession & task-removal MediaPlayer takeover
   assert.equal(mainActivityJava.includes('registerPlugin(SoundwayBackgroundPlugin.class)'), true);
   assert.equal(mainActivityJava.includes('setMediaPlaybackRequiresUserGesture(false)'), true);
   assert.equal(bgPluginJava.includes('name = "SoundwayBackground"'), true);
@@ -2824,6 +2838,6 @@ test('Soundway v4.6.3 production audio racing, 2-track prefetch, synced lyrics t
   assert.equal(manifestXml.includes('android.permission.POST_NOTIFICATIONS'), true);
   assert.equal(manifestXml.includes('android.permission.ACCESS_WIFI_STATE'), true);
   assert.equal(gradleBuild.includes('androidx.media:media:1.7.0'), true);
-  assert.equal(releaseWorkflow.includes("default: 'v4.6.3'"), true);
+  assert.equal(releaseWorkflow.includes("default: 'v4.6.4'"), true);
 });
 

@@ -113,9 +113,7 @@ import { checkAppUpdate, type AppReleaseInfo } from './services/appUpdateService
 const EffectsModal = lazy(() =>
   import('./components/EffectsModal').then((m) => ({ default: m.EffectsModal }))
 );
-const ProfileModal = lazy(() =>
-  import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal }))
-);
+
 const AddToPlaylistModal = lazy(() =>
   import('./components/AddToPlaylistModal').then((m) => ({ default: m.AddToPlaylistModal }))
 );
@@ -444,6 +442,10 @@ export default function App() {
         .catch(() => {});
     };
 
+    const initialStarter = STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
+    if (initialStarter.length > 0) {
+      prefetchTracksInBackground(initialStarter.slice(0, 3));
+    }
     refreshBerandaCharts();
 
     const handleVisibilityOrTimer = () => {
@@ -501,7 +503,7 @@ export default function App() {
             currentQueueIndexRef.current = 0;
             syncQueue(tracks);
           }
-          prefetchTracksInBackground(tracks.slice(0, 2));
+          prefetchTracksInBackground(tracks.slice(0, 3));
         }
       })
       .catch(() => {})
@@ -558,7 +560,7 @@ export default function App() {
       .then((tracks) => {
         if (active && tracks.length > 0) {
           setEraTracks(tracks);
-          prefetchTracksInBackground(tracks.slice(0, 2));
+          prefetchTracksInBackground(tracks.slice(0, 3));
         }
       })
       .catch(() => {})
@@ -615,7 +617,6 @@ export default function App() {
   );
   const [trackToSave, setTrackToSave] = useState<Track | null>(null);
   const [effectsOpen, setEffectsOpen] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
   const [playerSettingsOpen, setPlayerSettingsOpen] = useState(false);
   const [playerSettingsTab, setPlayerSettingsTab] = useState<'settings' | 'sleep'>('settings');
   const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
@@ -750,8 +751,6 @@ export default function App() {
     engineIsPlayingRef.current = engineState.isPlaying;
   }, [engineState.duration, engineState.effect, engineState.isLoading, engineState.isPlaying]);
 
-  // Offline-First Backup & Toast Feedback
-  const userUidRef = useRef<string | null>(null);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [audioToast, setAudioToast] = useState<string | null>(null);
   const audioToastTimerRef = useRef<number | null>(null);
@@ -1036,7 +1035,7 @@ export default function App() {
         }
         if (!session.credited && effectiveDur > 20 && session.maxSec / effectiveDur > 0.7) {
           session.credited = true;
-          setUserTaste(recordTrackCompletionOrLike(track, engineEffectRef.current, userUidRef.current));
+          setUserTaste(recordTrackCompletionOrLike(track, engineEffectRef.current, null));
         }
       }
 
@@ -1078,7 +1077,7 @@ export default function App() {
         return [track, ...prev];
       });
       if (!wasLiked) {
-        setUserTaste(recordTrackCompletionOrLike(track, engineState.effect, userUidRef.current));
+        setUserTaste(recordTrackCompletionOrLike(track, engineState.effect, null));
       }
     },
     [likedTracks, engineState.effect]
@@ -1159,7 +1158,7 @@ export default function App() {
         prevSession.maxSec < 15
       ) {
         prevSession.penalized = true;
-        setUserTaste(recordTrackQuickSkip(prevTrack, userUidRef.current));
+        setUserTaste(recordTrackQuickSkip(prevTrack, null));
       }
 
       if (prevTrack && prevTrack.id !== track.id) {
@@ -2111,77 +2110,7 @@ export default function App() {
     []
   );
 
-  const handleExportBackup = useCallback(() => {
-    try {
-      const payload = {
-        app: 'Soundway',
-        version: APP_VERSION,
-        exportedAt: new Date().toISOString(),
-        playlists: playlistsRef.current,
-        likedTracks: likedTracksRef.current,
-      };
-      const jsonText = JSON.stringify(payload, null, 2);
-      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
-      const downloadUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      const stamp = new Date().toISOString().slice(0, 10);
-      link.href = downloadUrl;
-      link.download = `soundway-backup-${stamp}.json`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.setTimeout(() => {
-        try {
-          URL.revokeObjectURL(downloadUrl);
-        } catch {
-          // ignore
-        }
-      }, 2500);
-      setBackupMessage(
-        `Cadangan ${playlistsRef.current.length} playlist & ${likedTracksRef.current.length} lagu disukai berhasil diekspor.`
-      );
-    } catch {
-      setBackupMessage('Gagal mengekspor file cadangan JSON di perangkat ini.');
-    }
-  }, []);
 
-  const handleImportBackup = useCallback(async (file: File) => {
-    try {
-      const rawText = await file.text();
-      const parsed = JSON.parse(rawText) as {
-        playlists?: unknown;
-        likedTracks?: unknown;
-      };
-      const rawPlaylists = Array.isArray(parsed?.playlists) ? (parsed.playlists as Playlist[]) : [];
-      const validPlaylists: Playlist[] = rawPlaylists
-        .filter((pl) => pl && typeof pl.id === 'string' && typeof pl.name === 'string')
-        .map((pl) => ({
-          ...pl,
-          tracks: Array.isArray(pl.tracks)
-            ? pl.tracks.filter((item) => !isLegacyOrBlockedTrack(item?.track))
-            : [],
-        }));
-      const rawLiked = Array.isArray(parsed?.likedTracks) ? (parsed.likedTracks as Track[]) : [];
-      const validLiked = rawLiked.filter((t) => !isLegacyOrBlockedTrack(t));
-
-      if (validPlaylists.length === 0 && validLiked.length === 0) {
-        setBackupMessage('File cadangan tidak berisi playlist atau lagu yang valid.');
-        return;
-      }
-
-      if (validPlaylists.length > 0) {
-        setPlaylists((prev) => mergePlaylists(prev, validPlaylists));
-      }
-      if (validLiked.length > 0) {
-        setLikedTracks((prev) => deduplicateTracks([...validLiked, ...prev]));
-      }
-      setBackupMessage(
-        `Berhasil mengimpor ${validPlaylists.length} playlist & ${validLiked.length} lagu disukai.`
-      );
-    } catch {
-      setBackupMessage('File cadangan JSON tidak valid atau gagal dibaca.');
-    }
-  }, []);
 
   const activeGlowColor = useAdaptiveGlowColor(
     currentTrack?.artworkUrl,
@@ -2271,7 +2200,6 @@ export default function App() {
                     onPlayTrack={(track, list) => void handlePlayTrack(track, list)}
                     onTogglePlay={handleTogglePlay}
                     onOpenEffects={() => setEffectsOpen(true)}
-                    onOpenProfile={() => setProfileOpen(true)}
                     onOpenFullPlayer={() => setFullPlayerOpen(true)}
                   />
                 </motion.div>
@@ -2323,7 +2251,6 @@ export default function App() {
                   <LibraryView
                     playlists={playlists}
                     likedTracks={likedTracks}
-                    isSignedIn={false}
                     currentTrack={currentTrack}
                     isPlaying={engineState.isPlaying}
                     isLoading={engineState.isLoading}
@@ -2504,18 +2431,7 @@ export default function App() {
             />
           )}
 
-          {profileOpen && (
-            <ProfileModal
-              open={profileOpen}
-              onClose={() => setProfileOpen(false)}
-              playlistCount={playlists.length}
-              likedCount={likedTracks.length}
-              backupMessage={backupMessage}
-              onExportBackup={handleExportBackup}
-              onImportBackup={(file) => void handleImportBackup(file)}
-              onCheckUpdates={handleOpenReleaseInfoAndCheck}
-            />
-          )}
+
 
           {trackToSave && (
             <AddToPlaylistModal

@@ -472,7 +472,6 @@ class SoundclubAudioEngine {
         urls: string[];
         videoIds?: string[];
         duration?: number;
-        isPreviewFallback?: boolean;
       } | null>)
     | null = null;
   private listeners = new Set<Listener>();
@@ -592,7 +591,6 @@ class SoundclubAudioEngine {
           urls: string[];
           videoIds?: string[];
           duration?: number;
-          isPreviewFallback?: boolean;
         } | null>)
       | null
   ): void {
@@ -796,9 +794,7 @@ class SoundclubAudioEngine {
         slot.awaitingMetadataIntroCheck = false;
         return;
       }
-      const isIntentionalPreview =
-        Boolean(this.currentTrackMeta?.isPreviewFallback) ||
-        isPreviewAudioUrl(slot.loadedStreamUrl || '');
+      const isIntentionalPreview = isPreviewAudioUrl(slot.loadedStreamUrl || '');
       if (
         !isIntentionalPreview &&
         this.officialDurationSec > 45 &&
@@ -2105,8 +2101,7 @@ class SoundclubAudioEngine {
 
   private getEffectiveTrackDuration(rawStreamDuration: number): number {
     const activeUrl = this.channels[this.activeChannelId]?.loadedStreamUrl || '';
-    const isIntentionalPreview =
-      Boolean(this.currentTrackMeta?.isPreviewFallback) || isPreviewAudioUrl(activeUrl);
+    const isIntentionalPreview = isPreviewAudioUrl(activeUrl);
     if (isIntentionalPreview && Number.isFinite(rawStreamDuration) && rawStreamDuration > 0) {
       return rawStreamDuration;
     }
@@ -2555,15 +2550,13 @@ class SoundclubAudioEngine {
   }
 
   private buildCandidateUrls(track: Track): string[] {
-    const allowItunesPreview = Boolean(track.isPreviewFallback);
     const rawList = [
       track.streamUrl,
       ...(track.fallbackUrls || []),
-      ...(allowItunesPreview && track.previewUrl ? [track.previewUrl] : []),
     ].filter(
       (u): u is string =>
         Boolean(u) &&
-        (allowItunesPreview || !isPreviewAudioUrl(u)) &&
+        !isPreviewAudioUrl(u) &&
         !u.includes('dzcdn.net') &&
         !u.includes('cdnt-preview') &&
         !u.includes('cdns-preview')
@@ -2578,16 +2571,10 @@ class SoundclubAudioEngine {
         urls.push(raw);
         continue;
       }
-      // Try direct CDN URL first for minimal latency; on web server origin, also include /api/audio-proxy fallback
       urls.push(raw);
       if (canProxy && raw.startsWith('https://') && !isPreviewAudioUrl(raw)) {
         urls.push(`/api/audio-proxy?url=${encodeURIComponent(raw)}`);
       }
-    }
-
-    // If no primary stream URL exists yet but previewUrl was stored on the track, keep it as tail fallback
-    if (urls.length === 0 && track.previewUrl && /^https?:\/\//i.test(track.previewUrl)) {
-      urls.push(track.previewUrl);
     }
 
     return Array.from(new Set(urls));
@@ -3569,13 +3556,6 @@ class SoundclubAudioEngine {
         const backup = await this.backupStreamResolver(this.currentTrackMeta).catch(() => null);
         if (token !== this.activePlaybackToken) return;
         if (backup) {
-          if (backup.isPreviewFallback && this.currentTrackMeta) {
-            this.currentTrackMeta = {
-              ...this.currentTrackMeta,
-              isPreviewFallback: true,
-              previewUrl: backup.urls[0] || this.currentTrackMeta.previewUrl,
-            };
-          }
           if (Array.isArray(backup.videoIds)) {
             for (const vid of backup.videoIds) {
               if (vid && !this.ytCandidateIds.includes(vid)) {
@@ -3630,10 +3610,7 @@ class SoundclubAudioEngine {
     this.urlIndex = index;
     const url = this.currentUrls[index];
 
-    const usePlainSlot =
-      isPreviewAudioUrl(url) ||
-      Boolean(this.currentTrackMeta?.isPreviewFallback) ||
-      this.forcePlainUrl === url;
+    const usePlainSlot = isPreviewAudioUrl(url) || this.forcePlainUrl === url;
 
     if (usePlainSlot) {
       if (this.activeChannelId !== 'PLAIN') {

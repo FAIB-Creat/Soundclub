@@ -1,4 +1,4 @@
-import { Headphones, Lock, SlidersHorizontal, X } from 'lucide-react';
+import { Headphones, SlidersHorizontal, X } from 'lucide-react';
 import type { AudioDeviceStatus, SoundEffectMode } from '../types/music';
 
 interface EffectsModalProps {
@@ -135,34 +135,21 @@ export function EffectsModal({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onToggleEightD}
-              aria-pressed={deviceStatus.twsConnected && deviceStatus.eightDActive}
-              aria-label={
-                !deviceStatus.twsConnected
-                  ? '8D Audio terkunci, hubungkan TWS atau headset terlebih dahulu'
-                  : 'Aktifkan atau matikan 8D Spatial Audio'
-              }
-              className={`px-3.5 py-1.5 rounded-full text-xs font-semibold shrink-0 transition-all min-h-[36px] inline-flex items-center gap-1.5 ${
-                !deviceStatus.twsConnected
-                  ? 'opacity-50 bg-white/10 text-[#A1A1AA]'
-                  : deviceStatus.eightDActive
-                  ? 'bg-[#F4F4F5] text-[#0A0A0C]'
-                  : 'bg-white/10 text-[#E4E4E7] hover:bg-white/15'
-              }`}
-            >
-              {!deviceStatus.twsConnected ? (
-                <>
-                  <Lock size={12} aria-hidden="true" />
-                  <span>8D · Pakai TWS</span>
-                </>
-              ) : deviceStatus.eightDActive ? (
-                'Aktif'
-              ) : (
-                'Mati'
-              )}
-            </button>
+            {deviceStatus.twsConnected && (
+              <button
+                type="button"
+                onClick={onToggleEightD}
+                aria-pressed={deviceStatus.eightDActive}
+                aria-label="Aktifkan atau matikan 8D Spatial Audio"
+                className={`px-3.5 py-1.5 rounded-full text-xs font-semibold shrink-0 transition-all min-h-[36px] inline-flex items-center gap-1.5 ${
+                  deviceStatus.eightDActive
+                    ? 'bg-[#F4F4F5] text-[#0A0A0C]'
+                    : 'bg-white/10 text-[#E4E4E7] hover:bg-white/15'
+                }`}
+              >
+                {deviceStatus.eightDActive ? 'Aktif' : 'Mati'}
+              </button>
+            )}
           </div>
 
           <div className="pt-2.5 border-t border-white/8 flex items-center justify-between gap-2 text-xs">

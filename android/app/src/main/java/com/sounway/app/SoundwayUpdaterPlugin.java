@@ -192,7 +192,7 @@ public class SoundwayUpdaterPlugin extends Plugin {
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
             conn.setRequestProperty("Accept", "application/octet-stream, application/vnd.android.package-archive");
-            conn.setRequestProperty("User-Agent", "Soundway-Android-Updater/4.6.3");
+            conn.setRequestProperty("User-Agent", "Soundway-Android-Updater/4.6.4");
 
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_PERM
