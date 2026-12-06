@@ -56,6 +56,7 @@ const ALLOWED_AUDIO_HOST_SUFFIXES = [
   '.tiekoetter.com',
   '.ggpht.com',
   '.googleusercontent.com',
+  '.saavncdn.com',
 ];
 
 function isShortPreviewAudioUrl(rawUrl: string): boolean {
@@ -979,6 +980,20 @@ async function resolveFullAudioStreams(
     return checks.filter((c) => c.probe.ok).map((c) => c.url);
   };
 
+  const getServerAudioFormatRank = (mimeOrType?: string, url?: string): number => {
+    const sig = `${mimeOrType || ''} ${url || ''}`.toLowerCase();
+    if (sig.includes('audio/mp4') || sig.includes('mp4a') || sig.includes('.m4a') || sig.includes('mime=audio%2fmp4')) {
+      return 3;
+    }
+    if (sig.includes('audio/mpeg') || sig.includes('audio/aac') || sig.includes('.mp3') || sig.includes('.aac')) {
+      return 2;
+    }
+    if (sig.includes('webm') || sig.includes('opus')) {
+      return 0;
+    }
+    return 1;
+  };
+
   const resolveCandidateStream = async (
     vid: string,
     knownDuration = 0
@@ -987,7 +1002,7 @@ async function resolveFullAudioStreams(
       ...PIPED_INSTANCES.map(async (base) => {
         const data = await fetchJsonWithTimeout<{
           duration?: number;
-          audioStreams?: Array<{ url?: string; bitrate?: number }>;
+          audioStreams?: Array<{ url?: string; bitrate?: number; mimeType?: string; format?: string }>;
         }>(`${base}/streams/${encodeURIComponent(vid)}`, RACE_TIMEOUT_MS);
         const rawDur =
           typeof data?.duration === 'number' && data.duration > 0
@@ -1003,7 +1018,13 @@ async function resolveFullAudioStreams(
               s.url.startsWith('https://') &&
               !isShortPreviewAudioUrl(s.url)
           )
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+          .sort((a, b) => {
+            const rankDiff =
+              getServerAudioFormatRank(b.mimeType || b.format, b.url) -
+              getServerAudioFormatRank(a.mimeType || a.format, a.url);
+            if (rankDiff !== 0) return rankDiff;
+            return (b.bitrate || 0) - (a.bitrate || 0);
+          })
           .map((s) => s.url as string);
         const verifiedUrls = await filterAndProbeStreamUrls(rawUrls);
         if (verifiedUrls.length === 0) {
@@ -1036,7 +1057,13 @@ async function resolveFullAudioStreams(
               typeof f.type === 'string' &&
               f.type.startsWith('audio/')
           )
-          .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))
+          .sort((a, b) => {
+            const rankDiff =
+              getServerAudioFormatRank(b.type, b.url) -
+              getServerAudioFormatRank(a.type, a.url);
+            if (rankDiff !== 0) return rankDiff;
+            return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+          })
           .map((f) => f.url as string);
         const verifiedUrls = await filterAndProbeStreamUrls(rawUrls);
         if (verifiedUrls.length === 0) {
@@ -1049,6 +1076,71 @@ async function resolveFullAudioStreams(
         };
       }),
     ]);
+
+  const resolveJioSaavnStreamCandidate = async (
+    officialDur: number
+  ): Promise<{ urls: string[]; duration: number; vid: string } | null> => {
+    const cleanQuery = [expectedArtist, expectedTitle].filter(Boolean).join(' ').trim() || query;
+    if (!cleanQuery) return null;
+    const saavnEndpoints = [
+      `https://saavn.dev/api/search/songs?query=${encodeURIComponent(cleanQuery)}&limit=5`,
+      `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(cleanQuery)}&limit=5`,
+    ];
+    try {
+      const candidate = await Promise.any(
+        saavnEndpoints.map(async (endpoint) => {
+          const data = await fetchJsonWithTimeout<{
+            data?: {
+              results?: Array<{
+                id?: string;
+                name?: string;
+                duration?: number | string;
+                artists?: { primary?: Array<{ name?: string }> };
+                primaryArtists?: string;
+                downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
+              }>;
+            };
+          }>(endpoint, RACE_TIMEOUT_MS);
+          const list = Array.isArray(data?.data?.results) ? data.data.results : [];
+          for (const item of list) {
+            const songName = (item.name || '').trim();
+            const artistName =
+              item.artists?.primary?.map((a) => a.name).filter(Boolean).join(', ') ||
+              item.primaryArtists ||
+              '';
+            const durSec = Math.round(Number(item.duration || 0));
+            if (!songName || durSec < 50) continue;
+            if (scoreStrictTrackMatch(expectedTitle, expectedArtist, songName, artistName) < 12) {
+              continue;
+            }
+            if (!isStrictVerifiedStreamDuration(durSec, officialDur, HARD_MAX_DURATION_DIFF_SEC)) {
+              continue;
+            }
+            const rawUrls = (item.downloadUrl || [])
+              .map((d) => ({
+                url: (d.url || d.link || '').replace(/^http:\/\//i, 'https://'),
+                qScore: Number((d.quality || '').replace(/\D+/g, '')) || 0,
+              }))
+              .filter((d) => d.url.startsWith('https://'))
+              .sort((a, b) => b.qScore - a.qScore)
+              .map((d) => d.url);
+            const verifiedUrls = await filterAndProbeStreamUrls(rawUrls);
+            if (verifiedUrls.length > 0) {
+              return {
+                vid: `saavn_${item.id || 'stream'}`,
+                urls: verifiedUrls,
+                duration: durSec,
+              };
+            }
+          }
+          throw new Error('No strict JioSaavn stream match');
+        })
+      );
+      return candidate;
+    } catch {
+      return null;
+    }
+  };
 
   const studioQueries = buildStudioStreamSearchQueries(expectedTitle, expectedArtist);
   const topicQuery = studioQueries[0] || query;
@@ -1065,6 +1157,10 @@ async function resolveFullAudioStreams(
       : Promise.resolve([] as RawCandidate[]),
   ]);
 
+  const jioSaavnPromise = expectedTitle
+    ? resolveJioSaavnStreamCandidate(officialDuration)
+    : Promise.resolve(null);
+
   const verifyBatchCandidatesFastRace = async (
     cands: Array<{ videoId: string; duration: number }>,
     tightToleranceSec: number
@@ -1072,13 +1168,15 @@ async function resolveFullAudioStreams(
     const queue = cands
       .filter((c) => !testedVideoIds.has(c.videoId) && !rejectedVideoIds.has(c.videoId))
       .slice(0, 5);
-    if (queue.length === 0) return null;
+    if (queue.length === 0) {
+      return await jioSaavnPromise.catch(() => null);
+    }
 
     queue.forEach((c) => testedVideoIds.add(c.videoId));
 
     // Race all candidate stream resolutions via Promise.any so the VERY FIRST probed full-track stream
     // passing the strict ±4s studio duration filter returns immediately without waiting for slower nodes
-    const tasks = queue.map(async (c) => {
+    const tasks: Array<Promise<{ urls: string[]; duration: number; vid: string }>> = queue.map(async (c) => {
       const streamRes = await resolveCandidateStream(c.videoId, c.duration);
       if (streamRes.duration > 0 && streamRes.duration < 50) {
         rejectedVideoIds.add(streamRes.vid);
@@ -1110,6 +1208,13 @@ async function resolveFullAudioStreams(
       return streamRes;
     });
 
+    tasks.push(
+      jioSaavnPromise.then((res) => {
+        if (!res) throw new Error('No JioSaavn match');
+        return res;
+      })
+    );
+
     try {
       return await Promise.any(tasks);
     } catch {
@@ -1122,7 +1227,9 @@ async function resolveFullAudioStreams(
     tier1Candidates.push({ videoId: videoIdHint, duration: officialDuration, score: 100 });
   }
 
-  let matchedStream = await verifyBatchCandidatesFastRace(tier1Candidates, HARD_MAX_DURATION_DIFF_SEC);
+  let matchedStream =
+    (await verifyBatchCandidatesFastRace(tier1Candidates, HARD_MAX_DURATION_DIFF_SEC)) ||
+    (await jioSaavnPromise);
   let tier2Candidates: Array<{ videoId: string; duration: number; score: number }> = [];
 
   // Tier 2 fallback ONLY when Tier 1 search yielded zero valid ±4s studio candidates (or all stream checks rejected on duration)

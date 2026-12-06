@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -94,7 +94,7 @@ function PlaylistCollage({ tracks, name }: { tracks: Playlist['tracks']; name: s
   );
 }
 
-export function LibraryView({
+export const LibraryView = memo(function LibraryView({
   playlists,
   likedTracks,
   isSignedIn,
@@ -554,4 +554,4 @@ export function LibraryView({
       </footer>
     </div>
   );
-}
+});

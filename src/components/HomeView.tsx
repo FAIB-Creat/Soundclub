@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { memo, type CSSProperties } from 'react';
 import { SlidersHorizontal, User, Play, Pause, Headphones, Loader2 } from 'lucide-react';
 import { MOOD_CATEGORIES, STARTER_TRACKS_BY_MOOD } from '../data/starterTracks';
 import { HOME_ERA_OPTIONS, type HomeEraId } from '../services/musicCatalog';
@@ -37,7 +37,7 @@ interface HomeViewProps {
   onOpenFullPlayer: () => void;
 }
 
-export function HomeView({
+export const HomeView = memo(function HomeView({
   selectedMood,
   onSelectMood,
   tracks,
@@ -194,7 +194,7 @@ export function HomeView({
                           iconSize={26}
                         />
                         {isCurrent && isPlaying && !isLoading && (
-                          <div className="absolute top-1.5 left-1.5 px-1.5 py-1 rounded bg-black/60 backdrop-blur-md flex items-end gap-[2px] h-4">
+                          <div className="absolute top-1.5 left-1.5 px-1.5 py-1 rounded bg-black/75 flex items-end gap-[2px] h-4">
                             <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-1" />
                             <span className="w-[2px] h-full bg-[#F4F4F5] rounded-full eq-bar-2" />
                             <span className="w-[2px] h-full bg-[#D4D4D8] rounded-full eq-bar-3" />
@@ -677,4 +677,4 @@ export function HomeView({
       </section>
     </div>
   );
-}
+});

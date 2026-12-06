@@ -916,6 +916,8 @@ export function pickBestSearchMatch(
   return scored[0]?.record || null;
 }
 
+const inFlightLyricsRequests = new Map<string, Promise<LyricsResult>>();
+
 export async function fetchTrackLyrics(
   title: string,
   artist: string,
@@ -938,6 +940,67 @@ export async function fetchTrackLyrics(
     return sanitizeLyricsResultForLanguage(cached, title, artist);
   }
 
+  if (signal?.aborted) {
+    return { syncedLines: [], plainLyrics: '', wordTimeline: [], wordLevelSource: 'none' };
+  }
+
+  let inFlight = inFlightLyricsRequests.get(cacheKey);
+  if (!inFlight) {
+    inFlight = fetchTrackLyricsInternal(
+      title,
+      artist,
+      cleanTitle,
+      cleanArtist,
+      cacheKey,
+      expectedDuration
+    ).finally(() => {
+      if (inFlightLyricsRequests.get(cacheKey) === inFlight) {
+        inFlightLyricsRequests.delete(cacheKey);
+      }
+    });
+    inFlightLyricsRequests.set(cacheKey, inFlight);
+  }
+
+  if (!signal) {
+    return inFlight;
+  }
+
+  return await new Promise<LyricsResult>((resolve) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve({ syncedLines: [], plainLyrics: '', wordTimeline: [], wordLevelSource: 'none' });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    inFlight.then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve({ syncedLines: [], plainLyrics: '', wordTimeline: [], wordLevelSource: 'none' });
+      }
+    );
+  });
+}
+
+async function fetchTrackLyricsInternal(
+  title: string,
+  artist: string,
+  cleanTitle: string,
+  cleanArtist: string,
+  cacheKey: string,
+  expectedDuration?: number
+): Promise<LyricsResult> {
+  const hasExpectedDuration =
+    typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
+
   // 0. Server-side True Syllable-Level Lock (POST /api/lyrics-sync: KuGou KRC + NetEase YRC + LRCLIB Enhanced LRC)
   const isWebOrigin =
     typeof window !== 'undefined' &&
@@ -949,7 +1012,7 @@ export async function fetchTrackLyrics(
       const serverLyrics = await fetchJsonWithTimeout<LyricsResult>(
         '/api/lyrics-sync',
         5200,
-        signal,
+        undefined,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -996,9 +1059,7 @@ export async function fetchTrackLyrics(
         }
       }
     } catch {
-      if (signal?.aborted) {
-        return { syncedLines: [], plainLyrics: '' };
-      }
+      // Fall back to direct LRCLIB lookup
     }
   }
 
@@ -1016,11 +1077,11 @@ export async function fetchTrackLyrics(
       : '';
 
   const [exactRes, structuredSearchRes] = await Promise.allSettled([
-    getUrl ? fetchJsonWithTimeout<LrclibRecord>(getUrl, 4500, signal) : Promise.resolve(null),
+    getUrl ? fetchJsonWithTimeout<LrclibRecord>(getUrl, 4500, undefined) : Promise.resolve(null),
     fetchJsonWithTimeout<LrclibRecord[]>(
       `https://lrclib.net/api/search?${searchParams.toString()}`,
       4800,
-      signal
+      undefined
     ),
   ]);
 
@@ -1066,11 +1127,10 @@ export async function fetchTrackLyrics(
   const searchQueries = [`${cleanTitle} ${cleanArtist}`.trim(), cleanTitle].filter(Boolean);
 
   for (const q of searchQueries) {
-    if (signal?.aborted) break;
     const list = await fetchJsonWithTimeout<LrclibRecord[]>(
       `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`,
       5000,
-      signal
+      undefined
     );
     const best = list ? pickBestSearchMatch(list, cleanTitle, cleanArtist, expectedDuration) : null;
     const parsed = toLyricsResult(best, title, artist);
@@ -1099,9 +1159,7 @@ export async function fetchTrackLyrics(
   }
 
   const empty: LyricsResult = { syncedLines: [], plainLyrics: '', wordTimeline: [], wordLevelSource: 'none' };
-  if (!signal?.aborted) {
-    setBoundedMap(lyricsCache, cacheKey, empty, MAX_LYRICS_CACHE);
-  }
+  setBoundedMap(lyricsCache, cacheKey, empty, MAX_LYRICS_CACHE);
   return empty;
 }
 

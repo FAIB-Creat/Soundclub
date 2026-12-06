@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ChevronDown,
@@ -55,7 +55,7 @@ interface FullPlayerProps {
   transitionDirection?: 1 | -1;
   isPlaying: boolean;
   isLoading: boolean;
-  currentTime: number;
+  currentTime?: number;
   duration: number;
   effect: SoundEffectMode;
   deviceStatus: AudioDeviceStatus;
@@ -64,7 +64,7 @@ interface FullPlayerProps {
   lyricsTextSize: LyricsTextSize;
   autoDjMixActive: boolean;
   smartHookActive: boolean;
-  smartHookRemainingSec: number | null;
+  smartHookRemainingSec?: number | null;
   sleepTimerLabel: string | null;
   onToggleLike: (track: Track) => void;
   onToggleEightD: () => void;
@@ -601,12 +601,185 @@ function SmoothLiquidAuroraWave({
   );
 }
 
-export function FullPlayer({
+function FullPlayerScrubber({
+  trackId,
+  fallbackDuration,
+  initialCurrentTime = 0,
+  onSeek,
+}: {
+  trackId: string;
+  fallbackDuration: number;
+  initialCurrentTime?: number;
+  onSeek: (seconds: number) => void;
+}) {
+  const scrubberTrackRef = useRef<HTMLDivElement | null>(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [isScrubHover, setIsScrubHover] = useState(false);
+  const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
+  const [progressTime, setProgressTime] = useState(initialCurrentTime);
+  const [progressDuration, setProgressDuration] = useState(fallbackDuration);
+
+  useEffect(() => {
+    setProgressDuration(fallbackDuration);
+  }, [fallbackDuration]);
+
+  useEffect(() => {
+    return soundclubEngine.subscribeProgress(({ currentTime, duration }) => {
+      setProgressTime(currentTime);
+      if (duration > 0) setProgressDuration(duration);
+    });
+  }, [trackId]);
+
+  const safeDuration =
+    progressDuration > 0 ? progressDuration : fallbackDuration > 0 ? fallbackDuration : 210;
+  const displayScrubTime =
+    scrubPreviewTime !== null ? scrubPreviewTime : Math.min(progressTime, safeDuration);
+  const scrubPercent = Math.max(0, Math.min(100, (displayScrubTime / safeDuration) * 100));
+
+  return (
+    <div className="space-y-1">
+      <div
+        ref={scrubberTrackRef}
+        role="slider"
+        tabIndex={0}
+        aria-label="Geser posisi lagu"
+        aria-valuemin={0}
+        aria-valuemax={Math.round(safeDuration)}
+        aria-valuenow={Math.round(displayScrubTime)}
+        onPointerEnter={() => setIsScrubHover(true)}
+        onPointerLeave={() => {
+          if (!isScrubbing) setIsScrubHover(false);
+        }}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          const rect = e.currentTarget.getBoundingClientRect();
+          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          const targetSec = frac * safeDuration;
+          setIsScrubbing(true);
+          setScrubPreviewTime(targetSec);
+        }}
+        onPointerMove={(e) => {
+          if (!isScrubbing) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          setScrubPreviewTime(frac * safeDuration);
+        }}
+        onPointerUp={(e) => {
+          if (!isScrubbing) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          const targetSec = frac * safeDuration;
+          setIsScrubbing(false);
+          setScrubPreviewTime(null);
+          onSeek(targetSec);
+        }}
+        onPointerCancel={() => {
+          setIsScrubbing(false);
+          setScrubPreviewTime(null);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            onSeek(Math.min(safeDuration, progressTime + 5));
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            onSeek(Math.max(0, progressTime - 5));
+          }
+        }}
+        className="relative py-3 cursor-pointer touch-none select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
+      >
+        <div
+          aria-hidden="true"
+          style={{ left: `${scrubPercent}%` }}
+          className={`pointer-events-none absolute -top-4 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[#18181E]/95 ring-1 ring-white/15 text-[11px] font-mono tabular-nums text-[#F4F4F5] shadow-lg transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            isScrubbing || isScrubHover
+              ? 'opacity-100 translate-y-0 scale-100'
+              : 'opacity-0 translate-y-1 scale-95'
+          }`}
+        >
+          {formatDuration(displayScrubTime)}
+        </div>
+
+        <div
+          className={`relative w-full rounded-full bg-white/[0.14] overflow-visible transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            isScrubbing || isScrubHover ? 'h-2' : 'h-1'
+          }`}
+        >
+          <div
+            style={{ width: `${scrubPercent}%` }}
+            className="h-full rounded-full bg-[#F4F4F5] transition-[background-color] duration-150"
+          />
+          <span
+            aria-hidden="true"
+            style={{ left: `${scrubPercent}%` }}
+            className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-[0_2px_10px_rgba(0,0,0,0.65)] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              isScrubbing
+                ? 'w-4 h-4 ring-4 ring-white/25'
+                : isScrubHover
+                ? 'w-3.5 h-3.5 ring-2 ring-white/20'
+                : 'w-2.5 h-2.5 opacity-90'
+            }`}
+          />
+        </div>
+      </div>
+      <div className="flex items-center justify-between text-xs text-[#A1A1AA] font-mono tabular-nums">
+        <span>{formatDuration(displayScrubTime)}</span>
+        <span>{formatDuration(safeDuration)}</span>
+      </div>
+    </div>
+  );
+}
+
+function SmartHookButton({
+  smartHookActive,
+  initialRemainingSec = null,
+  onToggleSmartHook,
+}: {
+  smartHookActive: boolean;
+  initialRemainingSec?: number | null;
+  onToggleSmartHook: () => void;
+}) {
+  const [remainingSec, setRemainingSec] = useState<number | null>(initialRemainingSec);
+
+  useEffect(() => {
+    if (!smartHookActive) {
+      setRemainingSec(null);
+      return;
+    }
+    return soundclubEngine.subscribeProgress(({ smartHookRemainingSec }) => {
+      setRemainingSec(smartHookRemainingSec);
+    });
+  }, [smartHookActive]);
+
+  return (
+    <button
+      type="button"
+      onClick={onToggleSmartHook}
+      aria-pressed={smartHookActive}
+      className={`min-h-[42px] px-3 rounded-2xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all active:scale-[0.98] ${
+        smartHookActive
+          ? 'bg-[#F4F4F5] text-[#0A0A0C] border-white shadow-[0_0_20px_rgba(255,255,255,0.22)]'
+          : 'bg-white/[0.04] text-[#E4E4E7] border-white/10 hover:bg-white/[0.09]'
+      }`}
+    >
+      <Zap size={14} aria-hidden="true" />
+      <span className="whitespace-nowrap font-sans">
+        {smartHookActive
+          ? remainingSec !== null
+            ? `Reff · ${remainingSec}d`
+            : 'Reff · Aktif'
+          : 'Putar Reff Saja'}
+      </span>
+    </button>
+  );
+}
+
+export const FullPlayer = memo(function FullPlayer({
   track,
   transitionDirection = 1,
   isPlaying,
   isLoading,
-  currentTime,
+  currentTime = 0,
   duration,
   effect,
   deviceStatus,
@@ -615,7 +788,7 @@ export function FullPlayer({
   lyricsTextSize,
   autoDjMixActive,
   smartHookActive,
-  smartHookRemainingSec,
+  smartHookRemainingSec = null,
   sleepTimerLabel,
   onToggleLike,
   onToggleEightD,
@@ -632,7 +805,7 @@ export function FullPlayer({
   onSaveToPlaylist,
 }: FullPlayerProps) {
   const glowColor = useAdaptiveGlowColor(track.artworkUrl, track.fallbackColor || '#71717A');
-  const safeDuration = duration > 0 ? duration : 210;
+  const safeDuration = duration > 0 ? duration : track.duration > 0 ? track.duration : 210;
   const [coverScale, setCoverScale] = useState(1);
   const [tiltStyle, setTiltStyle] = useState({ rotateX: 0, rotateY: 0 });
 
@@ -672,15 +845,6 @@ export function FullPlayer({
   const activeLyricIndexRef = useRef<number>(-1);
   const [isLyricGap, setIsLyricGap] = useState<boolean>(false);
   const isLyricGapRef = useRef<boolean>(false);
-
-  // Elastic Timeline Scrubber interaction state
-  const scrubberTrackRef = useRef<HTMLDivElement | null>(null);
-  const [isScrubbing, setIsScrubbing] = useState(false);
-  const [isScrubHover, setIsScrubHover] = useState(false);
-  const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
-  const displayScrubTime =
-    scrubPreviewTime !== null ? scrubPreviewTime : Math.min(currentTime, safeDuration);
-  const scrubPercent = Math.max(0, Math.min(100, (displayScrubTime / safeDuration) * 100));
 
   useEffect(() => {
     try {
@@ -1072,9 +1236,14 @@ export function FullPlayer({
       rafId = requestAnimationFrame(tick);
     };
 
+    const unsubProgress = soundclubEngine.subscribeProgress(() => {
+      runFrame();
+    });
+
     rafId = requestAnimationFrame(tick);
     return () => {
       syncWordSweepRef.current = null;
+      unsubProgress();
       cancelAnimationFrame(rafId);
     };
   }, [
@@ -1212,7 +1381,7 @@ export function FullPlayer({
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: '100%' }}
       transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
-      className="fixed inset-0 z-50 bg-[#0A0A0C] flex flex-col overflow-y-auto touch-pan-y overscroll-y-contain will-change-transform"
+      className="fixed inset-0 z-50 bg-[#0A0A0C] flex flex-col overflow-y-auto touch-pan-y overscroll-y-contain"
       role="dialog"
       aria-label="Pemutar Lagu Penuh"
     >
@@ -1231,7 +1400,7 @@ export function FullPlayer({
             type="button"
             onClick={onClose}
             aria-label="Tutup pemutar penuh"
-            className="min-w-[44px] min-h-[44px] rounded-full bg-white/8 backdrop-blur-xl border border-white/12 flex items-center justify-center text-[#F4F4F5] hover:bg-white/16 transition-colors shadow-sm shrink-0"
+            className="min-w-[44px] min-h-[44px] rounded-full bg-[#18181D]/95 border border-white/12 flex items-center justify-center text-[#F4F4F5] hover:bg-white/16 transition-colors shadow-sm shrink-0"
           >
             <ChevronDown size={22} />
           </button>
@@ -1266,10 +1435,10 @@ export function FullPlayer({
               onClick={() => setLyricsOpen((prev) => !prev)}
               aria-label={lyricsOpen ? 'Tutup lirik lagu' : 'Tampilkan lirik lagu'}
               aria-pressed={lyricsOpen}
-              className={`min-w-[44px] min-h-[44px] rounded-full backdrop-blur-xl border flex items-center justify-center transition-all shadow-sm active:scale-95 ${
+              className={`min-w-[44px] min-h-[44px] rounded-full border flex items-center justify-center transition-all shadow-sm active:scale-95 ${
                 lyricsOpen
                   ? 'bg-white text-black border-white shadow-[0_0_20px_rgba(255,255,255,0.3)]'
-                  : 'bg-white/8 border-white/12 text-[#F4F4F5] hover:bg-white/16'
+                  : 'bg-[#18181D]/95 border-white/12 text-[#F4F4F5] hover:bg-white/16'
               }`}
             >
               <Mic2 size={18} />
@@ -1278,7 +1447,7 @@ export function FullPlayer({
               type="button"
               onClick={() => onSaveToPlaylist(track)}
               aria-label="Simpan lagu ke playlist"
-              className="min-w-[44px] min-h-[44px] rounded-full bg-white/8 backdrop-blur-xl border border-white/12 flex items-center justify-center text-[#F4F4F5] hover:bg-white/16 transition-colors shadow-sm"
+              className="min-w-[44px] min-h-[44px] rounded-full bg-[#18181D]/95 border border-white/12 flex items-center justify-center text-[#F4F4F5] hover:bg-white/16 transition-colors shadow-sm"
             >
               <Plus size={19} />
             </button>
@@ -1286,7 +1455,7 @@ export function FullPlayer({
               type="button"
               onClick={() => onOpenSettings('settings')}
               aria-label="Pengaturan pemutar dan timer tidur"
-              className="min-w-[44px] min-h-[44px] rounded-full bg-white/8 backdrop-blur-xl border border-white/12 flex items-center justify-center text-[#F4F4F5] hover:bg-white/16 transition-colors shadow-sm"
+              className="min-w-[44px] min-h-[44px] rounded-full bg-[#18181D]/95 border border-white/12 flex items-center justify-center text-[#F4F4F5] hover:bg-white/16 transition-colors shadow-sm"
             >
               <Settings size={18} />
             </button>
@@ -1309,7 +1478,7 @@ export function FullPlayer({
                     needsInstantJumpRef.current = false;
                   }
                 }}
-                className="w-full h-[346px] sm:h-[388px] rounded-3xl bg-[#111115]/85 backdrop-blur-2xl ring-1 ring-white/[0.06] shadow-[0_24px_60px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden"
+                className="w-full h-[346px] sm:h-[388px] rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-[0_24px_60px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden"
               >
                 <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-2.5 border-b border-white/10 shrink-0">
                   <span className="text-xs font-semibold tracking-wide text-white/95 truncate">
@@ -1454,7 +1623,7 @@ export function FullPlayer({
                                         }
                                         lineWordSpanRefs.current[idx][wIdx] = el;
                                       }}
-                                      className="inline-block will-change-transform"
+                                      className="inline-block"
                                       style={{
                                         ['--p' as string]: '0%',
                                         ['--word-rest' as string]:
@@ -1595,7 +1764,7 @@ export function FullPlayer({
                         scale: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
                         opacity: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
                       }}
-                      className="w-full h-full will-change-transform"
+                      className="w-full h-full"
                     >
                       <TrackArtwork
                         src={track.artworkUrl}
@@ -1701,98 +1870,13 @@ export function FullPlayer({
             </div>
           </div>
 
-          {/* Elastic Timeline Scrubber with floating tabular-nums badge */}
-          <div className="space-y-1">
-            <div
-              ref={scrubberTrackRef}
-              role="slider"
-              tabIndex={0}
-              aria-label="Geser posisi lagu"
-              aria-valuemin={0}
-              aria-valuemax={Math.round(safeDuration)}
-              aria-valuenow={Math.round(displayScrubTime)}
-              onPointerEnter={() => setIsScrubHover(true)}
-              onPointerLeave={() => {
-                if (!isScrubbing) setIsScrubHover(false);
-              }}
-              onPointerDown={(e) => {
-                e.currentTarget.setPointerCapture(e.pointerId);
-                const rect = e.currentTarget.getBoundingClientRect();
-                const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                const targetSec = frac * safeDuration;
-                setIsScrubbing(true);
-                setScrubPreviewTime(targetSec);
-              }}
-              onPointerMove={(e) => {
-                if (!isScrubbing) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                setScrubPreviewTime(frac * safeDuration);
-              }}
-              onPointerUp={(e) => {
-                if (!isScrubbing) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                const targetSec = frac * safeDuration;
-                setIsScrubbing(false);
-                setScrubPreviewTime(null);
-                onSeek(targetSec);
-              }}
-              onPointerCancel={() => {
-                setIsScrubbing(false);
-                setScrubPreviewTime(null);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowRight') {
-                  e.preventDefault();
-                  onSeek(Math.min(safeDuration, currentTime + 5));
-                } else if (e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  onSeek(Math.max(0, currentTime - 5));
-                }
-              }}
-              className="relative py-3 cursor-pointer touch-none select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
-            >
-              {/* Floating timestamp tooltip during scrub/hover */}
-              <div
-                aria-hidden="true"
-                style={{ left: `${scrubPercent}%` }}
-                className={`pointer-events-none absolute -top-4 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[#18181E]/95 ring-1 ring-white/15 text-[11px] font-mono tabular-nums text-[#F4F4F5] shadow-lg transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                  isScrubbing || isScrubHover
-                    ? 'opacity-100 translate-y-0 scale-100'
-                    : 'opacity-0 translate-y-1 scale-95'
-                }`}
-              >
-                {formatDuration(displayScrubTime)}
-              </div>
-
-              <div
-                className={`relative w-full rounded-full bg-white/[0.14] overflow-visible transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                  isScrubbing || isScrubHover ? 'h-2' : 'h-1'
-                }`}
-              >
-                <div
-                  style={{ width: `${scrubPercent}%` }}
-                  className="h-full rounded-full bg-[#F4F4F5] transition-[background-color] duration-150"
-                />
-                <span
-                  aria-hidden="true"
-                  style={{ left: `${scrubPercent}%` }}
-                  className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-[0_2px_10px_rgba(0,0,0,0.65)] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                    isScrubbing
-                      ? 'w-4 h-4 ring-4 ring-white/25'
-                      : isScrubHover
-                      ? 'w-3.5 h-3.5 ring-2 ring-white/20'
-                      : 'w-2.5 h-2.5 opacity-90'
-                  }`}
-                />
-              </div>
-            </div>
-            <div className="flex items-center justify-between text-xs text-[#A1A1AA] font-mono tabular-nums">
-              <span>{formatDuration(displayScrubTime)}</span>
-              <span>{formatDuration(safeDuration)}</span>
-            </div>
-          </div>
+          {/* Isolated Elastic Timeline Scrubber subscribed directly to progress ticks */}
+          <FullPlayerScrubber
+            trackId={track.id}
+            fallbackDuration={safeDuration}
+            initialCurrentTime={currentTime}
+            onSeek={onSeek}
+          />
         </div>
 
         {/* Playback Controls with Repeat (Off / All / One) & Sleep Timer Quick Access */}
@@ -1931,25 +2015,11 @@ export function FullPlayer({
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleSmartHook}
-            aria-pressed={smartHookActive}
-            className={`min-h-[42px] px-3 rounded-2xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all active:scale-[0.98] ${
-              smartHookActive
-                ? 'bg-[#F4F4F5] text-[#0A0A0C] border-white shadow-[0_0_20px_rgba(255,255,255,0.22)]'
-                : 'bg-white/[0.04] text-[#E4E4E7] border-white/10 hover:bg-white/[0.09]'
-            }`}
-          >
-            <Zap size={14} aria-hidden="true" />
-            <span className="whitespace-nowrap font-sans">
-              {smartHookActive
-                ? smartHookRemainingSec !== null
-                  ? `Reff · ${smartHookRemainingSec}d`
-                  : 'Reff · Aktif'
-                : 'Putar Reff Saja'}
-            </span>
-          </button>
+          <SmartHookButton
+            smartHookActive={smartHookActive}
+            initialRemainingSec={smartHookRemainingSec}
+            onToggleSmartHook={onToggleSmartHook}
+          />
         </div>
 
         {/* Clean 2x2 Segmented Effect Selector */}
@@ -1980,4 +2050,4 @@ export function FullPlayer({
       </div>
     </motion.div>
   );
-}
+});

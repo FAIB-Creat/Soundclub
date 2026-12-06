@@ -1,4 +1,4 @@
-export const APP_VERSION = "4.6.2";
+export const APP_VERSION = "4.6.3";
 
 export interface ChangelogEntry {
   version: string;
@@ -8,6 +8,16 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "4.6.3",
+    date: "Desember 2026",
+    title: "Optimasi Pemutar Instan & Performa 60fps Android",
+    notes: [
+      "Resolusi stream paralel 3 server sekaligus dengan batas waktu 2,5 detik dan prioritas format M4A agar lagu cepat berbunyi.",
+      "Pemulihan otomatis instan ke pratinjau cadangan saat stream gagal atau tersendat lebih dari 2,5 detik.",
+      "Isolasi progres pemutar dan pengurangan lapisan blur berat agar navigasi dan animasi tetap mulus 60fps di Android WebView."
+    ]
+  },
   {
     version: "4.6.2",
     date: "Desember 2026",

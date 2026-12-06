@@ -2463,10 +2463,10 @@ test('Full studio duration lock (no 10s previews), Latin ID/US/Deezer search (no
   assert.equal(engineSource.includes('slot.el.readyState >= 3'), true);
 });
 
-test('Release v4.6.2 config parity, Soundway branding & assets, Organic Studio Splash Screen, and GitHub Releases SemVer auto-update are properly wired', async () => {
+test('Release v4.6.3 config parity, Soundway branding & assets, Organic Studio Splash Screen, and GitHub Releases SemVer auto-update are properly wired', async () => {
   // 1. Version & Soundway branding parity across package.json, metadata.json, capacitor configs, and src/version.ts
-  assert.equal(APP_VERSION, '4.6.2');
-  assert.equal(CHANGELOG[0]?.version, '4.6.2');
+  assert.equal(APP_VERSION, '4.6.3');
+  assert.equal(CHANGELOG[0]?.version, '4.6.3');
 
   const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
   const meta = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'metadata.json'), 'utf8'));
@@ -2479,14 +2479,14 @@ test('Release v4.6.2 config parity, Soundway branding & assets, Organic Studio S
   );
 
   assert.equal(pkg.name, 'soundway');
-  assert.equal(pkg.version, '4.6.2');
+  assert.equal(pkg.version, '4.6.3');
   assert.equal(meta.name, 'Soundway');
-  assert.equal(meta.version, '4.6.2');
+  assert.equal(meta.version, '4.6.3');
   assert.equal(capJson.appName, 'Soundway');
-  assert.equal(capJson.version, '4.6.2');
+  assert.equal(capJson.version, '4.6.3');
   assert.equal(capJson.appId, 'com.sounway.app');
   assert.equal(capTs.includes("appName: 'Soundway'"), true);
-  assert.equal(capTs.includes("version: '4.6.2'"), true);
+  assert.equal(capTs.includes("version: '4.6.3'"), true);
   assert.equal(webManifest.name, 'Soundway');
   assert.equal(webManifest.short_name, 'Soundway');
   assert.equal(webManifest.background_color, '#0A0A0C');
@@ -2649,8 +2649,8 @@ test('Release v4.6.2 config parity, Soundway branding & assets, Organic Studio S
     'utf8'
   );
 
-  assert.equal(gradleBuild.includes('versionCode 462'), true);
-  assert.equal(gradleBuild.includes('versionName "4.6.2"'), true);
+  assert.equal(gradleBuild.includes('versionCode 463'), true);
+  assert.equal(gradleBuild.includes('versionName "4.6.3"'), true);
   assert.equal(stringsXml.includes('<string name="app_name">Soundway</string>'), true);
   assert.equal(icBgValues.includes('#0A0A0C'), true);
   assert.equal(icBgDrawable.includes('#0A0A0C'), true);
@@ -2736,3 +2736,94 @@ test('Release v4.6.2 config parity, Soundway branding & assets, Organic Studio S
   const unsub = firebaseMod.subscribeAuth(() => {});
   unsub();
 });
+
+test('Soundway v4.6.3 production audio racing, 2-track prefetch, synced lyrics timeupdate, and Android background playback service are properly wired', () => {
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const catalogSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/musicCatalog.ts'),
+    'utf8'
+  );
+  const lyricsSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/lyricsService.ts'),
+    'utf8'
+  );
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  const fullPlayerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
+    'utf8'
+  );
+  const bridgeSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/nativePlaybackBridge.ts'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const mainActivityJava = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/com/sounway/app/MainActivity.java'),
+    'utf8'
+  );
+  const bgServiceJava = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/com/sounway/app/MusicPlaybackService.java'),
+    'utf8'
+  );
+  const bgPluginJava = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/com/sounway/app/SoundwayBackgroundPlugin.java'),
+    'utf8'
+  );
+  const manifestXml = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/AndroidManifest.xml'),
+    'utf8'
+  );
+  const gradleBuild = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/build.gradle'),
+    'utf8'
+  );
+  const releaseWorkflow = fs.readFileSync(
+    path.resolve(process.cwd(), '.github/workflows/release-apk.yml'),
+    'utf8'
+  );
+
+  // 1. Parallel JioSaavn + Piped/Invidious racing, 2-track concurrent pre-fetch & no previewUrl on server
+  assert.equal(serverSource.includes('.saavncdn.com'), true);
+  assert.equal(serverSource.includes('resolveJioSaavnStreamCandidate'), true);
+  assert.equal(serverSource.includes('previewUrl'), false);
+  assert.equal(catalogSource.includes('resolveJioSaavnStreamClient'), true);
+  assert.equal(catalogSource.includes('targets.slice(0, 2)'), true);
+
+  // 2. Deduplicated lyrics requests & audio timeupdate + RAF sync
+  assert.equal(lyricsSource.includes('inFlightLyricsRequests'), true);
+  assert.equal(fullPlayerSource.includes('soundclubEngine.subscribeProgress'), true);
+  assert.equal(engineSource.includes('public getActiveStreamUrl()'), true);
+
+  // 3. Capacitor native background bridge & App wiring
+  assert.equal(bridgeSource.includes("registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground')"), true);
+  assert.equal(bridgeSource.includes('hasSyncedTrackInSession'), true);
+  assert.equal(appSource.includes('syncNativePlaybackState'), true);
+  assert.equal(appSource.includes('registerNativeMediaActionHandlers'), true);
+  assert.equal(appSource.includes('getNativeTakeoverSnapshot'), true);
+
+  // 4. Android native WebView autoplay, Foreground Service, WakeLock/WifiLock, MediaSession & task-removal MediaPlayer takeover
+  assert.equal(mainActivityJava.includes('registerPlugin(SoundwayBackgroundPlugin.class)'), true);
+  assert.equal(mainActivityJava.includes('setMediaPlaybackRequiresUserGesture(false)'), true);
+  assert.equal(bgPluginJava.includes('name = "SoundwayBackground"'), true);
+  assert.equal(bgPluginJava.includes('syncPlaybackState'), true);
+  assert.equal(bgPluginJava.includes('getNativePlaybackSnapshot'), true);
+  assert.equal(bgServiceJava.includes('MediaSessionCompat'), true);
+  assert.equal(bgServiceJava.includes('NotificationCompat.MediaStyle'), true);
+  assert.equal(bgServiceJava.includes('PARTIAL_WAKE_LOCK'), true);
+  assert.equal(bgServiceJava.includes('WifiManager.WifiLock'), true);
+  assert.equal(bgServiceJava.includes('onTaskRemoved'), true);
+  assert.equal(bgServiceJava.includes('startNativeTakeoverPlayer'), true);
+  assert.equal(bgServiceJava.includes('ServiceCompat.startForeground'), true);
+
+  assert.equal(manifestXml.includes('android:name=".MusicPlaybackService"'), true);
+  assert.equal(manifestXml.includes('android:foregroundServiceType="mediaPlayback"'), true);
+  assert.equal(manifestXml.includes('android:stopWithTask="false"'), true);
+  assert.equal(manifestXml.includes('android.permission.POST_NOTIFICATIONS'), true);
+  assert.equal(manifestXml.includes('android.permission.ACCESS_WIFI_STATE'), true);
+  assert.equal(gradleBuild.includes('androidx.media:media:1.7.0'), true);
+  assert.equal(releaseWorkflow.includes("default: 'v4.6.3'"), true);
+});
+

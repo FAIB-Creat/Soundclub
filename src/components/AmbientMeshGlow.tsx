@@ -46,12 +46,13 @@ export function AmbientMeshGlow({
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, isLoading]);
 
+  const activeAnimating = isPlaying && !isLoading;
+
   const meshStyle: CSSProperties = {
-    filter: 'blur(80px)',
-    opacity: 0.22,
+    opacity: 0.34,
     transition:
       'background 450ms cubic-bezier(0.22, 1, 0.36, 1), opacity 450ms cubic-bezier(0.22, 1, 0.36, 1)',
-    background: `radial-gradient(circle at 26% 24%, ${glowColor} 0%, transparent 52%), radial-gradient(circle at 76% 32%, ${glowColor}CC 0%, transparent 48%), radial-gradient(circle at 52% 68%, ${glowColor}99 0%, transparent 56%)`,
+    background: `radial-gradient(circle at 26% 24%, ${glowColor}55 0%, ${glowColor}1A 34%, transparent 62%), radial-gradient(circle at 76% 32%, ${glowColor}45 0%, ${glowColor}14 32%, transparent 58%), radial-gradient(circle at 52% 68%, ${glowColor}38 0%, transparent 62%)`,
   };
 
   if (variant === 'fullscreen') {
@@ -63,7 +64,9 @@ export function AmbientMeshGlow({
         <div
           ref={containerRef}
           style={meshStyle}
-          className="absolute -inset-24 will-change-transform origin-center"
+          className={`absolute -inset-24 origin-center ${
+            activeAnimating ? 'will-change-transform' : ''
+          }`}
         />
         <div className="absolute inset-0 bg-gradient-to-b from-black/20 via-[#0A0A0C]/55 to-[#0A0A0C]/95" />
       </div>
@@ -78,7 +81,9 @@ export function AmbientMeshGlow({
       <div
         ref={containerRef}
         style={meshStyle}
-        className="absolute -inset-x-16 -top-24 h-[420px] will-change-transform origin-top"
+        className={`absolute -inset-x-16 -top-24 h-[420px] origin-top ${
+          activeAnimating ? 'will-change-transform' : ''
+        }`}
       />
       <div className="absolute inset-0 bg-gradient-to-b from-transparent via-[#0A0A0C]/35 to-[#0A0A0C]" />
     </div>

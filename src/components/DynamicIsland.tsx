@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ChevronUp, Disc3, Headphones, Lock, Pause, Play, SkipForward } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
@@ -148,7 +148,7 @@ function FluidSpectrumWaveform({
   );
 }
 
-export function DynamicIsland({
+export const DynamicIsland = memo(function DynamicIsland({
   currentTrack,
   isPlaying,
   isLoading = false,
@@ -174,6 +174,7 @@ export function DynamicIsland({
 
   const [activeLineIdx, setActiveLineIdx] = useState(-1);
   const [isLineGap, setIsLineGap] = useState(false);
+  const [liveCollapsedLyric, setLiveCollapsedLyric] = useState('');
 
   const shrinkTimerRef = useRef<number | null>(null);
   const expandedCollapseTimerRef = useRef<number | null>(null);
@@ -214,9 +215,49 @@ export function DynamicIsland({
     [syncedLines, currentTrack?.title, currentTrack?.artist]
   );
 
+  useEffect(() => {
+    if (!currentTrack || !showActiveLyrics || cleanSyncedLines.length === 0) {
+      setLiveCollapsedLyric('');
+      return;
+    }
+
+    const updateCollapsedLyric = (timeSec: number, durSec: number) => {
+      const totalDur = durSec > 20 ? durSec : trackDuration > 20 ? trackDuration : currentTrack.duration;
+      const offset = computeDurationDeltaOffset(
+        durSec > 20 ? durSec : undefined,
+        matchedLyricDuration
+      );
+      const timeline = evaluateLyricsTimeline(
+        cleanSyncedLines,
+        Math.max(0, timeSec - offset),
+        totalDur
+      );
+      const next =
+        timeline.mode === 'line' && timeline.activeIndex >= 0
+          ? cleanSyncedLines[timeline.activeIndex]?.text?.trim() || ''
+          : '';
+      setLiveCollapsedLyric((prev) => (prev === next ? prev : next));
+    };
+
+    const clock = soundclubEngine.getLiveLyricsClock();
+    updateCollapsedLyric(clock.time, trackDuration);
+
+    return soundclubEngine.subscribeProgress(({ currentTime, duration }) => {
+      updateCollapsedLyric(currentTime, duration);
+    });
+  }, [
+    currentTrack,
+    showActiveLyrics,
+    cleanSyncedLines,
+    matchedLyricDuration,
+    trackDuration,
+  ]);
+
+  const effectiveCollapsedLyric = liveCollapsedLyric || activeLyricText;
+
   const cleanFallbackLyric = useMemo(
-    () => filterMandarinPlainLyrics(activeLyricText, currentTrack?.title, currentTrack?.artist),
-    [activeLyricText, currentTrack?.title, currentTrack?.artist]
+    () => filterMandarinPlainLyrics(effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist),
+    [effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist]
   );
 
   const wordMetaPerLine = useMemo(
@@ -715,7 +756,7 @@ export function DynamicIsland({
           transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
           style={{
             transformOrigin: 'top center',
-            backgroundColor: 'rgba(12, 12, 15, 0.92)',
+            backgroundColor: 'rgba(18, 18, 21, 0.95)',
             transform: isDragging
               ? `translate3d(0px, ${dragOffsetY}px, 0) scale(${dismissPreview ? 0.94 : 1.01})`
               : undefined,
@@ -726,7 +767,9 @@ export function DynamicIsland({
               ? `inset 0 1px 0 rgba(255,255,255,0.12), inset 0 0 0 1px ${glowColor}26, 0 14px 40px -8px ${glowColor}50, 0 18px 44px rgba(0, 0, 0, 0.85)`
               : 'inset 0 1px 0 rgba(255,255,255,0.1), 0 14px 36px rgba(0, 0, 0, 0.82)',
           }}
-          className={`pointer-events-auto backdrop-blur-2xl border overflow-hidden select-none will-change-transform ${
+          className={`pointer-events-auto bg-[#121215]/95 border overflow-hidden select-none ${
+            isDragging || expanded ? 'will-change-transform' : ''
+          } ${
             isDragging
               ? ''
               : 'transition-[box-shadow,opacity,border-color] duration-[450ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
@@ -1066,7 +1109,7 @@ export function DynamicIsland({
                                     ref={(el) => {
                                       activeWordSpansRef.current[wIdx] = el;
                                     }}
-                                    className="inline-block will-change-transform"
+                                    className="inline-block"
                                     style={{
                                       ['--p' as string]: isLineGap ? '0%' : '0%',
                                       transition: 'filter 240ms ease-out',
@@ -1130,4 +1173,4 @@ export function DynamicIsland({
       </div>
     </>
   );
-}
+});

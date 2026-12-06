@@ -146,6 +146,8 @@ export function StudioSplashScreen({ onComplete }: StudioSplashScreenProps) {
             <img
               src="/logo.png"
               alt="Soundway"
+              loading="eager"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
             />

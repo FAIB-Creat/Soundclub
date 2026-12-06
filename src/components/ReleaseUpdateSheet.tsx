@@ -90,7 +90,7 @@ export function ReleaseUpdateSheet({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.22, ease: SHEET_EASE }}
           onClick={showUpdateView ? onDeferUpdate : onClose}
-          className="fixed inset-0 z-[85] bg-black/75 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4"
+          className="fixed inset-0 z-[85] bg-black/80 flex items-end sm:items-center justify-center sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label={showUpdateView ? 'Pembaruan Soundway Tersedia' : 'Catatan Rilis Soundway'}

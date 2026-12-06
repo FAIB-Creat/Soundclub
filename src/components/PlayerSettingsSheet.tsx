@@ -176,7 +176,7 @@ export function PlayerSettingsSheet({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.22, ease: SHEET_EASE }}
           onClick={onClose}
-          className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4"
+          className="fixed inset-0 z-[70] bg-black/80 flex items-end sm:items-center justify-center sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Menu Pengaturan Pemutar dan Sleep Timer"

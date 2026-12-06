@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AnimatePresence,
   motion,
@@ -25,7 +25,7 @@ interface MiniPlayerProps {
   isLoading: boolean;
   effect: SoundEffectMode;
   eightDActive?: boolean;
-  progressPercent: number;
+  progressPercent?: number;
   duration?: number;
   glowColor?: string;
   onExpand: () => void;
@@ -139,13 +139,68 @@ function LiveMicroEqualizer({
   );
 }
 
-export function MiniPlayer({
+function MiniPlayerProgressRing({
+  trackId,
+  initialPercent = 0,
+}: {
+  trackId: string;
+  initialPercent?: number;
+}) {
+  const circleRef = useRef<SVGCircleElement | null>(null);
+  const clampedInitial = Math.min(100, Math.max(0, initialPercent));
+  const initialOffset = RING_CIRCUMFERENCE * (1 - clampedInitial / 100);
+
+  useEffect(() => {
+    return soundclubEngine.subscribeProgress(({ currentTime, duration }) => {
+      const el = circleRef.current;
+      if (!el) return;
+      const pct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+      el.style.strokeDashoffset = (RING_CIRCUMFERENCE * (1 - pct / 100)).toFixed(2);
+    });
+  }, [trackId]);
+
+  return (
+    <svg
+      width={RING_SIZE}
+      height={RING_SIZE}
+      viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`}
+      aria-hidden="true"
+      className="absolute inset-0 -rotate-90 pointer-events-none"
+    >
+      <circle
+        cx={RING_SIZE / 2}
+        cy={RING_SIZE / 2}
+        r={RING_RADIUS}
+        fill="rgba(255,255,255,0.05)"
+        stroke="rgba(255,255,255,0.14)"
+        strokeWidth={RING_STROKE}
+      />
+      <circle
+        ref={circleRef}
+        cx={RING_SIZE / 2}
+        cy={RING_SIZE / 2}
+        r={RING_RADIUS}
+        fill="none"
+        stroke="#F4F4F5"
+        strokeWidth={RING_STROKE}
+        strokeLinecap="round"
+        strokeDasharray={RING_CIRCUMFERENCE}
+        strokeDashoffset={initialOffset}
+        style={{
+          transition: 'stroke-dashoffset 180ms linear',
+        }}
+      />
+    </svg>
+  );
+}
+
+export const MiniPlayer = memo(function MiniPlayer({
   track,
   isPlaying,
   isLoading,
   effect,
   eightDActive = false,
-  progressPercent,
+  progressPercent = 0,
   duration = 0,
   glowColor = '#E4E4E7',
   onExpand,
@@ -153,8 +208,6 @@ export function MiniPlayer({
   onNext,
   onPrev,
 }: MiniPlayerProps) {
-  const clamped = Math.min(100, Math.max(0, progressPercent));
-  const strokeDashoffset = RING_CIRCUMFERENCE * (1 - clamped / 100);
   const modeLabel = useMemo(
     () => getSonicModeLabel(effect, eightDActive),
     [effect, eightDActive]
@@ -249,14 +302,16 @@ export function MiniPlayer({
       return;
     }
 
-    const updateActiveLine = () => {
+    const updateActiveLine = (progTime?: number, progDur?: number) => {
       const clock = soundclubEngine.getLiveLyricsClock();
-      const totalDur = duration > 20 ? duration : track.duration;
+      const timeSec = progTime !== undefined ? progTime : clock.time;
+      const effDur = progDur && progDur > 20 ? progDur : duration;
+      const totalDur = effDur > 20 ? effDur : track.duration;
       const durationOffset = computeDurationDeltaOffset(
-        duration > 20 ? duration : undefined,
+        effDur > 20 ? effDur : undefined,
         lyricsData?.matchedDuration
       );
-      const calibratedTime = Math.max(0, clock.time - durationOffset);
+      const calibratedTime = Math.max(0, timeSec - durationOffset);
       const timeline = evaluateLyricsTimeline(lines, calibratedTime, totalDur);
 
       if (timeline.mode === 'line' && timeline.activeIndex >= 0) {
@@ -268,8 +323,9 @@ export function MiniPlayer({
     };
 
     updateActiveLine();
-    const timer = window.setInterval(updateActiveLine, 160);
-    return () => window.clearInterval(timer);
+    return soundclubEngine.subscribeProgress(({ currentTime, duration: progDur }) => {
+      updateActiveLine(currentTime, progDur);
+    });
   }, [lyricsData, isPlaying, isLoading, duration, track.duration]);
 
   // Periodically alternate between Live Lyric Ticker and Artist · Sonic Mode
@@ -297,12 +353,15 @@ export function MiniPlayer({
   const prevHintOpacity = useTransform(dragX, [14, 56], [0, 1]);
   const nextHintOpacity = useTransform(dragX, [-56, -14], [1, 0]);
   const isDraggingRef = useRef(false);
+  const [isDraggingCapsule, setIsDraggingCapsule] = useState(false);
 
   const handleDragStart = () => {
     isDraggingRef.current = true;
+    setIsDraggingCapsule(true);
   };
 
   const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    setIsDraggingCapsule(false);
     if (info.offset.x <= -54 || info.velocity.x <= -360) {
       onNext();
     } else if (info.offset.x >= 54 || info.velocity.x >= 360) {
@@ -331,9 +390,11 @@ export function MiniPlayer({
       <div
         ref={underglowRef}
         aria-hidden="true"
-        className="pointer-events-none absolute -inset-x-1 -bottom-2 top-1.5 rounded-full blur-xl transition-colors duration-500 will-change-transform"
+        className={`pointer-events-none absolute -inset-x-1 -bottom-2 top-1.5 rounded-full transition-colors duration-500 ${
+          isPlaying && !isLoading ? 'will-change-transform' : ''
+        }`}
         style={{
-          background: `radial-gradient(62% 115% at 18% 60%, ${glowColor}90 0%, ${glowColor}3D 46%, rgba(10,10,12,0) 82%)`,
+          background: `radial-gradient(62% 115% at 18% 60%, ${glowColor}5C 0%, ${glowColor}24 44%, rgba(10,10,12,0) 76%)`,
           opacity: 0.38,
           transform: 'scale(0.985)',
         }}
@@ -374,7 +435,9 @@ export function MiniPlayer({
           backgroundImage: `radial-gradient(circle at 12% 50%, ${glowColor}26 0%, transparent 56%)`,
           boxShadow: `0 16px 38px rgba(0, 0, 0, 0.76), 0 0 24px -8px ${glowColor}45`,
         }}
-        className="relative rounded-full bg-[#101015]/82 backdrop-blur-2xl overflow-hidden touch-pan-y select-none cursor-grab active:cursor-grabbing transition-[background-image,box-shadow] duration-500 will-change-transform"
+        className={`relative rounded-full bg-[#121215]/95 overflow-hidden touch-pan-y select-none cursor-grab active:cursor-grabbing transition-[background-image,box-shadow] duration-500 ${
+          isDraggingCapsule ? 'will-change-transform' : ''
+        }`}
       >
         {/* Subtle top inner glass specular highlight */}
         <div
@@ -497,37 +560,7 @@ export function MiniPlayer({
             aria-label={isLoading ? 'Menyiapkan audio' : isPlaying ? 'Jeda lagu' : 'Putar lagu'}
             className="relative w-11 h-11 rounded-full flex items-center justify-center text-[#F4F4F5] hover:bg-white/[0.06] active:scale-95 transition-transform shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
           >
-            <svg
-              width={RING_SIZE}
-              height={RING_SIZE}
-              viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`}
-              aria-hidden="true"
-              className="absolute inset-0 -rotate-90 pointer-events-none"
-            >
-              <circle
-                cx={RING_SIZE / 2}
-                cy={RING_SIZE / 2}
-                r={RING_RADIUS}
-                fill="rgba(255,255,255,0.05)"
-                stroke="rgba(255,255,255,0.14)"
-                strokeWidth={RING_STROKE}
-              />
-              <circle
-                cx={RING_SIZE / 2}
-                cy={RING_SIZE / 2}
-                r={RING_RADIUS}
-                fill="none"
-                stroke="#F4F4F5"
-                strokeWidth={RING_STROKE}
-                strokeLinecap="round"
-                strokeDasharray={RING_CIRCUMFERENCE}
-                strokeDashoffset={strokeDashoffset}
-                style={{
-                  transition: 'stroke-dashoffset 180ms linear',
-                  filter: `drop-shadow(0 0 5px rgba(255,255,255,0.72)) drop-shadow(0 0 8px ${glowColor}99)`,
-                }}
-              />
-            </svg>
+            <MiniPlayerProgressRing trackId={track.id} initialPercent={progressPercent} />
 
             <span className="relative z-10 flex items-center justify-center">
               {isLoading ? (
@@ -556,4 +589,4 @@ export function MiniPlayer({
       </motion.div>
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react';
+import { memo, useState, type CSSProperties } from 'react';
 import {
   ChevronLeft,
   Heart,
@@ -39,7 +39,7 @@ interface SearchViewProps {
   onSaveTrackToPlaylist: (track: Track) => void;
 }
 
-export function SearchView({
+export const SearchView = memo(function SearchView({
   query,
   onQueryChange,
   onSearchSubmit,
@@ -436,4 +436,4 @@ export function SearchView({
       )}
     </div>
   );
-}
+});
