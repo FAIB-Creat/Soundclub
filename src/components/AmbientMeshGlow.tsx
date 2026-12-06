@@ -50,7 +50,7 @@ export function AmbientMeshGlow({
     filter: 'blur(80px)',
     opacity: 0.22,
     transition:
-      'background 350ms cubic-bezier(0.22, 1, 0.36, 1), opacity 350ms cubic-bezier(0.22, 1, 0.36, 1)',
+      'background 450ms cubic-bezier(0.22, 1, 0.36, 1), opacity 450ms cubic-bezier(0.22, 1, 0.36, 1)',
     background: `radial-gradient(circle at 26% 24%, ${glowColor} 0%, transparent 52%), radial-gradient(circle at 76% 32%, ${glowColor}CC 0%, transparent 48%), radial-gradient(circle at 52% 68%, ${glowColor}99 0%, transparent 56%)`,
   };
 

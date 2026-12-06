@@ -240,12 +240,108 @@ export function isStrictTrackMatch(
   return scoreStrictTrackMatch(expectedTitle, expectedArtist, candTitle, candArtist) >= 0;
 }
 
+export const HARD_MAX_DURATION_DIFF_SEC = 4;
+
+const COMPILATION_OR_MULTI_SONG_PATTERNS: Array<{ re: RegExp; keyRe: RegExp }> = [
+  { re: /\bfull\s*album\b/i, keyRe: /\bfull\s*album\b/i },
+  { re: /\bcompilation\b/i, keyRe: /\bcompilation\b/i },
+  { re: /\bkompilasi\b/i, keyRe: /\bkompilasi\b/i },
+  { re: /\bplaylist\b/i, keyRe: /\bplaylist\b/i },
+  { re: /\b(?:part|pt\.?)\s*[2-9]\b/i, keyRe: /\b(?:part|pt\.?)\s*[2-9]\b/i },
+  { re: /\bmedley\b/i, keyRe: /\bmedley\b/i },
+  { re: /\bmash\s*up\b/i, keyRe: /\bmash\s*up\b/i },
+  { re: /\bnon[\s-]?stop\b/i, keyRe: /\bnon[\s-]?stop\b/i },
+  { re: /\bkumpulan\s+lagu\b/i, keyRe: /\bkumpulan\s+lagu\b/i },
+  { re: /\blagu\s+terbaik\b/i, keyRe: /\blagu\s+terbaik\b/i },
+  { re: /\bmixtape\b/i, keyRe: /\bmixtape\b/i },
+  { re: /\balbum\s+mix\b/i, keyRe: /\balbum\s+mix\b/i },
+  { re: /\bfull\s+tracklist\b/i, keyRe: /\bfull\s+tracklist\b/i },
+  { re: /\b[1-9]\s*(?:hours?|jam)\b/i, keyRe: /\b[1-9]\s*(?:hours?|jam)\b/i },
+];
+
+export function isCompilationOrMultiSongCandidate(
+  expectedTitle: string,
+  expectedArtist: string,
+  candTitle: string,
+  candUploader = ''
+): boolean {
+  const expectedCombined = `${expectedTitle} ${expectedArtist}`.toLowerCase();
+  const candCombined = `${candTitle} ${candUploader}`.toLowerCase();
+
+  for (const { re, keyRe } of COMPILATION_OR_MULTI_SONG_PATTERNS) {
+    if (re.test(candCombined) && !keyRe.test(expectedCombined)) {
+      return true;
+    }
+  }
+
+  // Strip parentheticals/brackets for separator inspection so e.g. "(Slowed + Reverb)" or "(feat. X & Y)" are checked cleanly
+  const candBase = stripParentheticals(candTitle).trim();
+  const expTitleHasPlus = /\+/.test(expectedTitle) || /\+/.test(expectedArtist);
+  if (/\s+\+\s+/.test(candBase) && !expTitleHasPlus) {
+    return true;
+  }
+
+  const expHasSlash = /\//.test(expectedTitle) || /\//.test(expectedArtist);
+  if (/\s+\/\s+/.test(candBase) && !expHasSlash) {
+    return true;
+  }
+
+  // Reject " & " inside a single-song candidate title (e.g. "Interaksi & Monokrom")
+  // while preserving legitimate artist collaborations ("Lady Gaga & Bruno Mars - Die With A Smile")
+  // and songs whose own expected title contains "&" ("Garam & Madu").
+  if (/\s+&\s+/.test(candBase) && !expectedTitle.includes('&')) {
+    const dashMatch = candBase.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    if (dashMatch) {
+      const lhs = dashMatch[1].trim();
+      const rhs = dashMatch[2].trim();
+      const rhsTokens = tokenizeWords(rhs);
+      const expTitleTokens = extractCoreTitleTokens(expectedTitle);
+      const rhsLooksLikeSongTitle =
+        expTitleTokens.length > 0 &&
+        expTitleTokens.some((tok) => rhsTokens.includes(tok));
+      const lhsHasAmp = /\s+&\s+/.test(lhs);
+      const rhsHasAmp = /\s+&\s+/.test(rhs);
+
+      if (rhsLooksLikeSongTitle) {
+        // Right side is the song title; reject if the song title itself joins two songs with " & "
+        if (rhsHasAmp) return true;
+        // If left side has " & ", only allow when expectedArtist itself has collaboration markers
+        if (
+          lhsHasAmp &&
+          !/(&|,|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\band\b|\/|\bx\b)/i.test(expectedArtist)
+        ) {
+          return true;
+        }
+      } else {
+        // Ambiguous dash split with " & " in title
+        return true;
+      }
+    } else {
+      // No "Artist - Title" separator and candidate title has " & " when expectedTitle does not
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function isExcludedNonStudioStreamCandidate(
   expectedTitle: string,
   expectedArtist: string,
   candTitle: string,
   candUploader: string
 ): boolean {
+  if (
+    isCompilationOrMultiSongCandidate(
+      expectedTitle,
+      expectedArtist,
+      candTitle,
+      candUploader
+    )
+  ) {
+    return true;
+  }
+
   const expectedCombined = `${expectedTitle} ${expectedArtist}`.toLowerCase();
   const candLower = candTitle.toLowerCase();
   const uploaderLower = candUploader.toLowerCase();
@@ -298,7 +394,8 @@ export function buildStudioStreamSearchQueries(
   if (primaryArtist && cleanTitle) {
     queries.push(`${primaryArtist} - ${cleanTitle} Topic`);
     queries.push(`${cleanTitle} ${primaryArtist} Official Audio`);
-    queries.push(`${cleanTitle} ${primaryArtist}`);
+    queries.push(`${primaryArtist} - ${cleanTitle} Official Audio`);
+    queries.push(`${primaryArtist} - ${cleanTitle}`);
   } else if (cleanTitle) {
     queries.push(`${cleanTitle} Official Audio`);
     queries.push(cleanTitle);
@@ -384,6 +481,21 @@ export function isWithinStrictDurationTolerance(
   return Math.abs(streamDuration - referenceDuration) <= maxToleranceSec;
 }
 
+export function isStrictVerifiedStreamDuration(
+  streamDuration: number,
+  officialDuration: number,
+  maxToleranceSec = HARD_MAX_DURATION_DIFF_SEC
+): boolean {
+  if (!Number.isFinite(officialDuration) || officialDuration <= 20) {
+    return Number.isFinite(streamDuration) && streamDuration > 20;
+  }
+  if (!Number.isFinite(streamDuration) || streamDuration <= 20) {
+    return false;
+  }
+  const ceiling = Math.min(maxToleranceSec, HARD_MAX_DURATION_DIFF_SEC);
+  return Math.abs(streamDuration - officialDuration) <= ceiling;
+}
+
 export function selectStudioAudioCandidates(
   rawItems: StudioCandidateInput[],
   expectedTitle: string,
@@ -391,6 +503,7 @@ export function selectStudioAudioCandidates(
   expectedDuration = 0,
   maxDurationDiffSec = 1.5
 ): RankedStudioCandidate[] {
+  const effectiveMaxDiff = Math.min(maxDurationDiffSec, HARD_MAX_DURATION_DIFF_SEC);
   const studioPool: RankedStudioCandidate[] = [];
 
   for (const item of rawItems) {
@@ -416,14 +529,26 @@ export function selectStudioAudioCandidates(
       continue;
     }
 
-    // Strict Studio Duration Matching: reject candidates whose duration differs > 1.5s from official/lyric metadata
+    // Strict Studio Duration Matching: NEVER allow deviation > effectiveMaxDiff (<= 4s hard ceiling)
     let durationBonus = 0;
-    if (expectedDuration > 20 && item.rawDuration > 0) {
-      const diff = Math.abs(item.rawDuration - expectedDuration);
-      if (diff > maxDurationDiffSec) {
-        continue;
+    if (expectedDuration > 20) {
+      if (item.rawDuration > 0) {
+        const diff = Math.abs(item.rawDuration - expectedDuration);
+        if (diff > effectiveMaxDiff) {
+          continue;
+        }
+        durationBonus =
+          diff <= 0.5
+            ? 70
+            : diff <= 1.5
+            ? 55
+            : diff <= 2.5
+            ? 35
+            : Math.max(8, Math.round(25 - diff * 4));
+      } else {
+        // Penalize unverified 0s durations so candidates with verified duration rank first
+        durationBonus = -25;
       }
-      durationBonus = diff <= 0.5 ? 60 : diff <= 1.0 ? 50 : 40;
     }
 
     const affinity = scoreAudioSourceAffinity(

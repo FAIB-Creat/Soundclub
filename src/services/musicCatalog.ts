@@ -13,7 +13,8 @@ import {
 } from '../utils/musicHelpers';
 import {
   buildStudioStreamSearchQueries,
-  isWithinStrictDurationTolerance,
+  HARD_MAX_DURATION_DIFF_SEC,
+  isStrictVerifiedStreamDuration,
   normalizeMatchText,
   scoreStrictTrackMatch,
   selectStudioAudioCandidates,
@@ -63,7 +64,10 @@ const INVIDIOUS_INSTANCES = [
   'https://vid.puffyan.us',
   'https://inv.nadeko.net',
   'https://invidious.nerdvpn.de',
+  'https://yewtu.be',
 ];
+
+export const CLIENT_STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 
 interface CachedStreamEntry {
   streamUrl: string;
@@ -71,17 +75,38 @@ interface CachedStreamEntry {
   candidateVideoIds?: string[];
   artworkUrl?: string;
   duration?: number;
+  officialDuration?: number;
+  expiresAt: number;
 }
-const MAX_STREAM_CACHE = 60;
+const MAX_STREAM_CACHE = 80;
 const streamCache = new Map<string, CachedStreamEntry>();
 
-function setStreamCache(key: string, entry: CachedStreamEntry): void {
+function setStreamCache(key: string, entry: Omit<CachedStreamEntry, 'expiresAt'> & { expiresAt?: number }): void {
   if (streamCache.has(key)) streamCache.delete(key);
-  streamCache.set(key, entry);
+  streamCache.set(key, {
+    ...entry,
+    expiresAt: entry.expiresAt ?? Date.now() + CLIENT_STREAM_CACHE_TTL_MS,
+  });
   if (streamCache.size > MAX_STREAM_CACHE) {
     const oldest = streamCache.keys().next().value;
     if (oldest !== undefined) streamCache.delete(oldest);
   }
+}
+
+function getValidCachedStreamEntry(track: Pick<Track, 'id' | 'title' | 'artist'>): CachedStreamEntry | null {
+  const now = Date.now();
+  const byId = streamCache.get(track.id);
+  if (byId) {
+    if (byId.expiresAt > now) return byId;
+    streamCache.delete(track.id);
+  }
+  const keyByTitle = getTrackCacheKey(track);
+  const byTitle = streamCache.get(keyByTitle);
+  if (byTitle) {
+    if (byTitle.expiresAt > now) return byTitle;
+    streamCache.delete(keyByTitle);
+  }
+  return null;
 }
 
 function getTrackCacheKey(track: Pick<Track, 'title' | 'artist'>): string {
@@ -3060,6 +3085,37 @@ function mergeVideoIds(...lists: Array<Array<string | undefined> | undefined>): 
   return out;
 }
 
+async function resolveOfficialStudioDurationClient(track: Track): Promise<number> {
+  if (typeof track.officialDuration === 'number' && track.officialDuration > 20) {
+    return Math.round(track.officialDuration);
+  }
+  if (track.source === 'itunes' && track.duration > 20) {
+    return Math.round(track.duration);
+  }
+
+  const term = `${track.title} ${track.artist}`.trim();
+  if (!term) return 0;
+
+  try {
+    const matches = await searchItunesMetadata(term, 5, 'ID');
+    let bestScore = -1;
+    let bestDur = 0;
+    for (const m of matches) {
+      if (!m.duration || m.duration <= 20) continue;
+      const sc = scoreStrictTrackMatch(track.title, track.artist, m.title, m.artist);
+      if (sc >= 0 && sc > bestScore) {
+        bestScore = sc;
+        bestDur = Math.round(m.duration);
+      }
+    }
+    if (bestDur > 20) return bestDur;
+  } catch {
+    // ignore iTunes fallback errors
+  }
+
+  return 0;
+}
+
 async function resolveTrackInternal(track: Track): Promise<Track> {
   const studioQueries = buildStudioStreamSearchQueries(track.title, track.artist);
   const query =
@@ -3069,9 +3125,15 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
     track.title;
   const collectedUrls: string[] = [];
   const serverVideoIds: string[] = [];
-  let resolvedDuration = track.duration;
+  let officialDuration =
+    typeof track.officialDuration === 'number' && track.officialDuration > 20
+      ? Math.round(track.officialDuration)
+      : track.source === 'itunes' && track.duration > 20
+      ? Math.round(track.duration)
+      : 0;
+  let resolvedDuration = officialDuration || track.duration;
 
-  // 1. Server Full-Track Parallel Race (/api/full-stream prioritizes Topic / Official Audio studio recordings)
+  // 1. Server Fast-Race (/api/stream runs parallel Promise.any across instances with 2.5s timeout & <=4s duration lock)
   if (isWebServerOrigin()) {
     try {
       const params = new URLSearchParams({
@@ -3079,19 +3141,26 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
         title: track.title,
         artist: track.artist,
       });
-      if (track.duration > 20) {
+      if (officialDuration > 20) {
+        params.set('duration', String(officialDuration));
+        params.set('verified', '1');
+      } else if (track.duration > 20) {
         params.set('duration', String(Math.round(track.duration)));
       }
       if (track.source === 'piped' && !track.artist && track.pipedVideoId) {
         params.set('videoId', track.pipedVideoId);
       }
-      const res = await fetchWithTimeout(`/api/full-stream?${params.toString()}`, 3200);
+      const res = await fetchWithTimeout(`/api/stream?${params.toString()}`, 8500);
       if (res.ok) {
         const json = (await res.json()) as {
           urls?: string[];
           videoIds?: string[];
           duration?: number;
+          officialDuration?: number;
         };
+        if (typeof json.officialDuration === 'number' && json.officialDuration > 20) {
+          officialDuration = Math.round(json.officialDuration);
+        }
         if (Array.isArray(json.urls)) {
           for (const u of json.urls) {
             if (u && !u.includes('itunes.apple.com') && !collectedUrls.includes(u)) {
@@ -3117,20 +3186,36 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
 
   const collectedVideoIds: string[] = mergeVideoIds(
     serverVideoIds,
-    track.candidateVideoIds,
-    serverVideoIds.length === 0 && track.source === 'piped' ? [track.pipedVideoId] : undefined
+    officialDuration > 20 && collectedUrls.length > 0 ? undefined : track.candidateVideoIds,
+    serverVideoIds.length === 0 && officialDuration <= 20 && track.source === 'piped'
+      ? [track.pipedVideoId]
+      : undefined
   );
 
   // 2. Client-side Piped/Invidious Parallel Race ONLY on native/static origins without /api/full-stream
   if (collectedUrls.length === 0 && !isWebServerOrigin()) {
-    if (collectedVideoIds.length === 0) {
-      const [topicCands, officialAudioCands] = await Promise.all([
-        searchPiped(studioQueries[0] || query, 8),
-        studioQueries[1] ? searchPiped(studioQueries[1], 8) : Promise.resolve([]),
-      ]);
-      const pipedCandidates = deduplicateTracks([...topicCands, ...officialAudioCands]);
-      const strictStudio = selectStudioAudioCandidates(
-        pipedCandidates
+    if (officialDuration <= 20) {
+      officialDuration = await resolveOfficialStudioDurationClient(track);
+    }
+    const targetDuration =
+      officialDuration > 20
+        ? officialDuration
+        : track.source !== 'piped' && track.duration > 20
+        ? Math.round(track.duration)
+        : 0;
+    if (officialDuration > 20) {
+      resolvedDuration = officialDuration;
+    }
+
+    const runClientSearchTier = async (queries: string[], maxDiffSec: number): Promise<string[]> => {
+      const settled = await Promise.allSettled(
+        queries.filter(Boolean).map((q) => searchPiped(q, 8))
+      );
+      const pooled = deduplicateTracks(
+        settled.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
+      );
+      const ranked = selectStudioAudioCandidates(
+        pooled
           .filter((cand) => Boolean(cand.pipedVideoId))
           .map((cand) => ({
             vid: cand.pipedVideoId as string,
@@ -3140,68 +3225,112 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
           })),
         track.title,
         track.artist,
-        track.duration,
-        1.5
+        targetDuration,
+        maxDiffSec
       );
+      const ids: string[] = [];
+      for (const entry of ranked.slice(0, 6)) {
+        if (!ids.includes(entry.videoId)) ids.push(entry.videoId);
+      }
+      return ids;
+    };
 
-      for (const entry of strictStudio.slice(0, 6)) {
-        if (!collectedVideoIds.includes(entry.videoId)) {
-          collectedVideoIds.push(entry.videoId);
-        }
-        if (entry.duration >= 50 && !resolvedDuration) {
-          resolvedDuration = entry.duration;
-        }
+    const verifyClientCandidateStreams = async (
+      vids: string[],
+      tightToleranceSec: number
+    ): Promise<{ urls: string[]; duration: number } | null> => {
+      const batch = vids.slice(0, 4);
+      if (batch.length === 0) return null;
+      let bestWithin4s: { urls: string[]; duration: number } | null = null;
+      try {
+        return await Promise.any(
+          batch.map(async (vid) => {
+            const candidate = await resolvePipedStreamWithMeta(vid);
+            if (candidate.urls.length === 0) throw new Error('Empty streams');
+            if (
+              !isStrictVerifiedStreamDuration(
+                candidate.duration,
+                targetDuration,
+                HARD_MAX_DURATION_DIFF_SEC
+              )
+            ) {
+              throw new Error('Duration outside ±4s ceiling');
+            }
+            if (
+              !bestWithin4s ||
+              (targetDuration > 20 &&
+                Math.abs(candidate.duration - targetDuration) <
+                  Math.abs(bestWithin4s.duration - targetDuration))
+            ) {
+              bestWithin4s = candidate;
+            }
+            if (
+              !isStrictVerifiedStreamDuration(
+                candidate.duration,
+                targetDuration,
+                tightToleranceSec
+              )
+            ) {
+              throw new Error('Outside tight tolerance');
+            }
+            return candidate;
+          })
+        );
+      } catch {
+        return bestWithin4s;
+      }
+    };
+
+    // Tier 1: tight 1.5s match on Topic / Official Audio
+    let tierIds =
+      collectedVideoIds.length > 0
+        ? [...collectedVideoIds]
+        : await runClientSearchTier([studioQueries[0] || query, studioQueries[1] || ''], 1.5);
+    let chosenMeta = tierIds.length > 0 ? await verifyClientCandidateStreams(tierIds, 1.5) : null;
+
+    // Tier 2: targeted "${artist} - ${title} Topic" & "${artist} - ${title} Official Audio" within <=4s ceiling
+    if (!chosenMeta) {
+      const tier2Ids = await runClientSearchTier(
+        [studioQueries[0] || '', studioQueries[2] || '', studioQueries[3] || ''],
+        HARD_MAX_DURATION_DIFF_SEC
+      );
+      for (const vid of tier2Ids) {
+        if (!collectedVideoIds.includes(vid)) collectedVideoIds.push(vid);
+      }
+      if (tier2Ids.length > 0) {
+        chosenMeta = await verifyClientCandidateStreams(tier2Ids, HARD_MAX_DURATION_DIFF_SEC);
+      }
+    } else {
+      for (const vid of tierIds) {
+        if (!collectedVideoIds.includes(vid)) collectedVideoIds.push(vid);
       }
     }
 
-    if (collectedVideoIds.length > 0) {
-      let fallbackMeta: { urls: string[]; duration: number } | null = null;
-      for (let i = 0; i < Math.min(collectedVideoIds.length, 6); i += 2) {
-        const batch = collectedVideoIds.slice(i, i + 2);
-        const settled = await Promise.allSettled(
-          batch.map((vid) => resolvePipedStreamWithMeta(vid))
-        );
-        let matchedStrict: { urls: string[]; duration: number } | null = null;
-        for (const res of settled) {
-          if (res.status !== 'fulfilled' || res.value.urls.length === 0) continue;
-          const candidate = res.value;
-          if (isWithinStrictDurationTolerance(candidate.duration, track.duration, 1.5)) {
-            if (!matchedStrict) matchedStrict = candidate;
-          } else if (
-            !fallbackMeta ||
-            (track.duration > 20 &&
-              candidate.duration > 20 &&
-              Math.abs(candidate.duration - track.duration) <
-                Math.abs((fallbackMeta.duration || 0) - track.duration))
-          ) {
-            fallbackMeta = candidate;
-          }
-        }
-        if (matchedStrict) {
-          for (const u of matchedStrict.urls) {
-            if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
-          }
-          if (matchedStrict.duration >= 50) resolvedDuration = matchedStrict.duration;
-          break;
-        }
+    if (chosenMeta && chosenMeta.urls.length > 0) {
+      for (const u of chosenMeta.urls) {
+        if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
       }
-      if (collectedUrls.length === 0 && fallbackMeta) {
-        for (const u of fallbackMeta.urls) {
-          if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
-        }
-        if (fallbackMeta.duration >= 50) resolvedDuration = fallbackMeta.duration;
-      }
+      if (chosenMeta.duration >= 50) resolvedDuration = chosenMeta.duration;
     }
   }
 
   const keyByTitle = getTrackCacheKey(track);
+  const finalOfficialDuration =
+    officialDuration > 20 ? officialDuration : track.officialDuration;
+  const finalDuration =
+    finalOfficialDuration && finalOfficialDuration > 20
+      ? finalOfficialDuration
+      : resolvedDuration || track.duration;
+
   if (collectedUrls.length > 0 || collectedVideoIds.length > 0) {
     const entry: CachedStreamEntry = {
       streamUrl: collectedUrls[0] || '',
       fallbackUrls: collectedUrls.slice(1),
       candidateVideoIds: collectedVideoIds,
       artworkUrl: track.artworkUrl,
-      duration: resolvedDuration,
+      duration: finalDuration,
+      ...(finalOfficialDuration ? { officialDuration: finalOfficialDuration } : {}),
+      expiresAt: Date.now() + CLIENT_STREAM_CACHE_TTL_MS,
     };
     setStreamCache(track.id, entry);
     setStreamCache(keyByTitle, entry);
@@ -3210,24 +3339,26 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
       streamUrl: entry.streamUrl,
       fallbackUrls: entry.fallbackUrls,
       candidateVideoIds: collectedVideoIds,
-      duration: resolvedDuration || track.duration,
+      duration: finalDuration,
+      ...(finalOfficialDuration ? { officialDuration: finalOfficialDuration } : {}),
     };
   }
 
-  return track;
+  return finalOfficialDuration
+    ? { ...track, duration: finalDuration, officialDuration: finalOfficialDuration }
+    : track;
 }
 
 export function hasCachedStream(track: Pick<Track, 'id' | 'title' | 'artist' | 'source' | 'streamUrl'>): boolean {
   if (track.source === 'local') return true;
-  const keyByTitle = getTrackCacheKey(track);
-  return streamCache.has(track.id) || streamCache.has(keyByTitle);
+  return Boolean(getValidCachedStreamEntry(track));
 }
 
 export function getCachedPlayableTrack(track: Track): Track | null {
   if (track.source === 'local') return track;
-  const keyByTitle = getTrackCacheKey(track);
-  const cached = streamCache.get(track.id) || streamCache.get(keyByTitle);
+  const cached = getValidCachedStreamEntry(track);
   if (!cached || !cached.streamUrl) return null;
+  const officialDuration = track.officialDuration ?? cached.officialDuration;
   return {
     ...track,
     streamUrl: cached.streamUrl,
@@ -3240,7 +3371,8 @@ export function getCachedPlayableTrack(track: Track): Track | null {
         : undefined
     ),
     artworkUrl: track.artworkUrl || cached.artworkUrl || '',
-    duration: cached.duration || track.duration,
+    duration: officialDuration || cached.duration || track.duration,
+    ...(officialDuration ? { officialDuration } : {}),
   };
 }
 
@@ -3253,21 +3385,38 @@ export async function resolveFreshBackupStreams(
   streamCache.delete(track.id);
   streamCache.delete(keyByTitle);
 
+  const officialDuration =
+    typeof track.officialDuration === 'number' && track.officialDuration > 20
+      ? Math.round(track.officialDuration)
+      : track.source === 'itunes' && track.duration > 20
+      ? Math.round(track.duration)
+      : 0;
+
   const candidateVideoIds = mergeVideoIds(
     track.candidateVideoIds,
     track.source === 'piped' ? [track.pipedVideoId] : undefined
   );
   const collectedUrls: string[] = [];
-  let resolvedDuration = track.duration;
+  const verifiedVideoIds: string[] = [];
+  let resolvedDuration = officialDuration || track.duration;
 
   if (candidateVideoIds.length > 0) {
     for (const vid of candidateVideoIds.slice(0, 3)) {
       const meta = await resolvePipedStreamWithMeta(vid).catch(() => ({ urls: [], duration: 0 }));
-      for (const u of meta.urls) {
-        if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
+      if (
+        officialDuration > 20 &&
+        !isStrictVerifiedStreamDuration(meta.duration, officialDuration, HARD_MAX_DURATION_DIFF_SEC)
+      ) {
+        continue;
       }
-      if (meta.duration >= 50 && !resolvedDuration) {
-        resolvedDuration = meta.duration;
+      if (meta.urls.length > 0) {
+        verifiedVideoIds.push(vid);
+        for (const u of meta.urls) {
+          if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
+        }
+        if (meta.duration >= 50 && !resolvedDuration) {
+          resolvedDuration = meta.duration;
+        }
       }
       if (collectedUrls.length >= 3) break;
     }
@@ -3281,7 +3430,7 @@ export async function resolveFreshBackupStreams(
         return {
           urls,
           videoIds: fresh.candidateVideoIds || candidateVideoIds,
-          duration: fresh.duration || resolvedDuration,
+          duration: fresh.officialDuration || fresh.duration || resolvedDuration,
         };
       }
     }
@@ -3291,16 +3440,18 @@ export async function resolveFreshBackupStreams(
   const entry: CachedStreamEntry = {
     streamUrl: collectedUrls[0],
     fallbackUrls: collectedUrls.slice(1),
-    candidateVideoIds,
+    candidateVideoIds: verifiedVideoIds.length > 0 ? verifiedVideoIds : candidateVideoIds,
     artworkUrl: track.artworkUrl,
     duration: resolvedDuration,
+    ...(officialDuration > 20 ? { officialDuration } : {}),
+    expiresAt: Date.now() + CLIENT_STREAM_CACHE_TTL_MS,
   };
   setStreamCache(track.id, entry);
   setStreamCache(keyByTitle, entry);
 
   return {
     urls: collectedUrls,
-    videoIds: candidateVideoIds,
+    videoIds: entry.candidateVideoIds || candidateVideoIds,
     duration: resolvedDuration,
   };
 }
@@ -3315,8 +3466,9 @@ export async function resolveTrackPlayable(
   }
 
   const keyByTitle = getTrackCacheKey(track);
-  const cached = streamCache.get(track.id) || streamCache.get(keyByTitle);
+  const cached = getValidCachedStreamEntry(track);
   if (cached) {
+    const officialDuration = track.officialDuration ?? cached.officialDuration;
     return {
       ...track,
       streamUrl: cached.streamUrl,
@@ -3329,7 +3481,8 @@ export async function resolveTrackPlayable(
           : undefined
       ),
       artworkUrl: track.artworkUrl || cached.artworkUrl || '',
-      duration: cached.duration || track.duration,
+      duration: officialDuration || cached.duration || track.duration,
+      ...(officialDuration ? { officialDuration } : {}),
     };
   }
 

@@ -61,15 +61,20 @@ import {
   pickBestSearchMatch,
 } from '../services/lyricsService';
 import {
+  AUTO_CROSSFADE_IN_MS,
+  AUTO_CROSSFADE_LEAD_SEC,
   AUTO_DJ_MIX_CROSSFADE_MS,
+  BACKGROUND_KEEP_ALIVE_INTERVAL_MS,
   computeSpatial8DOrbitState,
   EIGHT_D_BYPASS_FADE_SEC,
   EIGHT_D_MAX_PAN,
   EIGHT_D_ORBIT_HZ,
   evaluateIntroSilenceStep,
   evaluateOutroCrossfadeTrigger,
+  OUTRO_END_ADVANCE_SEC,
   soundclubEngine,
 } from '../audio/soundclubEngine';
+import { shouldAutoRecoverBoundary } from '../components/ErrorBoundary';
 import {
   areTitlesSimilar,
   computeSleepTimerVolumeFactor,
@@ -84,6 +89,8 @@ import {
 } from './musicHelpers';
 import {
   buildStudioStreamSearchQueries,
+  HARD_MAX_DURATION_DIFF_SEC,
+  isStrictVerifiedStreamDuration,
   isWithinStrictDurationTolerance,
   scoreAudioSourceAffinity,
   selectStudioAudioCandidates,
@@ -539,7 +546,7 @@ test('rankSearchResults puts authentic popular studio track #1 via Last.fm liste
   assert.equal(karaokeRanked[0].id, 'karaoke_1');
 });
 
-test('SearchView renders inline Teratas indicator, engine supports 2.5s exponential crossfade & 180ms/250ms manual micro-fade, and App/FullPlayer use 350ms cubic-bezier transitions', () => {
+test('SearchView renders inline Teratas indicator, engine supports 1.5s/1.2s dual-deck crossfade & 180ms/250ms manual micro-fade, and App/FullPlayer use 450ms cubic-bezier transitions', () => {
   const searchViewSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/SearchView.tsx'),
     'utf8'
@@ -559,7 +566,8 @@ test('SearchView renders inline Teratas indicator, engine supports 2.5s exponent
   );
 
   assert.equal(searchViewSource.includes(' · Teratas'), true);
-  assert.equal(engineSource.includes('AUTO_CROSSFADE_MS = 2500'), true);
+  assert.equal(engineSource.includes('AUTO_CROSSFADE_MS = 1500'), true);
+  assert.equal(engineSource.includes('AUTO_CROSSFADE_IN_MS = 1200'), true);
   assert.equal(engineSource.includes('MANUAL_MICRO_FADEOUT_MS = 180'), true);
   assert.equal(engineSource.includes('MANUAL_ATTACK_FADEIN_MS = 250'), true);
   assert.equal(engineSource.includes('exponentialRampToValueAtTime'), true);
@@ -569,8 +577,8 @@ test('SearchView renders inline Teratas indicator, engine supports 2.5s exponent
   assert.equal(appSource.includes('AmbientMeshGlow'), true);
   assert.equal(fullPlayerSource.includes('AmbientMeshGlow'), true);
   assert.equal(fullPlayerSource.includes('COVER_SLIDE_VARIANTS'), true);
-  assert.equal(fullPlayerSource.includes('duration: 0.35, ease: [0.22, 1, 0.36, 1]'), true);
-  assert.equal(ambientSource.includes('350ms cubic-bezier(0.22, 1, 0.36, 1)'), true);
+  assert.equal(fullPlayerSource.includes('duration: 0.45, ease: [0.22, 1, 0.36, 1]'), true);
+  assert.equal(ambientSource.includes('450ms cubic-bezier(0.22, 1, 0.36, 1)'), true);
   assert.equal(fullPlayerSource.includes('prevTrackIdRef'), true);
 });
 
@@ -1198,8 +1206,11 @@ test('evaluateIntroSilenceStep scans first 10s in 1.5s steps past low noise/rain
   assert.equal(s3.nextSilenceMs, 0);
 });
 
-test('evaluateOutroCrossfadeTrigger enforces strict Outro Guard (>15s and >=85%) before silence or remaining-time crossfade', () => {
-  // Under 15s -> must NEVER trigger even if duration is small or signal silent
+test('evaluateOutroCrossfadeTrigger waits until true end of audio (<= 0.8s after >15s) and never cuts early on lyrics or quiet outros', () => {
+  assert.equal(OUTRO_END_ADVANCE_SEC, 0.8);
+  assert.equal(AUTO_CROSSFADE_LEAD_SEC, 1.5);
+
+  // Under 15s -> must NEVER trigger even if signal silent
   const earlySong = evaluateOutroCrossfadeTrigger({
     currentTime: 10,
     duration: 200,
@@ -1213,53 +1224,36 @@ test('evaluateOutroCrossfadeTrigger enforces strict Outro Guard (>15s and >=85%)
   assert.equal(earlySong.inOutroWindow, false);
   assert.equal(earlySong.shouldTrigger, false);
 
-  // At 80% of 200s (160s < 170s = 85%) -> must NOT trigger even if near end
-  const before85 = evaluateOutroCrossfadeTrigger({
-    currentTime: 160,
+  // At 85%+ (175s of 200s) with long 25s instrumental outro & very quiet RMS -> must NOT trigger!
+  const quietInstrumentalOutro = evaluateOutroCrossfadeTrigger({
+    currentTime: 175,
     duration: 200,
-    lastLyricTime: 155,
+    lastLyricTime: 150,
+    rms: 0.001,
+    hasSignalObservation: true,
+    outroSilenceMs: 5000,
+    dtMs: 500,
+    alreadyTriggered: false,
+  });
+  assert.equal(quietInstrumentalOutro.shouldTrigger, false);
+  assert.equal(quietInstrumentalOutro.reason, 'none');
+
+  // Even at remaining = 1.4s (inside 1.5s pre-fade window) -> inOutroWindow is true, but advance wait holds until <= 0.8s or onended
+  const preEndFadeWindow = evaluateOutroCrossfadeTrigger({
+    currentTime: 198.6,
+    duration: 200,
     rms: 0.004,
     hasSignalObservation: true,
-    outroSilenceMs: 1500,
-    dtMs: 200,
-    alreadyTriggered: false,
-  });
-  assert.equal(before85.inOutroWindow, false);
-  assert.equal(before85.shouldTrigger, false);
-
-  // Past 85% (>=170s) and past lastLyricTime + 3s (173.5s) with RMS < 0.018 for 1.2s consecutive -> triggers!
-  const o1 = evaluateOutroCrossfadeTrigger({
-    currentTime: 173.5,
-    duration: 200,
-    lastLyricTime: 170,
-    rms: 0.008,
-    hasSignalObservation: true,
-    outroSilenceMs: 700,
-    dtMs: 550,
-    alreadyTriggered: false,
-  });
-  assert.equal(o1.inOutroWindow, true);
-  assert.equal(o1.shouldTrigger, true);
-  assert.equal(o1.reason, 'outro_silence');
-
-  // At 85.5% (171s), if final chord swells above 0.018 before 1.2s finishes, consecutive silence resets to 0
-  const oReset = evaluateOutroCrossfadeTrigger({
-    currentTime: 171,
-    duration: 200,
-    lastLyricTime: 168,
-    rms: 0.05,
-    hasSignalObservation: true,
-    outroSilenceMs: 900,
+    outroSilenceMs: 2000,
     dtMs: 100,
     alreadyTriggered: false,
   });
-  assert.equal(oReset.inOutroWindow, true);
-  assert.equal(oReset.nextSilenceMs, 0);
-  assert.equal(oReset.shouldTrigger, false);
+  assert.equal(preEndFadeWindow.inOutroWindow, true);
+  assert.equal(preEndFadeWindow.shouldTrigger, false);
 
-  // Remaining <= 3.0s inside >15s & >=85% guard -> triggers early crossfade
-  const oRemaining = evaluateOutroCrossfadeTrigger({
-    currentTime: 197.1,
+  // True audio end: remaining <= 0.8s after >15s -> triggers transition cleanly!
+  const trueAudioEnd = evaluateOutroCrossfadeTrigger({
+    currentTime: 199.3,
     duration: 200,
     rms: 0.12,
     hasSignalObservation: true,
@@ -1267,8 +1261,8 @@ test('evaluateOutroCrossfadeTrigger enforces strict Outro Guard (>15s and >=85%)
     dtMs: 16,
     alreadyTriggered: false,
   });
-  assert.equal(oRemaining.shouldTrigger, true);
-  assert.equal(oRemaining.reason, 'remaining_time');
+  assert.equal(trueAudioEnd.shouldTrigger, true);
+  assert.equal(trueAudioEnd.reason, 'remaining_time');
 });
 
 test('Smart Intro-Skip, RMS monitor, crossfadeToNextTrack, and background lyric prefetch are wired across engine and App', () => {
@@ -1954,7 +1948,7 @@ test('Persistent Master Volume Lock enforces sounway_volume across track changes
 
   // Verify crossfade fade-in targets getMasterVolumeScale(), never 1.0 or 100
   assert.equal(
-    engineSource.includes('this.animateChannelGain(activeSlot, 0.0001, targetMaster, durationMs, undefined, curve)'),
+    engineSource.includes('this.animateChannelGain(activeSlot, 0.001, targetMaster, durationMs, undefined, curve)'),
     true
   );
   assert.equal(
@@ -2122,7 +2116,7 @@ test('Per-device and per-uid taste storage isolates sounway_user_taste from sign
   assert.equal(searchViewSource.includes('onPlayTrack(track, results)'), false);
   assert.equal(engineSource.includes('scheduleStallReconnectWatchdog'), true);
   assert.equal(engineSource.includes('reconnectStreamAtPosition'), true);
-  assert.equal(engineSource.includes('OUTRO_DURATION_RATIO = 0.85'), true);
+  assert.equal(engineSource.includes('OUTRO_END_ADVANCE_SEC = 0.8'), true);
   assert.equal(engineSource.includes('OUTRO_MIN_ELAPSED_SEC = 15'), true);
   assert.equal(appSource.includes('buildPersonalizedRadioQueue'), true);
   assert.equal(appSource.includes('getCachedPlayableTrack'), true);
@@ -2213,9 +2207,19 @@ test('Adaptive Capsule & Lock Screen detects iOS/Android native islands, resolve
   const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
   assert.equal(settingsSource.includes('Tampilan Kapsul &amp; Layar Kunci'), true);
-  assert.equal(settingsSource.includes('Otomatis (Direkomendasikan)'), true);
-  assert.equal(settingsSource.includes('Selalu Kapsul Mini Sounway'), true);
-  assert.equal(settingsSource.includes('Hanya Panel Notifikasi & Lock Screen'), true);
+  assert.equal(settingsSource.includes("title: 'Otomatis'"), true);
+  assert.equal(settingsSource.includes("title: 'Kapsul Mini Sounway'"), true);
+  assert.equal(settingsSource.includes("title: 'Panel Sistem Saja'"), true);
+  assert.equal(settingsSource.includes('Sesuaikan dengan kapsul bawaan perangkat'), true);
+  assert.equal(settingsSource.includes('Tampilkan kapsul lirik melayang ringkas'), true);
+  assert.equal(settingsSource.includes('Hanya kontrol di layar kunci & notifikasi'), true);
+  assert.equal(settingsSource.includes('Direkomendasikan'), false);
+  assert.equal(settingsSource.includes('Sparkles'), false);
+  assert.equal(settingsSource.includes('<X '), false);
+  assert.equal(settingsSource.includes('bg-[#141417]'), true);
+  assert.equal(settingsSource.includes('bg-[#0C0C0E]'), true);
+  assert.equal(settingsSource.includes('divide-white/[0.06]'), true);
+  assert.equal(settingsSource.includes('onDragEnd'), true);
 
   assert.equal(islandSource.includes('CAPSULE_AUTO_SHRINK_MS'), true);
   assert.equal(islandSource.includes('CAPSULE_EXPANDED_AUTO_COLLAPSE_MS'), true);
@@ -2234,5 +2238,178 @@ test('Adaptive Capsule & Lock Screen detects iOS/Android native islands, resolve
   assert.equal(appSource.includes('effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp'), true);
 });
 
+test('100% end-of-audio playback (no premature lyric/officialDuration cut), 1.5s/1.2s Web Audio dual-deck crossfade, and 450ms visual transitions stay enforced', () => {
+  // 1) Long instrumental outro after final lyric (e.g. vocals end at 164s on a 195s track) plays 100% until final 0.8s
+  const instrumentalTail = evaluateOutroCrossfadeTrigger({
+    currentTime: 185,
+    duration: 195,
+    officialDuration: 190,
+    lastLyricTime: 164,
+    rms: 0.005,
+    hasSignalObservation: true,
+    outroSilenceMs: 4000,
+    dtMs: 16,
+    alreadyTriggered: false,
+  });
+  assert.equal(instrumentalTail.shouldTrigger, false);
 
+  // 2) Official duration metadata difference never prematurely cuts off actual stream before remaining <= 0.8s
+  const slightMetadataDiff = evaluateOutroCrossfadeTrigger({
+    currentTime: 189.5,
+    duration: 193,
+    officialDuration: 190,
+    rms: 0.22,
+    hasSignalObservation: true,
+    outroSilenceMs: 0,
+    dtMs: 16,
+    alreadyTriggered: false,
+  });
+  assert.equal(slightMetadataDiff.shouldTrigger, false);
 
+  // 3) Reaching final <= 0.8s of actual audio stream (after >15s) triggers transition
+  const trueEnd = evaluateOutroCrossfadeTrigger({
+    currentTime: 192.4,
+    duration: 193,
+    officialDuration: 190,
+    rms: 0.08,
+    hasSignalObservation: true,
+    outroSilenceMs: 0,
+    dtMs: 16,
+    alreadyTriggered: false,
+  });
+  assert.equal(trueEnd.shouldTrigger, true);
+  assert.equal(trueEnd.reason, 'remaining_time');
+
+  assert.equal(AUTO_CROSSFADE_IN_MS, 1200);
+  assert.equal(AUTO_CROSSFADE_LEAD_SEC, 1.5);
+  assert.equal(OUTRO_END_ADVANCE_SEC, 0.8);
+
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const catalogSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/musicCatalog.ts'),
+    'utf8'
+  );
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  const glowSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AmbientMeshGlow.tsx'),
+    'utf8'
+  );
+  const fullPlayerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'),
+    'utf8'
+  );
+  const islandSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/DynamicIsland.tsx'),
+    'utf8'
+  );
+
+  // Studio ±4s search filter stays strict while runtime mid-stream premature cutoffs are completely removed
+  assert.equal(HARD_MAX_DURATION_DIFF_SEC, 4);
+  assert.equal(isStrictVerifiedStreamDuration(446, 170), false);
+  assert.equal(serverSource.includes('resolveOfficialStudioDurationServer'), true);
+  assert.equal(serverSource.includes('HARD_MAX_DURATION_DIFF_SEC'), true);
+  assert.equal(serverSource.includes('fallbackStream'), false);
+  assert.equal(catalogSource.includes('resolveOfficialStudioDurationClient'), true);
+  assert.equal(catalogSource.includes('fallbackMeta'), false);
+
+  assert.equal(engineSource.includes('isHardOutroSafetyCapReached'), false);
+  assert.equal(engineSource.includes('OUTRO_MAX_AFTER_LYRIC_CAP_SEC'), false);
+  assert.equal(engineSource.includes("reason: 'outro_silence'"), false);
+  assert.equal(engineSource.includes('startPreEndOutgoingFade'), true);
+  assert.equal(engineSource.includes('exponentialRampToValueAtTime'), true);
+  assert.equal(engineSource.includes('linearRampToValueAtTime'), true);
+  assert.equal(engineSource.includes('AUTO_CROSSFADE_MS = 1500'), true);
+  assert.equal(engineSource.includes('AUTO_CROSSFADE_IN_MS = 1200'), true);
+
+  // 450ms visual & lyrics cross-dissolve verification
+  assert.equal(glowSource.includes('450ms cubic-bezier(0.22, 1, 0.36, 1)'), true);
+  assert.equal(fullPlayerSource.includes('duration: 0.45, ease: [0.22, 1, 0.36, 1]'), true);
+  assert.equal(islandSource.includes('duration: 0.45, ease: [0.22, 1, 0.36, 1]'), true);
+});
+
+test('Background audio keep-alive (2s heartbeat), silent ErrorBoundary recovery, and track-switch memory cleanup stay wired', () => {
+  assert.equal(BACKGROUND_KEEP_ALIVE_INTERVAL_MS, 2000);
+
+  const now = 10000;
+  assert.equal(shouldAutoRecoverBoundary([now - 500, now], now), true);
+  assert.equal(
+    shouldAutoRecoverBoundary([now - 3000, now - 2000, now - 1000, now - 500, now], now),
+    false
+  );
+
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  const boundarySource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/ErrorBoundary.tsx'),
+    'utf8'
+  );
+  const mainSource = fs.readFileSync(path.resolve(process.cwd(), 'src/main.tsx'), 'utf8');
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const mediaSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/mediaSessionService.ts'),
+    'utf8'
+  );
+
+  assert.equal(engineSource.includes('ensureBackgroundAudioKeepAlive'), true);
+  assert.equal(engineSource.includes('startBackgroundKeepAlive'), true);
+  assert.equal(engineSource.includes('setupBackgroundKeepAliveListeners'), true);
+  assert.equal(engineSource.includes('cleanupTrackResourcesOnSwitch'), true);
+  assert.equal(engineSource.includes('refreshAnalyserNode'), true);
+  assert.equal(engineSource.includes('revokeBlobUrlSafely'), true);
+  assert.equal(engineSource.includes('URL.revokeObjectURL'), true);
+
+  assert.equal(boundarySource.includes('componentDidCatch'), true);
+  assert.equal(boundarySource.includes('shouldAutoRecoverBoundary'), true);
+  assert.equal(boundarySource.includes('window.location.reload'), false);
+
+  assert.equal(mainSource.includes('<ErrorBoundary>'), true);
+  assert.equal(appSource.includes('<ErrorBoundary silent>'), true);
+  assert.equal(appSource.includes('ensureBackgroundAudioKeepAlive'), true);
+  assert.equal(mediaSource.includes('reinforceActiveMediaSession'), true);
+});
+
+test('Anti auto-pause guard (userIntentPlayRef), synchronous gesture unlock, fast Promise.any /api/stream (15-min cache), and /api/audio-proxy stalled Range recovery are properly wired', () => {
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  const catalogSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/musicCatalog.ts'),
+    'utf8'
+  );
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+
+  // Part 1: Explicit user-intent lock & silent pause auto-resume
+  assert.equal(appSource.includes('userIntentPlayRef'), true);
+  assert.equal(appSource.includes('soundclubEngine.setUserIntentPlay(false)'), true);
+  assert.equal(appSource.includes('soundclubEngine.unlockAudioForUserGesture()'), true);
+  assert.equal(engineSource.includes('private userIntentPlay = false'), true);
+  assert.equal(engineSource.includes('public setUserIntentPlay('), true);
+  assert.equal(engineSource.includes('public getUserIntentPlay('), true);
+  assert.equal(engineSource.includes('this.userIntentPlay && this.wantsPlay && !el.ended'), true);
+  assert.equal(engineSource.includes('internalSrcSwapCount'), true);
+
+  // Part 2: Parallel Promise.any /api/stream resolver + 2.5s timeout + 15-min cache + /api/audio-proxy Range fallback
+  assert.equal(serverSource.includes("app.get('/api/stream'"), true);
+  assert.equal(serverSource.includes('RACE_TIMEOUT_MS = 2500'), true);
+  assert.equal(serverSource.includes('SERVER_STREAM_CACHE_TTL_MS = 15 * 60 * 1000'), true);
+  assert.equal(serverSource.includes('verifyBatchCandidatesFastRace'), true);
+  assert.equal(serverSource.includes('Promise.any(tasks)'), true);
+  assert.equal(serverSource.includes("redirect: 'manual'"), true);
+  assert.equal(serverSource.includes("'Accept-Ranges'"), true);
+  assert.equal(serverSource.includes("'Content-Range'"), true);
+
+  assert.equal(catalogSource.includes('CLIENT_STREAM_CACHE_TTL_MS = 15 * 60 * 1000'), true);
+  assert.equal(catalogSource.includes('/api/stream?'), true);
+  assert.equal(catalogSource.includes('getValidCachedStreamEntry'), true);
+
+  assert.equal(engineSource.includes("el.addEventListener('stalled', () => handleBufferingEvent(2500))"), true);
+  assert.equal(engineSource.includes('/api/audio-proxy?url='), true);
+  assert.equal(engineSource.includes('reconnectStreamAtPosition'), true);
+});

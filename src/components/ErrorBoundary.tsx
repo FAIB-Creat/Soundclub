@@ -1,41 +1,124 @@
 import React from 'react';
 
+export const ERROR_BOUNDARY_WINDOW_MS = 4000;
+export const ERROR_BOUNDARY_MAX_RAPID_RECOVERIES = 4;
+
+export function shouldAutoRecoverBoundary(
+  recentTimestamps: number[],
+  nowMs: number
+): boolean {
+  const withinWindow = recentTimestamps.filter(
+    (ts) => nowMs - ts <= ERROR_BOUNDARY_WINDOW_MS
+  );
+  return withinWindow.length <= ERROR_BOUNDARY_MAX_RAPID_RECOVERIES;
+}
+
+interface ErrorBoundaryProps {
+  children: React.ReactNode;
+  silent?: boolean;
+}
+
 interface ErrorBoundaryState {
   hasError: boolean;
+  isRecovering: boolean;
+  recoveryEpoch: number;
 }
 
 export class ErrorBoundary extends React.Component<
-  { children: React.ReactNode },
+  ErrorBoundaryProps,
   ErrorBoundaryState
 > {
-  constructor(props: { children: React.ReactNode }) {
+  private recentErrorTimes: number[] = [];
+  private recoverTimer: number | null = null;
+
+  constructor(props: ErrorBoundaryProps) {
     super(props);
-    this.state = { hasError: false };
+    this.state = {
+      hasError: false,
+      isRecovering: false,
+      recoveryEpoch: 0,
+    };
   }
 
-  static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
+  static getDerivedStateFromError(): Partial<ErrorBoundaryState> {
+    return {
+      hasError: true,
+      isRecovering: true,
+    };
   }
+
+  componentDidCatch(): void {
+    if (typeof window === 'undefined') return;
+    const now = Date.now();
+    this.recentErrorTimes = [
+      ...this.recentErrorTimes.filter((ts) => now - ts <= ERROR_BOUNDARY_WINDOW_MS),
+      now,
+    ];
+
+    if (this.recoverTimer !== null) {
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = null;
+    }
+
+    const canAutoRecover = shouldAutoRecoverBoundary(this.recentErrorTimes, now);
+    const delayMs = canAutoRecover ? 48 : 2200;
+
+    // Auto-recover UI cleanly without ever pausing or interrupting active audio playback
+    this.recoverTimer = window.setTimeout(() => {
+      this.recoverTimer = null;
+      if (!canAutoRecover) {
+        this.recentErrorTimes = [];
+      }
+      this.setState((prev) => ({
+        hasError: false,
+        isRecovering: false,
+        recoveryEpoch: prev.recoveryEpoch + 1,
+      }));
+    }, delayMs);
+  }
+
+  componentWillUnmount(): void {
+    if (this.recoverTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = null;
+    }
+  }
+
+  private handleManualRecover = () => {
+    this.recentErrorTimes = [];
+    if (this.recoverTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = null;
+    }
+    this.setState((prev) => ({
+      hasError: false,
+      isRecovering: false,
+      recoveryEpoch: prev.recoveryEpoch + 1,
+    }));
+  };
 
   render() {
     if (this.state.hasError) {
+      if (this.props.silent || this.state.isRecovering) {
+        return null;
+      }
       return (
         <div className="min-h-screen bg-[#0A0A0C] text-[#F4F4F5] flex flex-col items-center justify-center p-6 text-center">
-          <h1 className="text-xl font-semibold mb-2">Terjadi Gangguan Ringan</h1>
-          <p className="text-sm text-[#A1A1AA] mb-6 max-w-xs">
-            Pemutar audio mengalami kendala sementara. Muat ulang halaman untuk melanjutkan.
+          <h1 className="text-lg font-semibold mb-2">Memulihkan Tampilan</h1>
+          <p className="text-sm text-[#A1A1AA] mb-5 max-w-xs">
+            Audio tetap berjalan. Ketuk tombol di bawah jika tampilan belum muncul kembali.
           </p>
           <button
             type="button"
-            onClick={() => window.location.reload()}
-            className="px-5 py-2.5 rounded-full bg-[#F4F4F5] text-[#0A0A0C] text-sm font-semibold active:scale-95 transition-transform"
+            onClick={this.handleManualRecover}
+            className="min-h-[44px] px-5 py-2.5 rounded-full bg-[#F4F4F5] text-[#0A0A0C] text-sm font-semibold active:scale-95 transition-transform"
           >
-            Muat Ulang
+            Pulihkan Tampilan
           </button>
         </div>
       );
     }
 
-    return this.props.children;
+    return <React.Fragment key={this.state.recoveryEpoch}>{this.props.children}</React.Fragment>;
   }
 }

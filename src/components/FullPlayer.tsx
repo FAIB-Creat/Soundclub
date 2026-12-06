@@ -1354,8 +1354,17 @@ export function FullPlayer({
                       <Loader2 size={24} className="animate-spin text-white" />
                       <p className="text-xs font-medium">Memuat lirik lagu...</p>
                     </div>
-                  ) : lyricsData && lyricsData.syncedLines.length > 0 ? (
-                    <div key={track.id} className="space-y-3.5 py-14">
+                  ) : (
+                    <AnimatePresence mode="wait" initial={false}>
+                      {lyricsData && lyricsData.syncedLines.length > 0 ? (
+                        <motion.div
+                          key={track.id}
+                          initial={{ opacity: 0, y: 8 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -8 }}
+                          transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+                          className="space-y-3.5 py-14"
+                        >
                       {lyricsData.syncedLines.map((line, idx) => {
                         const isLineActive = idx === activeLyricIndex;
                         const isSingingLine = isLineActive && !isLyricGap;
@@ -1486,9 +1495,16 @@ export function FullPlayer({
                           </button>
                         );
                       })}
-                    </div>
-                  ) : plainLinesArray.length > 0 ? (
-                    <div key={`${track.id}_plain`} className="space-y-3.5 py-6">
+                        </motion.div>
+                      ) : plainLinesArray.length > 0 ? (
+                        <motion.div
+                          key={`${track.id}_plain`}
+                          initial={{ opacity: 0, y: 8 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -8 }}
+                          transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+                          className="space-y-3.5 py-6"
+                        >
                       {plainLinesArray.map((lineText, idx) => {
                         const cleanLine = lineText.trim();
                         if (!cleanLine) return <div key={idx} className="h-2" />;
@@ -1523,19 +1539,28 @@ export function FullPlayer({
                           </div>
                         );
                       })}
-                    </div>
-                  ) : (
-                    <div className="h-full flex flex-col items-center justify-center text-center px-4 gap-2.5 text-white/55">
-                      <Mic2 size={26} className="opacity-45" />
-                      <p className="text-sm font-medium text-white/75">
-                        {lyricsData?.instrumental
-                          ? 'Track instrumental tanpa lirik'
-                          : 'Lirik belum tersedia untuk lagu ini'}
-                      </p>
-                      <p className="text-xs text-white/45">
-                        Ketuk ikon mikrofon di atas untuk kembali ke sampul album
-                      </p>
-                    </div>
+                        </motion.div>
+                      ) : (
+                        <motion.div
+                          key={`${track.id}_empty`}
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+                          className="h-full flex flex-col items-center justify-center text-center px-4 gap-2.5 text-white/55"
+                        >
+                          <Mic2 size={26} className="opacity-45" />
+                          <p className="text-sm font-medium text-white/75">
+                            {lyricsData?.instrumental
+                              ? 'Track instrumental tanpa lirik'
+                              : 'Lirik belum tersedia untuk lagu ini'}
+                          </p>
+                          <p className="text-xs text-white/45">
+                            Ketuk ikon mikrofon di atas untuk kembali ke sampul album
+                          </p>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
                   )}
                 </div>
               </motion.div>
@@ -1566,9 +1591,9 @@ export function FullPlayer({
                       animate="center"
                       exit="exit"
                       transition={{
-                        x: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
-                        scale: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
-                        opacity: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
+                        x: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
+                        scale: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
+                        opacity: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
                       }}
                       className="w-full h-full will-change-transform"
                     >
@@ -1620,7 +1645,7 @@ export function FullPlayer({
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+                transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
                 className="min-w-0 flex-1"
               >
                 <h2 className="text-xl sm:text-2xl font-bold text-[#F4F4F5] truncate">

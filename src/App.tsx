@@ -770,6 +770,9 @@ export default function App() {
 
       const remMs = Math.max(0, active.endsAtMs - Date.now());
       if (remMs <= 0) {
+        userIntentPlayRef.current = false;
+        shouldAutoPlayRef.current = false;
+        soundclubEngine.setUserIntentPlay(false);
         soundclubEngine.pausePlayback();
         soundclubEngine.setSleepFadeFactor(1);
         setSleepTimerState(null);
@@ -797,6 +800,7 @@ export default function App() {
   }, [sleepTimerState]);
 
   const playSessionIdRef = useRef(0);
+  const userIntentPlayRef = useRef(false);
   const shouldAutoPlayRef = useRef(false);
   const playAbortControllerRef = useRef<AbortController | null>(null);
   const skipDebounceTimerRef = useRef<number | null>(null);
@@ -829,7 +833,15 @@ export default function App() {
     const unsubEngine = soundclubEngine.subscribe((snap) => {
       masterVolumeRef.current = snap.masterVolume;
       setMasterVolume(snap.masterVolume);
-      setEngineState(snap);
+      const guardedSnap: EngineSnapshot =
+        userIntentPlayRef.current &&
+        soundclubEngine.getUserIntentPlay() &&
+        !snap.isPlaying &&
+        currentTrackRef.current &&
+        soundclubEngine.hasActiveSourceForTrack(currentTrackRef.current.id)
+          ? { ...snap, isPlaying: true }
+          : snap;
+      setEngineState(guardedSnap);
     });
     const unsubAutoDisable = soundclubEngine.subscribeEightDAutoDisable((msg) => {
       showAudioToast(msg);
@@ -1111,24 +1123,31 @@ export default function App() {
             track.id,
             extractLyricBoundaryTimes(cachedLyrics),
             sessionId,
-            cachedLyrics.syncedLines
+            cachedLyrics.syncedLines,
+            lockedLyricDuration || track.officialDuration
           );
         } else {
           lyricsReadyPromise = fetchTrackLyrics(
             track.title,
             track.artist,
             controller.signal,
-            track.duration
+            track.officialDuration || track.duration
           )
             .then((res) => {
               if (!controller.signal.aborted && sessionId === playSessionIdRef.current) {
                 setActiveTrackLyrics(res.syncedLines || []);
                 setActiveMatchedLyricDuration(res.matchedDuration);
+                const resolvedOfficialDur =
+                  track.officialDuration ||
+                  (res.matchedDuration && res.matchedDuration > 20
+                    ? res.matchedDuration
+                    : undefined);
                 soundclubEngine.setTrackLyricBounds(
                   track.id,
                   extractLyricBoundaryTimes(res),
                   sessionId,
-                  res.syncedLines
+                  res.syncedLines,
+                  resolvedOfficialDur
                 );
                 if (res.matchedDuration && res.matchedDuration > 20) {
                   lockedLyricDuration = res.matchedDuration;
@@ -1141,15 +1160,36 @@ export default function App() {
         }
 
         try {
-          const durationLockedInitial =
-            lockedLyricDuration > 20 ? { ...track, duration: lockedLyricDuration } : track;
+          const effectiveOfficialInitial =
+            lockedLyricDuration > 20
+              ? lockedLyricDuration
+              : track.officialDuration && track.officialDuration > 20
+              ? track.officialDuration
+              : undefined;
+          const durationLockedInitial: Track = effectiveOfficialInitial
+            ? { ...track, duration: effectiveOfficialInitial, officialDuration: effectiveOfficialInitial }
+            : track;
           const cachedReady = getCachedPlayableTrack(durationLockedInitial);
           if (cachedReady) {
             if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
-            currentTrackRef.current = cachedReady;
-            setCurrentTrack(cachedReady);
+            const cappedReady: Track = effectiveOfficialInitial
+              ? {
+                  ...cachedReady,
+                  duration: cachedReady.officialDuration || effectiveOfficialInitial,
+                  officialDuration: cachedReady.officialDuration || effectiveOfficialInitial,
+                }
+              : cachedReady;
+            currentTrackRef.current = cappedReady;
+            setCurrentTrack(cappedReady);
+            if (cappedReady.officialDuration && cappedReady.officialDuration > 20) {
+              soundclubEngine.setTrackOfficialDuration(
+                cappedReady.id,
+                cappedReady.officialDuration,
+                sessionId
+              );
+            }
             soundclubEngine.lockMasterVolume(masterVolumeRef.current);
-            await soundclubEngine.playTrack(cachedReady, resolvedEffect, sessionId);
+            await soundclubEngine.playTrack(cappedReady, resolvedEffect, sessionId);
             return;
           }
 
@@ -1162,14 +1202,35 @@ export default function App() {
             if (fastDur > 20) lockedLyricDuration = fastDur;
           }
 
-          const durationLockedTrack =
-            lockedLyricDuration > 20 ? { ...track, duration: lockedLyricDuration } : track;
+          const effectiveOfficialDur =
+            track.officialDuration && track.officialDuration > 20
+              ? track.officialDuration
+              : lockedLyricDuration > 20
+              ? lockedLyricDuration
+              : undefined;
+          const durationLockedTrack: Track = effectiveOfficialDur
+            ? { ...track, duration: effectiveOfficialDur, officialDuration: effectiveOfficialDur }
+            : track;
           const resolved = await resolveTrackPlayable(durationLockedTrack, controller.signal);
           if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
-          currentTrackRef.current = resolved;
-          setCurrentTrack(resolved);
+          const finalOfficialDur =
+            resolved.officialDuration ||
+            effectiveOfficialDur ||
+            (lockedLyricDuration > 20 ? lockedLyricDuration : undefined);
+          const finalTrack: Track = finalOfficialDur
+            ? {
+                ...resolved,
+                duration: finalOfficialDur,
+                officialDuration: finalOfficialDur,
+              }
+            : resolved;
+          currentTrackRef.current = finalTrack;
+          setCurrentTrack(finalTrack);
+          if (finalOfficialDur && finalOfficialDur > 20) {
+            soundclubEngine.setTrackOfficialDuration(finalTrack.id, finalOfficialDur, sessionId);
+          }
           soundclubEngine.lockMasterVolume(masterVolumeRef.current);
-          await soundclubEngine.playTrack(resolved, resolvedEffect, sessionId);
+          await soundclubEngine.playTrack(finalTrack, resolvedEffect, sessionId);
         } catch (err) {
           if (
             controller.signal.aborted ||
@@ -1203,16 +1264,25 @@ export default function App() {
       effectOverride?: SoundEffectMode,
       isCustomPlaylist = false
     ) => {
-      // Immediate synchronous audio unlock inside user click gesture
-      shouldAutoPlayRef.current = true;
-      soundclubEngine.unlockAudioForUserGesture();
-
       // Zero-cancel guard: if user taps the currently loaded/loading track, toggle play/pause cleanly
       if (currentTrackRef.current?.id === track.id) {
         if (skipDebounceTimerRef.current === null && soundclubEngine.isTrackLoading(track.id)) {
+          userIntentPlayRef.current = true;
+          shouldAutoPlayRef.current = true;
+          soundclubEngine.unlockAudioForUserGesture();
           return;
         }
         if (soundclubEngine.hasActiveSourceForTrack(track.id)) {
+          const isCurrentlyPlaying = soundclubEngine.getLiveLyricsClock().isPlaying;
+          if (isCurrentlyPlaying) {
+            userIntentPlayRef.current = false;
+            shouldAutoPlayRef.current = false;
+            soundclubEngine.setUserIntentPlay(false);
+          } else {
+            userIntentPlayRef.current = true;
+            shouldAutoPlayRef.current = true;
+            soundclubEngine.unlockAudioForUserGesture();
+          }
           if (effectOverride) {
             soundclubEngine.setEffect(effectOverride);
           }
@@ -1220,6 +1290,11 @@ export default function App() {
           return;
         }
       }
+
+      // Immediate synchronous audio unlock inside user click gesture BEFORE async fetch(...)
+      userIntentPlayRef.current = true;
+      shouldAutoPlayRef.current = true;
+      soundclubEngine.unlockAudioForUserGesture();
 
       const now = Date.now();
       const isRapidTap = now - lastTrackDispatchAtRef.current < 180;
@@ -1356,10 +1431,23 @@ export default function App() {
     }
     const activeTrack = currentTrackRef.current;
     if (soundclubEngine.hasActiveSourceForTrack(activeTrack?.id)) {
+      const isCurrentlyPlaying = soundclubEngine.getLiveLyricsClock().isPlaying;
+      if (isCurrentlyPlaying) {
+        userIntentPlayRef.current = false;
+        shouldAutoPlayRef.current = false;
+        soundclubEngine.setUserIntentPlay(false);
+      } else {
+        userIntentPlayRef.current = true;
+        shouldAutoPlayRef.current = true;
+        soundclubEngine.unlockAudioForUserGesture();
+      }
       soundclubEngine.togglePlayPause();
       return;
     }
     if (activeTrack) {
+      userIntentPlayRef.current = true;
+      shouldAutoPlayRef.current = true;
+      soundclubEngine.unlockAudioForUserGesture();
       void handlePlayTrack(
         activeTrack,
         queueRef.current,
@@ -1405,11 +1493,15 @@ export default function App() {
   const handleNextTrack = useCallback(
     (fromAutoEnded = false) => {
       if (!fromAutoEnded) {
+        userIntentPlayRef.current = true;
         shouldAutoPlayRef.current = true;
         soundclubEngine.unlockAudioForUserGesture();
       }
 
       if (fromAutoEnded && sleepTimerRef.current?.preset === 'end_of_track') {
+        userIntentPlayRef.current = false;
+        shouldAutoPlayRef.current = false;
+        soundclubEngine.setUserIntentPlay(false);
         soundclubEngine.pausePlayback();
         soundclubEngine.setSleepFadeFactor(1);
         setSleepTimerState(null);
@@ -1418,6 +1510,9 @@ export default function App() {
       }
 
       if (fromAutoEnded && repeatModeRef.current === 'one') {
+        userIntentPlayRef.current = true;
+        shouldAutoPlayRef.current = true;
+        soundclubEngine.setUserIntentPlay(true);
         soundclubEngine.restartCurrentTrack();
         return;
       }
@@ -1431,6 +1526,9 @@ export default function App() {
         queueIsCustomPlaylistRef.current &&
         currentQueueIndexRef.current >= activeQueue.length - 1
       ) {
+        userIntentPlayRef.current = false;
+        shouldAutoPlayRef.current = false;
+        soundclubEngine.setUserIntentPlay(false);
         soundclubEngine.pausePlayback();
         return;
       }
@@ -1486,6 +1584,7 @@ export default function App() {
   );
 
   const handlePrevTrack = useCallback(() => {
+    userIntentPlayRef.current = true;
     shouldAutoPlayRef.current = true;
     soundclubEngine.unlockAudioForUserGesture();
 
@@ -1570,9 +1669,15 @@ export default function App() {
   useEffect(() => {
     return registerMediaSessionHandlers({
       onPlay: () => {
+        userIntentPlayRef.current = true;
+        shouldAutoPlayRef.current = true;
+        soundclubEngine.unlockAudioForUserGesture();
         if (!soundclubEngine.getLiveLyricsClock().isPlaying) handleTogglePlay();
       },
       onPause: () => {
+        userIntentPlayRef.current = false;
+        shouldAutoPlayRef.current = false;
+        soundclubEngine.setUserIntentPlay(false);
         if (soundclubEngine.getLiveLyricsClock().isPlaying) soundclubEngine.pausePlayback();
       },
       onNext: () => handleNextTrack(false),
@@ -1597,6 +1702,29 @@ export default function App() {
     effectiveCapsule.showActiveLyricsInCapsule,
     activeCapsuleLyric,
   ]);
+
+  useEffect(() => {
+    const syncBackgroundMediaSession = () => {
+      soundclubEngine.ensureBackgroundAudioKeepAlive();
+      const track = currentTrackRef.current;
+      if (!track) return;
+      const clock = soundclubEngine.getLiveLyricsClock();
+      if (clock.isPlaying) {
+        syncMediaSessionMetadata(track, true);
+        syncMediaSessionPosition(
+          engineState.duration > 0 ? engineState.duration : track.duration || 0,
+          clock.time,
+          clock.playbackRate
+        );
+      }
+    };
+    document.addEventListener('visibilitychange', syncBackgroundMediaSession);
+    window.addEventListener('blur', syncBackgroundMediaSession);
+    return () => {
+      document.removeEventListener('visibilitychange', syncBackgroundMediaSession);
+      window.removeEventListener('blur', syncBackgroundMediaSession);
+    };
+  }, [engineState.duration]);
 
   const lastMediaPosSyncRef = useRef(0);
   useEffect(() => {
@@ -1953,25 +2081,27 @@ export default function App() {
           variant="hero"
         />
         {/* Center-Locked Top Dynamic Island with Live Lyrics */}
-        {effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp && (
-          <DynamicIsland
-            currentTrack={currentTrack}
-            isPlaying={engineState.isPlaying}
-            isLoading={engineState.isLoading}
-            effect={engineState.effect}
-            deviceStatus={engineState.deviceStatus}
-            glowColor={activeGlowColor}
-            activeLyricText={activeCapsuleLyric}
-            syncedLines={activeTrackLyrics}
-            matchedLyricDuration={activeMatchedLyricDuration}
-            trackDuration={engineState.duration}
-            showActiveLyrics={effectiveCapsule.showActiveLyricsInCapsule}
-            onDismissTemporary={handleDismissCapsuleTemporary}
-            onTogglePlay={handleTogglePlay}
-            onNext={() => handleNextTrack(false)}
-            onToggleEightD={handleToggleEightD}
-          />
-        )}
+        <ErrorBoundary silent>
+          {effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp && (
+            <DynamicIsland
+              currentTrack={currentTrack}
+              isPlaying={engineState.isPlaying}
+              isLoading={engineState.isLoading}
+              effect={engineState.effect}
+              deviceStatus={engineState.deviceStatus}
+              glowColor={activeGlowColor}
+              activeLyricText={activeCapsuleLyric}
+              syncedLines={activeTrackLyrics}
+              matchedLyricDuration={activeMatchedLyricDuration}
+              trackDuration={engineState.duration}
+              showActiveLyrics={effectiveCapsule.showActiveLyricsInCapsule}
+              onDismissTemporary={handleDismissCapsuleTemporary}
+              onTogglePlay={handleTogglePlay}
+              onNext={() => handleNextTrack(false)}
+              onToggleEightD={handleToggleEightD}
+            />
+          )}
+        </ErrorBoundary>
 
         {/* Main Scrollable Content Area */}
         <main
@@ -2169,46 +2299,49 @@ export default function App() {
         </div>
 
         {/* Full Player Overlay */}
-        <AnimatePresence>
-          {fullPlayerOpen && currentTrack && (
-            <FullPlayer
-              track={currentTrack}
-              transitionDirection={trackTransitionDir}
-              isPlaying={engineState.isPlaying}
-              isLoading={engineState.isLoading}
-              currentTime={engineState.currentTime}
-              duration={engineState.duration}
-              effect={engineState.effect}
-              deviceStatus={engineState.deviceStatus}
-              isLiked={likedTrackIds.has(currentTrack.id)}
-              repeatMode={repeatMode}
-              lyricsTextSize={lyricsTextSize}
-              autoDjMixActive={engineState.autoDjMixActive}
-              smartHookActive={engineState.smartHookActive}
-              smartHookRemainingSec={engineState.smartHookRemainingSec}
-              sleepTimerLabel={sleepTimerLabel}
-              onToggleLike={handleToggleLike}
-              onToggleEightD={handleToggleEightD}
-              onCycleRepeat={handleCycleRepeat}
-              onToggleAutoDjMix={handleToggleAutoDjMix}
-              onToggleSmartHook={handleToggleSmartHook}
-              onOpenSettings={(tab = 'settings') => {
-                setPlayerSettingsTab(tab);
-                setPlayerSettingsOpen(true);
-              }}
-              onClose={() => setFullPlayerOpen(false)}
-              onTogglePlay={handleTogglePlay}
-              onNext={() => handleNextTrack(false)}
-              onPrev={handlePrevTrack}
-              onSeek={(sec) => soundclubEngine.seekTo(sec)}
-              onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
-              onSaveToPlaylist={(track) => setTrackToSave(track)}
-            />
-          )}
-        </AnimatePresence>
+        <ErrorBoundary silent>
+          <AnimatePresence>
+            {fullPlayerOpen && currentTrack && (
+              <FullPlayer
+                track={currentTrack}
+                transitionDirection={trackTransitionDir}
+                isPlaying={engineState.isPlaying}
+                isLoading={engineState.isLoading}
+                currentTime={engineState.currentTime}
+                duration={engineState.duration}
+                effect={engineState.effect}
+                deviceStatus={engineState.deviceStatus}
+                isLiked={likedTrackIds.has(currentTrack.id)}
+                repeatMode={repeatMode}
+                lyricsTextSize={lyricsTextSize}
+                autoDjMixActive={engineState.autoDjMixActive}
+                smartHookActive={engineState.smartHookActive}
+                smartHookRemainingSec={engineState.smartHookRemainingSec}
+                sleepTimerLabel={sleepTimerLabel}
+                onToggleLike={handleToggleLike}
+                onToggleEightD={handleToggleEightD}
+                onCycleRepeat={handleCycleRepeat}
+                onToggleAutoDjMix={handleToggleAutoDjMix}
+                onToggleSmartHook={handleToggleSmartHook}
+                onOpenSettings={(tab = 'settings') => {
+                  setPlayerSettingsTab(tab);
+                  setPlayerSettingsOpen(true);
+                }}
+                onClose={() => setFullPlayerOpen(false)}
+                onTogglePlay={handleTogglePlay}
+                onNext={() => handleNextTrack(false)}
+                onPrev={handlePrevTrack}
+                onSeek={(sec) => soundclubEngine.seekTo(sec)}
+                onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
+                onSaveToPlaylist={(track) => setTrackToSave(track)}
+              />
+            )}
+          </AnimatePresence>
+        </ErrorBoundary>
 
         {/* Lazy-loaded Secondary Modals for smaller APK/initial JS bundle */}
-        <Suspense fallback={null}>
+        <ErrorBoundary silent>
+          <Suspense fallback={null}>
           {playerSettingsOpen && currentTrack && (
             <PlayerSettingsSheet
               open={playerSettingsOpen}
@@ -2283,7 +2416,8 @@ export default function App() {
               onCreateAndAdd={handleCreateAndAdd}
             />
           )}
-        </Suspense>
+          </Suspense>
+        </ErrorBoundary>
 
         {/* Floating Audio Device / 8D Gate Toast */}
         <AnimatePresence>

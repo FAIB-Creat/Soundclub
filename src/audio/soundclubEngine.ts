@@ -3,6 +3,7 @@ import {
   computeSmartIntroTarget,
   type LyricBoundaryTimes,
 } from '../services/lyricsService';
+import { reinforceActiveMediaSession } from '../services/mediaSessionService';
 import {
   computeSmartHookWindow,
   computeTempoMatchPlaybackRate,
@@ -16,8 +17,12 @@ const STORAGE_8D_KEY = 'sounway_8d_enabled';
 const STORAGE_VOLUME_KEY = 'sounway_volume';
 const STORAGE_NIGHT_COMFORT_KEY = 'sounway_night_comfort';
 const STORAGE_AUTO_SKIP_KEY = 'sounway_auto_skip';
-const AUTO_CROSSFADE_MS = 2500;
+const AUTO_CROSSFADE_MS = 1500;
+export const AUTO_CROSSFADE_IN_MS = 1200;
+export const AUTO_CROSSFADE_LEAD_SEC = 1.5;
+export const OUTRO_END_ADVANCE_SEC = 0.8;
 export const AUTO_DJ_MIX_CROSSFADE_MS = 4000;
+export const BACKGROUND_KEEP_ALIVE_INTERVAL_MS = 2000;
 const MANUAL_MICRO_FADEOUT_MS = 180;
 const MANUAL_ATTACK_FADEIN_MS = 250;
 const DEFAULT_MASTER_VOLUME = 0.8;
@@ -119,11 +124,7 @@ export const INTRO_SCAN_MAX_SEC = 10;
 export const INTRO_STEP_ADVANCE_SEC = 1.5;
 
 export const OUTRO_MIN_ELAPSED_SEC = 15;
-export const OUTRO_DURATION_RATIO = 0.85;
-export const OUTRO_AFTER_LYRIC_SEC = 3;
-export const OUTRO_RMS_SILENCE_THRESHOLD = 0.018;
-export const OUTRO_SILENCE_MIN_MS = 1200;
-export const OUTRO_REMAINING_TRIGGER_SEC = 3.0;
+export const OUTRO_REMAINING_TRIGGER_SEC = OUTRO_END_ADVANCE_SEC;
 
 export interface IntroSilenceStepInput {
   currentTime: number;
@@ -209,31 +210,41 @@ export function evaluateIntroSilenceStep(
 export interface OutroMonitorInput {
   currentTime: number;
   duration: number;
+  officialDuration?: number;
   lastLyricTime?: number;
   rms: number;
   hasSignalObservation: boolean;
   outroSilenceMs: number;
   dtMs: number;
   alreadyTriggered: boolean;
+  triggerLeadSec?: number;
 }
 
 export interface OutroMonitorDecision {
   inOutroWindow: boolean;
   nextSilenceMs: number;
   shouldTrigger: boolean;
-  reason: 'none' | 'remaining_time' | 'outro_silence';
+  reason: 'none' | 'remaining_time';
 }
 
 export function evaluateOutroCrossfadeTrigger(
   input: OutroMonitorInput
 ): OutroMonitorDecision {
-  // Outro Guard: strictly forbid auto-skip or end-silence detection before >15s AND >=85% of duration
+  const actualDuration = input.duration;
+  const triggerLead =
+    typeof input.triggerLeadSec === 'number' &&
+    Number.isFinite(input.triggerLeadSec) &&
+    input.triggerLeadSec > 0
+      ? input.triggerLeadSec
+      : OUTRO_END_ADVANCE_SEC;
+
+  // Strictly wait until the audio file truly reaches its final <= 0.8s (after >15s played).
+  // Never cut early based on lyric completion, quiet outro RMS silence, or metadata caps.
   if (
     input.alreadyTriggered ||
-    !Number.isFinite(input.duration) ||
-    input.duration <= OUTRO_MIN_ELAPSED_SEC ||
-    input.currentTime <= OUTRO_MIN_ELAPSED_SEC ||
-    input.currentTime < input.duration * OUTRO_DURATION_RATIO
+    !Number.isFinite(actualDuration) ||
+    actualDuration <= OUTRO_MIN_ELAPSED_SEC ||
+    input.currentTime <= OUTRO_MIN_ELAPSED_SEC
   ) {
     return {
       inOutroWindow: false,
@@ -243,46 +254,18 @@ export function evaluateOutroCrossfadeTrigger(
     };
   }
 
-  const remaining = input.duration - input.currentTime;
-  if (remaining <= Math.min(OUTRO_REMAINING_TRIGGER_SEC, input.duration * 0.15)) {
+  const remaining = Math.max(0, actualDuration - input.currentTime);
+  if (remaining <= triggerLead) {
     return {
       inOutroWindow: true,
-      nextSilenceMs: input.outroSilenceMs,
+      nextSilenceMs: 0,
       shouldTrigger: true,
       reason: 'remaining_time',
     };
   }
 
-  const past85Percent = input.currentTime / input.duration >= OUTRO_DURATION_RATIO;
-  const pastLastLyric =
-    typeof input.lastLyricTime === 'number' &&
-    Number.isFinite(input.lastLyricTime) &&
-    input.lastLyricTime > 0 &&
-    input.currentTime >= input.lastLyricTime + OUTRO_AFTER_LYRIC_SEC;
-
-  const inOutroWindow = past85Percent || pastLastLyric;
-  if (!inOutroWindow || !input.hasSignalObservation) {
-    return {
-      inOutroWindow,
-      nextSilenceMs: 0,
-      shouldTrigger: false,
-      reason: 'none',
-    };
-  }
-
-  if (input.rms < OUTRO_RMS_SILENCE_THRESHOLD) {
-    const nextSilenceMs = input.outroSilenceMs + Math.max(0, input.dtMs);
-    const shouldTrigger = nextSilenceMs >= OUTRO_SILENCE_MIN_MS;
-    return {
-      inOutroWindow: true,
-      nextSilenceMs,
-      shouldTrigger,
-      reason: shouldTrigger ? 'outro_silence' : 'none',
-    };
-  }
-
   return {
-    inOutroWindow: true,
+    inOutroWindow: remaining <= AUTO_CROSSFADE_LEAD_SEC,
     nextSilenceMs: 0,
     shouldTrigger: false,
     reason: 'none',
@@ -459,9 +442,14 @@ class SoundclubAudioEngine {
   private activePlaybackToken = 0;
   private ytActiveToken = -1;
   private wantsPlay = false;
+  private userIntentPlay = false;
+  private internalSrcSwapCount = 0;
+  private audioElementUnlocked = false;
   private reconnectAttempts = 0;
   private reconnectInFlight = false;
   private stallWatchdogTimer: number | null = null;
+  private keepAliveTimer: number | null = null;
+  private ownedBlobUrls = new Set<string>();
   private backupStreamResolver:
     | ((track: Track) => Promise<{ urls: string[]; videoIds?: string[]; duration?: number } | null>)
     | null = null;
@@ -491,7 +479,8 @@ class SoundclubAudioEngine {
   private smartHookHandledForTrack = false;
   private lastHookTickEmitAt = 0;
 
-  // Smart Intro-Skip & Seamless Early Outro Crossfade state
+  // Smart Intro-Skip & True-End Dual-Deck Crossfade state
+  private officialDurationSec = 0;
   private lyricBounds: LyricBoundaryTimes = {};
   private introTrimApplied = false;
   private introMusicDetected = false;
@@ -499,6 +488,7 @@ class SoundclubAudioEngine {
   private introSilenceMs = 0;
   private lastIntroSeekAt = 0;
   private outroSilenceMs = 0;
+  private preEndFadeStarted = false;
   private hasObservedWebAudioSignal = false;
 
   private state: EngineSnapshot = {
@@ -524,6 +514,7 @@ class SoundclubAudioEngine {
   constructor() {
     if (typeof window !== 'undefined') {
       this.setupDeviceDetection();
+      this.setupBackgroundKeepAliveListeners();
     }
   }
 
@@ -554,11 +545,52 @@ class SoundclubAudioEngine {
     this.backupStreamResolver = resolver;
   }
 
+  public setUserIntentPlay(intent: boolean): void {
+    this.userIntentPlay = intent;
+    this.wantsPlay = intent;
+  }
+
+  public getUserIntentPlay(): boolean {
+    return this.userIntentPlay;
+  }
+
   public unlockAudioForUserGesture(): void {
     this.ensureAudioContext();
+    this.userIntentPlay = true;
     this.wantsPlay = true;
-    if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+    this.startBackgroundKeepAlive();
+    if (this.ctx) {
+      const ctxState = this.ctx.state as string;
+      if (ctxState === 'suspended' || ctxState === 'interrupted') {
+        this.ctx.resume().catch(() => {});
+      }
+    }
+
+    // Synchronous HTMLAudioElement unlock inside user gesture BEFORE async fetch(...) runs
+    const activeSlot = this.getActiveSlot();
+    if (activeSlot) {
+      if (activeSlot.el.getAttribute('src') && activeSlot.el.paused && !activeSlot.el.ended) {
+        activeSlot.el.muted = false;
+        activeSlot.el.play().catch(() => {});
+        this.audioElementUnlocked = true;
+      } else if (!this.audioElementUnlocked) {
+        const idleChannelId: ChannelId = this.activeChannelId === 'A' ? 'B' : 'A';
+        const idleSlot = this.channels[idleChannelId] || (!activeSlot.el.getAttribute('src') ? activeSlot : null);
+        if (idleSlot && !idleSlot.el.getAttribute('src')) {
+          try {
+            idleSlot.activeToken = -1;
+            idleSlot.el.muted = true;
+            idleSlot.el.src =
+              'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+            idleSlot.el.play().catch(() => {});
+            this.audioElementUnlocked = true;
+          } catch {
+            // ignore unlock edge errors
+          }
+        } else {
+          activeSlot.el.play().catch(() => {});
+        }
+      }
     }
   }
 
@@ -576,7 +608,11 @@ class SoundclubAudioEngine {
 
   private enforceSlotVolumeLock(slot: AudioChannelSlot): void {
     const targetMaster = this.getMasterVolumeScale();
-    const isFading = this.needsFadeIn || slot.volRafId !== null;
+    const isFading =
+      this.needsFadeIn ||
+      this.preEndFadeStarted ||
+      slot.volRafId !== null ||
+      slot.cleanupTimer !== null;
     if (isFading) {
       if (this.ctx && slot.gainNode) {
         slot.el.volume = targetMaster;
@@ -653,8 +689,9 @@ class SoundclubAudioEngine {
         return;
       }
       const cur = el.currentTime || 0;
-      const dur =
+      const rawDur =
         Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.state.duration;
+      const dur = this.getEffectiveTrackDuration(rawDur);
       if (cur > 0.5) {
         slot.resumeAtSec = cur;
         this.clearStallWatchdog();
@@ -663,27 +700,26 @@ class SoundclubAudioEngine {
       this.state.duration = dur;
       if (
         !el.paused &&
+        !this.state.smartHookActive &&
         !this.isFadingOutForEnd &&
-        (this.state.autoSkipIntroOutro || this.state.autoDjMixActive) &&
         cur > OUTRO_MIN_ELAPSED_SEC &&
-        dur > OUTRO_MIN_ELAPSED_SEC &&
-        cur >= dur * OUTRO_DURATION_RATIO
+        rawDur > OUTRO_MIN_ELAPSED_SEC
       ) {
+        const remaining = Math.max(0, rawDur - cur);
+        if (!this.preEndFadeStarted && remaining <= AUTO_CROSSFADE_LEAD_SEC) {
+          this.startPreEndOutgoingFade(slot);
+        }
         const decision = evaluateOutroCrossfadeTrigger({
           currentTime: cur,
-          duration: dur,
-          lastLyricTime: this.lyricBounds.lastLyricTime,
-          rms: this.getRmsAmplitude(),
-          hasSignalObservation: this.hasSignalObservationForSlot(slot),
-          outroSilenceMs: this.outroSilenceMs,
+          duration: rawDur,
+          rms: 1,
+          hasSignalObservation: false,
+          outroSilenceMs: 0,
           dtMs: 0,
           alreadyTriggered: this.isFadingOutForEnd,
+          triggerLeadSec: OUTRO_END_ADVANCE_SEC,
         });
-        if (
-          decision.shouldTrigger &&
-          (this.state.autoSkipIntroOutro ||
-            (this.state.autoDjMixActive && decision.reason === 'remaining_time'))
-        ) {
+        if (decision.shouldTrigger) {
           this.crossfadeToNextTrack();
         }
       }
@@ -697,10 +733,10 @@ class SoundclubAudioEngine {
       }
       this.enforceSlotVolumeLock(slot);
       if (Number.isFinite(el.duration) && el.duration > 0) {
-        this.state.duration = el.duration;
+        this.state.duration = this.getEffectiveTrackDuration(el.duration);
       }
       this.applyPlaybackRateToSlot(slot);
-      if (slot.resumeAtSec > 1 && Number.isFinite(el.duration) && el.duration > slot.resumeAtSec + 1) {
+      if (slot.resumeAtSec >= 0.25 && Number.isFinite(el.duration) && el.duration > slot.resumeAtSec + 0.4) {
         try {
           el.currentTime = slot.resumeAtSec;
           this.state.currentTime = slot.resumeAtSec;
@@ -714,7 +750,7 @@ class SoundclubAudioEngine {
       this.emit();
     });
 
-    // Instant First-Byte Playback: start playing immediately on `canplay` and auto-retry if buffering held play()
+    // Instant First-Byte Playback + Auto-Resume on canplay if userIntentPlay is active
     el.addEventListener('canplay', () => {
       if (!isSlotCurrent()) {
         if (slot.activeToken !== this.activePlaybackToken && !el.paused) {
@@ -724,7 +760,7 @@ class SoundclubAudioEngine {
       }
       this.clearStallWatchdog();
       this.state.isLoading = false;
-      if (this.wantsPlay && el.paused && !slot.awaitingMetadataIntroCheck) {
+      if ((this.userIntentPlay || this.wantsPlay) && el.paused && !el.ended && !slot.awaitingMetadataIntroCheck) {
         el.play()
           .then(() => {
             if (!isSlotCurrent()) return;
@@ -738,15 +774,15 @@ class SoundclubAudioEngine {
     });
 
     const handleBufferingEvent = (timeoutMs: number) => {
-      if (!isSlotCurrent() || !this.wantsPlay) {
+      if (!isSlotCurrent() || (!this.wantsPlay && !this.userIntentPlay)) {
         return;
       }
       this.state.isLoading = true;
       this.emit();
       this.scheduleStallReconnectWatchdog(slot.activeToken, el.currentTime || slot.resumeAtSec, timeoutMs);
     };
-    el.addEventListener('waiting', () => handleBufferingEvent(4500));
-    el.addEventListener('stalled', () => handleBufferingEvent(2800));
+    el.addEventListener('waiting', () => handleBufferingEvent(3500));
+    el.addEventListener('stalled', () => handleBufferingEvent(2500));
 
     el.addEventListener('play', () => {
       if (!isSlotCurrent()) {
@@ -767,6 +803,9 @@ class SoundclubAudioEngine {
         }
         return;
       }
+      if (this.userIntentPlay && this.wantsPlay && el.paused && !el.ended) {
+        el.play().catch(() => {});
+      }
       this.clearStallWatchdog();
       this.reconnectAttempts = 0;
       this.isFadingOutForEnd = false;
@@ -786,6 +825,9 @@ class SoundclubAudioEngine {
     });
 
     el.addEventListener('pause', () => {
+      if (this.internalSrcSwapCount > 0) {
+        return;
+      }
       if (
         this.activeBackend !== 'html_audio' ||
         this.activeChannelId !== id ||
@@ -793,11 +835,20 @@ class SoundclubAudioEngine {
       ) {
         return;
       }
-      if (!this.wantsPlay) {
-        this.clearStallWatchdog();
-        this.state.isPlaying = false;
-        this.emit();
+      // Anti Auto-Pause Guard: if userIntentPlay is true and song has NOT ended,
+      // never flip isPlaying to false — immediately resume audio playback.
+      if (this.userIntentPlay && this.wantsPlay && !el.ended && Boolean(el.getAttribute('src'))) {
+        if (!slot.awaitingMetadataIntroCheck && !this.isFadingOutForEnd) {
+          if (this.ctx && (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')) {
+            this.ctx.resume().catch(() => {});
+          }
+          el.play().catch(() => {});
+        }
+        return;
       }
+      this.clearStallWatchdog();
+      this.state.isPlaying = false;
+      this.emit();
     });
 
     el.addEventListener('ended', () => {
@@ -918,6 +969,16 @@ class SoundclubAudioEngine {
 
         const ctx = new AudioCtx();
         this.ctx = ctx;
+        ctx.addEventListener?.('statechange', () => {
+          const stateStr = ctx.state as string;
+          if (
+            this.wantsPlay &&
+            !this.isFadingOutForEnd &&
+            (stateStr === 'suspended' || stateStr === 'interrupted')
+          ) {
+            ctx.resume().catch(() => {});
+          }
+        });
 
         this.compressorNode = ctx.createDynamicsCompressor();
         this.compressorNode.threshold.value = -14;
@@ -1132,8 +1193,11 @@ class SoundclubAudioEngine {
     }
 
     const startGain = Math.max(0, Math.min(1, fromGain));
-    const endGain = Math.max(0, Math.min(1, toGain));
-    const isFadingIn = endGain > startGain;
+    const requestedEndGain = Math.max(0, Math.min(1, toGain));
+    const isFadingIn = requestedEndGain > startGain;
+    const endGain = isFadingIn
+      ? Math.min(requestedEndGain, this.getMasterVolumeScale())
+      : requestedEndGain;
     slot.currentGain = endGain;
 
     if (this.ctx && slot.gainNode) {
@@ -1142,12 +1206,13 @@ class SoundclubAudioEngine {
         const rampSec = Math.max(0.01, durationMs / 1000);
         slot.gainNode.gain.cancelScheduledValues(now);
         if (curve === 'exponential') {
-          const safeStart = Math.max(0.0001, startGain);
-          const safeEnd = Math.max(0.0001, endGain);
+          const safeStart = Math.max(0.001, startGain);
+          const safeEnd = Math.max(0.001, endGain);
           slot.gainNode.gain.setValueAtTime(safeStart, now);
           slot.gainNode.gain.exponentialRampToValueAtTime(safeEnd, now + rampSec);
         } else {
-          slot.gainNode.gain.setValueAtTime(startGain, now);
+          const safeLinearStart = startGain <= 0.001 ? 0.001 : startGain;
+          slot.gainNode.gain.setValueAtTime(safeLinearStart, now);
           slot.gainNode.gain.linearRampToValueAtTime(endGain, now + rampSec);
         }
         if (isFadingIn) {
@@ -1155,7 +1220,7 @@ class SoundclubAudioEngine {
         }
         slot.cleanupTimer = window.setTimeout(() => {
           slot.cleanupTimer = null;
-          if (this.ctx && slot.gainNode && endGain <= 0.0001) {
+          if (this.ctx && slot.gainNode && endGain <= 0.001) {
             try {
               slot.gainNode.gain.setValueAtTime(0, this.ctx.currentTime);
             } catch {
@@ -1202,6 +1267,7 @@ class SoundclubAudioEngine {
   }
 
   private stopAndResetSlot(slot: AudioChannelSlot): void {
+    const previousUrl = slot.loadedStreamUrl;
     slot.activeToken = -1;
     slot.awaitingMetadataIntroCheck = false;
     slot.resumeAtSec = 0;
@@ -1231,6 +1297,14 @@ class SoundclubAudioEngine {
       }
     } catch {
       // ignore
+    }
+    if (previousUrl && previousUrl.startsWith('blob:')) {
+      const otherSlotId: ChannelId = slot.id === 'A' ? 'B' : 'A';
+      const otherSlotUrl = this.channels[otherSlotId]?.loadedStreamUrl;
+      const incomingTrackUrl = this.currentTrackMeta?.streamUrl;
+      if (previousUrl !== otherSlotUrl && previousUrl !== incomingTrackUrl) {
+        this.revokeBlobUrlSafely(previousUrl);
+      }
     }
   }
 
@@ -1268,6 +1342,20 @@ class SoundclubAudioEngine {
     this.ytVolumeRafId = requestAnimationFrame(step);
   }
 
+  private startPreEndOutgoingFade(slot: AudioChannelSlot): void {
+    if (this.preEndFadeStarted) return;
+    this.preEndFadeStarted = true;
+    const fromGain = slot.gainNode ? slot.gainNode.gain.value : slot.el.volume;
+    this.animateChannelGain(
+      slot,
+      fromGain,
+      0.001,
+      AUTO_CROSSFADE_MS,
+      undefined,
+      'exponential'
+    );
+  }
+
   private fadeOutOutgoing(
     durationMs = AUTO_CROSSFADE_MS,
     curve: 'linear' | 'exponential' = 'exponential'
@@ -1281,7 +1369,7 @@ class SoundclubAudioEngine {
         this.animateChannelGain(
           outSlot,
           fromGain,
-          0.0001,
+          0.001,
           durationMs,
           () => {
             if (this.activeChannelId !== capturedOutId && outSlot.activeToken === -1) {
@@ -1321,12 +1409,15 @@ class SoundclubAudioEngine {
   }
 
   private completeCrossfadeToIncoming(
-    durationMs = AUTO_CROSSFADE_MS,
-    curve: 'linear' | 'exponential' = 'exponential'
+    durationMs = AUTO_CROSSFADE_IN_MS,
+    curve: 'linear' | 'exponential' = 'linear'
   ): void {
     if (this.transitionMode === 'auto_crossfade') {
-      // True DJ Exponential Crossfade (2.5s): old track ramps down while new track ramps up harmoniously
-      this.fadeOutOutgoing(durationMs, curve);
+      // Finish or run outgoing 1.5s exponential fade-out if not already triggered at remaining <= 1.5s
+      this.fadeOutOutgoing(
+        this.state.autoDjMixActive ? AUTO_DJ_MIX_CROSSFADE_MS : AUTO_CROSSFADE_MS,
+        'exponential'
+      );
     } else {
       this.outgoingChannelId = null;
       this.outgoingBackend = null;
@@ -1346,7 +1437,7 @@ class SoundclubAudioEngine {
     const activeSlot = this.getActiveSlot();
     if (activeSlot) {
       activeSlot.el.volume = targetMaster;
-      this.animateChannelGain(activeSlot, 0.0001, targetMaster, durationMs, undefined, curve);
+      this.animateChannelGain(activeSlot, 0.001, targetMaster, durationMs, undefined, curve);
     }
   }
 
@@ -1361,7 +1452,7 @@ class SoundclubAudioEngine {
     const slot = this.getActiveSlot();
     if (slot) {
       const fromGain = slot.gainNode ? slot.gainNode.gain.value : slot.el.volume;
-      this.animateChannelGain(slot, fromGain, 0.0001, durationMs, undefined, 'exponential');
+      this.animateChannelGain(slot, fromGain, 0.001, durationMs, undefined, 'exponential');
       await new Promise((r) => setTimeout(r, durationMs));
     }
   }
@@ -1781,6 +1872,7 @@ class SoundclubAudioEngine {
     this.introSilenceMs = 0;
     this.lastIntroSeekAt = 0;
     this.outroSilenceMs = 0;
+    this.preEndFadeStarted = false;
     this.smartHookStartTime = null;
     this.smartHookEndTime = null;
     this.smartHookHandledForTrack = false;
@@ -1804,7 +1896,7 @@ class SoundclubAudioEngine {
 
     if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
       try {
-        const dur = this.ytPlayer.getDuration() || this.state.duration;
+        const dur = this.getEffectiveTrackDuration(this.ytPlayer.getDuration() || this.state.duration);
         const win = computeSmartHookWindow(dur, this.trackLyricLines);
         this.smartHookStartTime = win.startTime;
         this.smartHookEndTime = win.endTime;
@@ -1824,10 +1916,11 @@ class SoundclubAudioEngine {
 
     const slot = this.getActiveSlot();
     if (!slot || !slot.el.getAttribute('src') || slot.el.readyState < 1) return false;
-    const dur =
+    const dur = this.getEffectiveTrackDuration(
       Number.isFinite(slot.el.duration) && slot.el.duration > 0
         ? slot.el.duration
-        : this.state.duration;
+        : this.state.duration
+    );
     const win = computeSmartHookWindow(dur, this.trackLyricLines);
     this.smartHookStartTime = win.startTime;
     this.smartHookEndTime = win.endTime;
@@ -1902,17 +1995,65 @@ class SoundclubAudioEngine {
     this.introTrimApplied = true;
   }
 
+  private syncOfficialDurationFromTrack(track: Track): void {
+    const verified =
+      typeof track.officialDuration === 'number' &&
+      Number.isFinite(track.officialDuration) &&
+      track.officialDuration > 20
+        ? Math.round(track.officialDuration)
+        : track.source !== 'piped' &&
+          Number.isFinite(track.duration) &&
+          track.duration > 20
+        ? Math.round(track.duration)
+        : 0;
+    this.officialDurationSec = verified;
+  }
+
+  private getEffectiveTrackDuration(rawStreamDuration: number): number {
+    if (Number.isFinite(rawStreamDuration) && rawStreamDuration > 0) {
+      return rawStreamDuration;
+    }
+    return this.state.duration > 0 ? this.state.duration : this.officialDurationSec;
+  }
+
+  public setTrackOfficialDuration(
+    trackId: string,
+    officialDurationSec: number,
+    expectedToken?: number
+  ): void {
+    if (this.loadedTrackId !== trackId) return;
+    if (typeof expectedToken === 'number' && expectedToken !== this.activePlaybackToken) return;
+    if (!Number.isFinite(officialDurationSec) || officialDurationSec <= 20) return;
+    this.officialDurationSec = Math.round(officialDurationSec);
+    if (this.state.duration <= 0) {
+      this.state.duration = this.officialDurationSec;
+      this.emit();
+    }
+  }
+
   public setTrackLyricBounds(
     trackId: string,
     bounds: LyricBoundaryTimes,
     expectedToken?: number,
-    lyricLines?: Array<{ time: number; text: string }>
+    lyricLines?: Array<{ time: number; text: string }>,
+    officialDurationSec?: number
   ): void {
     if (this.loadedTrackId !== trackId) return;
     if (typeof expectedToken === 'number' && expectedToken !== this.activePlaybackToken) return;
     this.lyricBounds = { ...bounds };
     if (lyricLines && lyricLines.length > 0) {
       this.trackLyricLines = lyricLines;
+    }
+    if (
+      typeof officialDurationSec === 'number' &&
+      Number.isFinite(officialDurationSec) &&
+      officialDurationSec > 20
+    ) {
+      this.officialDurationSec = Math.round(officialDurationSec);
+      if (this.state.duration <= 0) {
+        this.state.duration = this.officialDurationSec;
+        this.emit();
+      }
     }
     this.tryApplyLrcIntroSkipForActiveTrack();
   }
@@ -1955,10 +2096,11 @@ class SoundclubAudioEngine {
       this.lastTrimMonitorAt = now;
 
       const cur = slot.el.currentTime || 0;
-      const dur =
+      const rawDur =
         Number.isFinite(slot.el.duration) && slot.el.duration > 0
           ? slot.el.duration
           : this.state.duration;
+      const dur = this.getEffectiveTrackDuration(rawDur);
 
       // Smart Hook Mode ("Putar Reff Saja"): 35-second climax window then smooth crossfade to next song's Reff
       if (this.state.smartHookActive) {
@@ -2026,29 +2168,23 @@ class SoundclubAudioEngine {
         }
       }
 
-      // Layer 3: Real-Time Early Outro Crossfade (Outro Guard: strictly >15s AND >=85% of track)
-      if (
-        (this.state.autoSkipIntroOutro || this.state.autoDjMixActive) &&
-        cur > OUTRO_MIN_ELAPSED_SEC &&
-        dur > OUTRO_MIN_ELAPSED_SEC &&
-        cur >= dur * OUTRO_DURATION_RATIO
-      ) {
+      // Layer 3: True Dual-Deck Crossfade Pre-Fade (1.5s before end) + Strict End Advance (<= 0.8s or onended)
+      if (cur > OUTRO_MIN_ELAPSED_SEC && rawDur > OUTRO_MIN_ELAPSED_SEC) {
+        const remaining = Math.max(0, rawDur - cur);
+        if (!this.preEndFadeStarted && remaining <= AUTO_CROSSFADE_LEAD_SEC) {
+          this.startPreEndOutgoingFade(slot);
+        }
         const outroDecision = evaluateOutroCrossfadeTrigger({
           currentTime: cur,
-          duration: dur,
-          lastLyricTime: this.lyricBounds.lastLyricTime,
+          duration: rawDur,
           rms,
           hasSignalObservation: hasSignal,
-          outroSilenceMs: this.outroSilenceMs,
+          outroSilenceMs: 0,
           dtMs,
           alreadyTriggered: this.isFadingOutForEnd,
+          triggerLeadSec: OUTRO_END_ADVANCE_SEC,
         });
-        this.outroSilenceMs = outroDecision.nextSilenceMs;
-        const allowTrigger =
-          outroDecision.shouldTrigger &&
-          (this.state.autoSkipIntroOutro ||
-            (this.state.autoDjMixActive && outroDecision.reason === 'remaining_time'));
-        if (allowTrigger) {
+        if (outroDecision.shouldTrigger) {
           this.crossfadeToNextTrack();
           return;
         }
@@ -2270,6 +2406,14 @@ class SoundclubAudioEngine {
     this.panRafId = requestAnimationFrame(tick);
   }
 
+  private isWebProxyOrigin(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      !window.location.origin.includes('capacitor://')
+    );
+  }
+
   private buildCandidateUrls(track: Track): string[] {
     const rawList = [track.streamUrl, ...(track.fallbackUrls || [])].filter(
       (u) => Boolean(u) && !u.includes('itunes.apple.com')
@@ -2277,24 +2421,22 @@ class SoundclubAudioEngine {
 
     const uniqueRaw = Array.from(new Set(rawList));
     const urls: string[] = [];
-
-    const isLocalOriginWeb =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
-      !window.location.origin.includes('capacitor://');
+    const canProxy = this.isWebProxyOrigin();
 
     for (const raw of uniqueRaw) {
-      if (raw.startsWith('blob:') || raw.startsWith('data:')) {
+      if (raw.startsWith('blob:') || raw.startsWith('data:') || raw.startsWith('/api/audio-proxy')) {
         urls.push(raw);
         continue;
       }
-      if (isLocalOriginWeb && raw.startsWith('https://')) {
+      // Try direct CDN URL first for minimal latency; if it fails CORS or stalls at 2-5s,
+      // immediately fall back to /api/audio-proxy?url=... with HTTP Range forwarding.
+      urls.push(raw);
+      if (canProxy && raw.startsWith('https://')) {
         urls.push(`/api/audio-proxy?url=${encodeURIComponent(raw)}`);
       }
-      urls.push(raw);
     }
 
-    return urls;
+    return Array.from(new Set(urls));
   }
 
   private loadYouTubeIframeApi(): Promise<boolean> {
@@ -2479,19 +2621,20 @@ class SoundclubAudioEngine {
       }
       try {
         const cur = this.ytPlayer.getCurrentTime();
-        const dur = this.ytPlayer.getDuration();
+        const rawDur = this.ytPlayer.getDuration();
         if (Number.isFinite(cur) && cur >= 0) {
           this.state.currentTime = cur;
         }
-        if (Number.isFinite(dur) && dur > 0) {
-          this.state.duration = dur;
+        const effectiveDur = this.getEffectiveTrackDuration(rawDur);
+        if (Number.isFinite(effectiveDur) && effectiveDur > 0) {
+          this.state.duration = effectiveDur;
         }
         if (
-          dur > 8 &&
-          cur > 1.5 &&
-          dur - cur <= Math.min(OUTRO_REMAINING_TRIGGER_SEC, dur * 0.25) &&
+          effectiveDur > OUTRO_MIN_ELAPSED_SEC &&
+          cur > OUTRO_MIN_ELAPSED_SEC &&
           this.state.isPlaying &&
-          !this.isFadingOutForEnd
+          !this.isFadingOutForEnd &&
+          effectiveDur - cur <= OUTRO_END_ADVANCE_SEC
         ) {
           this.crossfadeToNextTrack();
         }
@@ -2550,7 +2693,7 @@ class SoundclubAudioEngine {
         player.setPlaybackRate(getPlaybackRateForEffect(this.state.effect));
         const dur = player.getDuration();
         if (Number.isFinite(dur) && dur > 0) {
-          this.state.duration = dur;
+          this.state.duration = this.getEffectiveTrackDuration(dur);
         }
       } catch {
         // ignore
@@ -2561,6 +2704,14 @@ class SoundclubAudioEngine {
       this.startYouTubeProgressLoop();
       this.emit();
     } else if (ytState === PAUSED) {
+      if (this.userIntentPlay && this.wantsPlay) {
+        try {
+          player.playVideo();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       this.state.isPlaying = false;
       this.state.isLoading = false;
       this.emit();
@@ -2673,6 +2824,91 @@ class SoundclubAudioEngine {
     return true;
   }
 
+  private revokeBlobUrlSafely(url: string): void {
+    this.ownedBlobUrls.delete(url);
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore invalid/already-revoked object URL
+      }
+    }
+  }
+
+  private refreshAnalyserNode(): void {
+    if (!this.ctx || !this.masterGain) {
+      this.freqBuffer = null;
+      this.timeDomainBuffer = null;
+      this.prevVocalBins = null;
+      return;
+    }
+    try {
+      const oldAnalyser = this.analyserNode;
+      if (oldAnalyser) {
+        try {
+          this.masterGain.disconnect(oldAnalyser);
+        } catch {
+          // ignore
+        }
+        try {
+          oldAnalyser.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      const nextAnalyser = this.ctx.createAnalyser();
+      nextAnalyser.fftSize = 2048;
+      nextAnalyser.smoothingTimeConstant = 0.42;
+      this.masterGain.connect(nextAnalyser);
+      nextAnalyser.connect(this.ctx.destination);
+      this.analyserNode = nextAnalyser;
+      this.freqBuffer = new Uint8Array(new ArrayBuffer(nextAnalyser.frequencyBinCount));
+      this.timeDomainBuffer = new Uint8Array(new ArrayBuffer(nextAnalyser.fftSize));
+      this.prevVocalBins = new Float32Array(nextAnalyser.frequencyBinCount);
+      this.resetVocalOnsetMetrics();
+    } catch {
+      // keep existing graph safely if Web Audio rejects swap
+    }
+  }
+
+  private cleanupTrackResourcesOnSwitch(incomingTrack?: Track | null): void {
+    this.stopTrimAndOutroMonitor();
+
+    if (this.tempoBlendRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(this.tempoBlendRafId);
+      this.tempoBlendRafId = null;
+    }
+
+    if (
+      this.outgoingBackend !== 'youtube_iframe' &&
+      this.ytVolumeRafId !== null &&
+      typeof cancelAnimationFrame !== 'undefined'
+    ) {
+      cancelAnimationFrame(this.ytVolumeRafId);
+      this.ytVolumeRafId = null;
+    }
+
+    const preserveUrls = new Set<string>();
+    if (incomingTrack?.streamUrl) preserveUrls.add(incomingTrack.streamUrl);
+    for (const u of incomingTrack?.fallbackUrls || []) {
+      if (u) preserveUrls.add(u);
+    }
+    for (const channelId of ['A', 'B'] as const) {
+      const slot = this.channels[channelId];
+      if (slot?.loadedStreamUrl && (slot.activeToken !== -1 || channelId === this.outgoingChannelId)) {
+        preserveUrls.add(slot.loadedStreamUrl);
+      }
+    }
+
+    for (const blobUrl of Array.from(this.ownedBlobUrls)) {
+      if (!preserveUrls.has(blobUrl)) {
+        this.revokeBlobUrlSafely(blobUrl);
+      }
+    }
+
+    this.refreshAnalyserNode();
+  }
+
   public stopAllChannelsImmediate(nextToken?: number): number {
     const token =
       typeof nextToken === 'number' ? nextToken : ++this.activePlaybackToken;
@@ -2698,15 +2934,19 @@ class SoundclubAudioEngine {
     }
 
     this.clearStallWatchdog();
+    this.stopBackgroundKeepAlive();
     this.outgoingChannelId = null;
     this.outgoingBackend = null;
     this.isFadingOutForEnd = false;
+    this.officialDurationSec = 0;
     this.resetIntroOutroTrimState();
+    this.cleanupTrackResourcesOnSwitch(null);
     this.transitionMode = 'manual';
     this.needsFadeIn = false;
     this.fadeInDurationMs = MANUAL_ATTACK_FADEIN_MS;
     this.fadeInCurve = 'linear';
     this.wantsPlay = false;
+    this.userIntentPlay = false;
     this.reconnectAttempts = 0;
     this.reconnectInFlight = false;
     this.currentUrls = [];
@@ -2787,6 +3027,7 @@ class SoundclubAudioEngine {
     this.needsFadeIn = true;
     this.fadeInDurationMs = MANUAL_ATTACK_FADEIN_MS;
     this.fadeInCurve = 'linear';
+    this.userIntentPlay = true;
     this.wantsPlay = true;
     this.currentUrls = [];
     this.urlIndex = 0;
@@ -2853,7 +3094,11 @@ class SoundclubAudioEngine {
     }
     this.currentTrackMeta = track;
     this.loadedTrackId = track.id;
+    this.cleanupTrackResourcesOnSwitch(track);
+    this.syncOfficialDurationFromTrack(track);
+    this.userIntentPlay = true;
     this.wantsPlay = true;
+    this.startBackgroundKeepAlive();
     this.transitionMode = 'manual';
     this.needsFadeIn = true;
     this.fadeInDurationMs = MANUAL_ATTACK_FADEIN_MS;
@@ -2861,7 +3106,7 @@ class SoundclubAudioEngine {
     this.state.isPlaying = false;
     this.state.isLoading = true;
     this.state.currentTime = 0;
-    this.state.duration = track.duration || 210;
+    this.state.duration = this.officialDurationSec || track.duration || 210;
     this.emit();
   }
 
@@ -2881,12 +3126,16 @@ class SoundclubAudioEngine {
       this.ytStopCleanupTimer = null;
     }
 
+    const preEndFadeAlreadyRunning = this.preEndFadeStarted;
+    let preEndOutSlot: AudioChannelSlot | null = null;
+
     if (this.activeBackend === 'html_audio') {
       const curSlot = this.channels[this.activeChannelId];
       if (curSlot && curSlot.el.getAttribute('src') && !curSlot.el.paused) {
         curSlot.activeToken = -1;
         this.outgoingChannelId = this.activeChannelId;
         this.outgoingBackend = 'html_audio';
+        preEndOutSlot = curSlot;
         this.activeChannelId = this.activeChannelId === 'A' ? 'B' : 'A';
         const nextSlot = this.channels[this.activeChannelId];
         if (nextSlot) {
@@ -2906,25 +3155,50 @@ class SoundclubAudioEngine {
       this.applyEffectGraph();
     }
 
-    const mixMs = this.state.autoDjMixActive ? AUTO_DJ_MIX_CROSSFADE_MS : AUTO_CROSSFADE_MS;
+    this.currentTrackMeta = track;
+    this.loadedTrackId = track.id;
+    this.cleanupTrackResourcesOnSwitch(track);
+
+    const outMixMs = this.state.autoDjMixActive ? AUTO_DJ_MIX_CROSSFADE_MS : AUTO_CROSSFADE_MS;
+    const inMixMs = this.state.autoDjMixActive ? AUTO_DJ_MIX_CROSSFADE_MS : AUTO_CROSSFADE_IN_MS;
     if (this.state.autoDjMixActive && this.outgoingTrackBpm) {
-      this.startAutoDjTempoMatchGlide(this.outgoingTrackBpm, this.activeTrackBpm, mixMs);
+      this.startAutoDjTempoMatchGlide(this.outgoingTrackBpm, this.activeTrackBpm, outMixMs);
     } else {
       this.tempoBlendFactor = 1.0;
     }
 
-    this.currentTrackMeta = track;
-    this.loadedTrackId = track.id;
+    if (preEndFadeAlreadyRunning && preEndOutSlot) {
+      // Preserve the active 1.5s exponential ramp-down started at remaining <= 1.5s, and clean up slot safely after tail finishes
+      const capturedOutId = preEndOutSlot.id;
+      const outSlotRef = preEndOutSlot;
+      this.outgoingChannelId = null;
+      window.setTimeout(() => {
+        if (
+          this.activePlaybackToken === token &&
+          this.activeChannelId !== capturedOutId &&
+          outSlotRef.activeToken === -1
+        ) {
+          this.stopAndResetSlot(outSlotRef);
+        }
+      }, AUTO_CROSSFADE_MS + 120);
+    } else {
+      // Immediately ramp outgoing deck down smoothly while incoming deck starts resolving & buffering
+      this.fadeOutOutgoing(outMixMs, 'exponential');
+    }
+
+    this.userIntentPlay = true;
     this.wantsPlay = true;
+    this.startBackgroundKeepAlive();
     this.reconnectAttempts = 0;
     this.reconnectInFlight = false;
     this.clearStallWatchdog();
     this.transitionMode = 'auto_crossfade';
     this.needsFadeIn = true;
-    this.fadeInDurationMs = mixMs;
-    this.fadeInCurve = 'exponential';
+    this.fadeInDurationMs = inMixMs;
+    this.fadeInCurve = 'linear';
     this.isFadingOutForEnd = false;
     this.resetIntroOutroTrimState();
+    this.syncOfficialDurationFromTrack(track);
     this.currentUrls = [];
     this.urlIndex = 0;
     this.ytCandidateIds = [];
@@ -2932,7 +3206,7 @@ class SoundclubAudioEngine {
     this.state.isPlaying = false;
     this.state.isLoading = true;
     this.state.currentTime = 0;
-    this.state.duration = track.duration || 210;
+    this.state.duration = this.officialDurationSec || track.duration || 210;
     this.state.usingFallbackSynth = false;
     this.emit();
   }
@@ -2958,12 +3232,17 @@ class SoundclubAudioEngine {
     const token =
       typeof forcedToken === 'number' ? forcedToken : ++this.activePlaybackToken;
     this.stopAllChannelsImmediate(token);
+    this.currentTrackMeta = track;
     this.loadedTrackId = track.id;
+    this.cleanupTrackResourcesOnSwitch(track);
+    this.syncOfficialDurationFromTrack(track);
+    this.userIntentPlay = true;
     this.wantsPlay = true;
+    this.startBackgroundKeepAlive();
     this.state.isPlaying = false;
     this.state.isLoading = true;
     this.state.currentTime = 0;
-    this.state.duration = track.duration || 210;
+    this.state.duration = this.officialDurationSec || track.duration || 210;
     this.state.usingFallbackSynth = false;
     this.emit();
 
@@ -3009,7 +3288,10 @@ class SoundclubAudioEngine {
 
     this.currentTrackMeta = track;
     this.loadedTrackId = track.id;
+    this.syncOfficialDurationFromTrack(track);
+    this.userIntentPlay = true;
     this.wantsPlay = true;
+    this.startBackgroundKeepAlive();
     this.reconnectAttempts = 0;
     this.reconnectInFlight = false;
     this.clearStallWatchdog();
@@ -3034,7 +3316,12 @@ class SoundclubAudioEngine {
   }
 
   private resumeActiveSource(): void {
+    this.userIntentPlay = true;
     this.wantsPlay = true;
+    this.startBackgroundKeepAlive();
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
     if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
       try {
         this.ytPlayer.playVideo();
@@ -3060,12 +3347,12 @@ class SoundclubAudioEngine {
   private scheduleStallReconnectWatchdog(
     token: number,
     timeAtStall: number,
-    delayMs = 2800
+    delayMs = 2500
   ): void {
     this.clearStallWatchdog();
     this.stallWatchdogTimer = window.setTimeout(() => {
       this.stallWatchdogTimer = null;
-      if (token !== this.activePlaybackToken || !this.wantsPlay) return;
+      if (token !== this.activePlaybackToken || (!this.wantsPlay && !this.userIntentPlay)) return;
       if (this.activeBackend !== 'html_audio') return;
       const slot = this.getActiveSlot();
       if (!slot || slot.activeToken !== token) return;
@@ -3081,6 +3368,25 @@ class SoundclubAudioEngine {
     if (token !== this.activePlaybackToken || this.reconnectInFlight) return;
     this.reconnectInFlight = true;
     try {
+      const currentRawUrl = this.currentUrls[this.urlIndex] || '';
+      // If active direct HTTPS stream stalled, automatically switch audio.src to /api/audio-proxy?url=...
+      // preserving exact currentTime via Range requests
+      if (
+        this.isWebProxyOrigin() &&
+        currentRawUrl.startsWith('https://') &&
+        !currentRawUrl.startsWith('/api/audio-proxy')
+      ) {
+        const proxiedUrl = `/api/audio-proxy?url=${encodeURIComponent(currentRawUrl)}`;
+        const existingProxyIdx = this.currentUrls.indexOf(proxiedUrl, this.urlIndex + 1);
+        if (existingProxyIdx >= 0) {
+          await this.tryLoadUrlAtIndex(existingProxyIdx, token, resumeSec);
+          return;
+        }
+        this.currentUrls.splice(this.urlIndex + 1, 0, proxiedUrl);
+        await this.tryLoadUrlAtIndex(this.urlIndex + 1, token, resumeSec);
+        return;
+      }
+
       if (this.urlIndex + 1 < this.currentUrls.length) {
         await this.tryLoadUrlAtIndex(this.urlIndex + 1, token, resumeSec);
         return;
@@ -3163,16 +3469,25 @@ class SoundclubAudioEngine {
         slot.cleanupTimer = null;
       }
       slot.activeToken = token;
-      slot.resumeAtSec = resumeAtSec > 1 ? resumeAtSec : 0;
+      slot.resumeAtSec = resumeAtSec >= 0.25 ? resumeAtSec : 0;
+      el.muted = false;
       if (slot.loadedStreamUrl !== url || el.getAttribute('src') !== url) {
-        el.pause();
-        el.preload = 'auto';
-        el.crossOrigin = 'anonymous';
-        slot.awaitingMetadataIntroCheck = true;
-        el.src = url;
-        slot.loadedStreamUrl = url;
+        this.internalSrcSwapCount += 1;
+        try {
+          el.pause();
+          el.preload = 'auto';
+          el.crossOrigin = 'anonymous';
+          slot.awaitingMetadataIntroCheck = true;
+          if (url.startsWith('blob:')) {
+            this.ownedBlobUrls.add(url);
+          }
+          el.src = url;
+          slot.loadedStreamUrl = url;
+        } finally {
+          this.internalSrcSwapCount = Math.max(0, this.internalSrcSwapCount - 1);
+        }
       } else if (el.readyState >= 1) {
-        if (slot.resumeAtSec > 1 && Number.isFinite(el.duration) && el.duration > slot.resumeAtSec + 1) {
+        if (slot.resumeAtSec >= 0.25 && Number.isFinite(el.duration) && el.duration > slot.resumeAtSec + 0.4) {
           el.currentTime = slot.resumeAtSec;
         } else {
           this.tryApplyLrcIntroSkipForActiveTrack();
@@ -3239,7 +3554,7 @@ class SoundclubAudioEngine {
         return;
       }
       if (el.readyState >= 1) {
-        if (slot.resumeAtSec > 1 && Number.isFinite(el.duration) && el.duration > slot.resumeAtSec + 1) {
+        if (slot.resumeAtSec >= 0.25 && Number.isFinite(el.duration) && el.duration > slot.resumeAtSec + 0.4) {
           try {
             el.currentTime = slot.resumeAtSec;
             this.state.currentTime = slot.resumeAtSec;
@@ -3298,7 +3613,9 @@ class SoundclubAudioEngine {
 
   private handleNoPlayableStream(token: number): void {
     if (token !== this.activePlaybackToken) return;
+    this.userIntentPlay = false;
     this.wantsPlay = false;
+    this.stopBackgroundKeepAlive();
     this.fadeOutOutgoing(300);
     this.stopYouTubePlayer();
     const slot = this.getActiveSlot();
@@ -3323,10 +3640,14 @@ class SoundclubAudioEngine {
         const ytState = this.ytPlayer.getPlayerState();
         const PLAYING = window.YT?.PlayerState?.PLAYING ?? 1;
         if (ytState === PLAYING || this.state.isPlaying) {
+          this.userIntentPlay = false;
           this.wantsPlay = false;
+          this.stopBackgroundKeepAlive();
           this.ytPlayer.pauseVideo();
         } else {
+          this.userIntentPlay = true;
           this.wantsPlay = true;
+          this.startBackgroundKeepAlive();
           this.ytPlayer.playVideo();
         }
       } catch {
@@ -3338,10 +3659,17 @@ class SoundclubAudioEngine {
     const slot = this.getActiveSlot();
     if (!slot || !slot.el.getAttribute('src')) return;
     if (slot.el.paused) {
+      this.userIntentPlay = true;
       this.wantsPlay = true;
+      this.startBackgroundKeepAlive();
+      if (this.ctx && (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')) {
+        this.ctx.resume().catch(() => {});
+      }
       slot.el.play().catch(() => {});
     } else {
+      this.userIntentPlay = false;
       this.wantsPlay = false;
+      this.stopBackgroundKeepAlive();
       this.fadeOutOutgoing(200);
       slot.el.pause();
     }
@@ -3351,6 +3679,7 @@ class SoundclubAudioEngine {
     const clamped = Math.max(0, Math.min(seconds, this.state.duration || 0));
     this.userSeekedManually = true;
     this.outroSilenceMs = 0;
+    this.preEndFadeStarted = false;
     this.isFadingOutForEnd = false;
 
     if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
@@ -3366,6 +3695,15 @@ class SoundclubAudioEngine {
 
     const slot = this.getActiveSlot();
     if (!slot || !slot.el.getAttribute('src')) return;
+    if (slot.volRafId !== null) {
+      cancelAnimationFrame(slot.volRafId);
+      slot.volRafId = null;
+    }
+    if (slot.cleanupTimer !== null) {
+      window.clearTimeout(slot.cleanupTimer);
+      slot.cleanupTimer = null;
+    }
+    this.enforceSlotVolumeLock(slot);
     try {
       slot.el.currentTime = clamped;
       this.state.currentTime = clamped;
@@ -3376,7 +3714,9 @@ class SoundclubAudioEngine {
   }
 
   public pausePlayback(): void {
+    this.userIntentPlay = false;
     this.wantsPlay = false;
+    this.stopBackgroundKeepAlive();
     if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
       try {
         this.ytPlayer.pauseVideo();
@@ -3398,6 +3738,7 @@ class SoundclubAudioEngine {
 
   public restartCurrentTrack(): void {
     this.isFadingOutForEnd = false;
+    this.preEndFadeStarted = false;
     this.outroSilenceMs = 0;
     this.userSeekedManually = false;
     this.smartHookHandledForTrack = false;
@@ -3556,6 +3897,101 @@ class SoundclubAudioEngine {
       return;
     }
     this.applyEffectiveDeviceStatus(effectiveConnected, label);
+  }
+
+  public ensureBackgroundAudioKeepAlive(): void {
+    if (!this.wantsPlay || this.isFadingOutForEnd) return;
+
+    if (this.ctx) {
+      const ctxState = this.ctx.state as string;
+      if (ctxState === 'suspended' || ctxState === 'interrupted') {
+        this.ctx.resume().catch(() => {});
+      }
+    }
+
+    let currentTimeSec = this.state.currentTime;
+    let durationSec = this.state.duration;
+
+    if (this.activeBackend === 'html_audio') {
+      const slot = this.channels[this.activeChannelId];
+      if (
+        slot &&
+        slot.activeToken === this.activePlaybackToken &&
+        Boolean(slot.el.getAttribute('src'))
+      ) {
+        if (slot.el.paused && !slot.el.ended && !slot.awaitingMetadataIntroCheck) {
+          slot.el.play().catch(() => {});
+        }
+        if (Number.isFinite(slot.el.currentTime) && slot.el.currentTime >= 0) {
+          currentTimeSec = slot.el.currentTime;
+          this.state.currentTime = currentTimeSec;
+        }
+        if (Number.isFinite(slot.el.duration) && slot.el.duration > 0) {
+          durationSec = this.getEffectiveTrackDuration(slot.el.duration);
+          this.state.duration = durationSec;
+        }
+      }
+    } else if (
+      this.activeBackend === 'youtube_iframe' &&
+      this.ytPlayer &&
+      this.ytPlayerReady
+    ) {
+      try {
+        const PAUSED = window.YT?.PlayerState?.PAUSED ?? 2;
+        if (this.ytPlayer.getPlayerState() === PAUSED) {
+          this.ytPlayer.playVideo();
+        }
+        const t = this.ytPlayer.getCurrentTime();
+        if (Number.isFinite(t) && t >= 0) {
+          currentTimeSec = t;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.currentTrackMeta) {
+      const rate = getPlaybackRateForEffect(this.state.effect);
+      reinforceActiveMediaSession(
+        this.currentTrackMeta,
+        true,
+        durationSec > 0 ? durationSec : this.currentTrackMeta.duration || 0,
+        currentTimeSec,
+        undefined,
+        rate
+      );
+    }
+  }
+
+  private startBackgroundKeepAlive(): void {
+    if (typeof window === 'undefined') return;
+    if (this.keepAliveTimer !== null) return;
+    this.keepAliveTimer = window.setInterval(() => {
+      if (!this.wantsPlay) {
+        this.stopBackgroundKeepAlive();
+        return;
+      }
+      this.ensureBackgroundAudioKeepAlive();
+    }, BACKGROUND_KEEP_ALIVE_INTERVAL_MS);
+  }
+
+  private stopBackgroundKeepAlive(): void {
+    if (this.keepAliveTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+
+  private setupBackgroundKeepAliveListeners(): void {
+    const keepAliveHandler = () => {
+      if (this.wantsPlay && !this.isFadingOutForEnd) {
+        this.ensureBackgroundAudioKeepAlive();
+      }
+    };
+    document.addEventListener('visibilitychange', keepAliveHandler);
+    window.addEventListener('blur', keepAliveHandler);
+    window.addEventListener('focus', keepAliveHandler);
+    window.addEventListener('pageshow', keepAliveHandler);
   }
 
   private setupDeviceDetection(): void {

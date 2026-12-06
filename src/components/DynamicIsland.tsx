@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { ChevronUp, Disc3, Headphones, Lock, Pause, Play, SkipForward } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
 import {
@@ -708,7 +708,7 @@ export function DynamicIsland({
           onPointerMove={handlePointerMove}
           onPointerUp={(e) => finishPointerInteraction(e, false)}
           onPointerCancel={(e) => finishPointerInteraction(e, true)}
-          transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
           style={{
             transformOrigin: 'top center',
             backgroundColor: 'rgba(12, 12, 15, 0.92)',
@@ -723,7 +723,9 @@ export function DynamicIsland({
               : 'inset 0 1px 0 rgba(255,255,255,0.1), 0 14px 36px rgba(0, 0, 0, 0.82)',
           }}
           className={`pointer-events-auto backdrop-blur-2xl border overflow-hidden select-none will-change-transform ${
-            isDragging ? '' : 'transition-[box-shadow,opacity,border-color] duration-300'
+            isDragging
+              ? ''
+              : 'transition-[box-shadow,opacity,border-color] duration-[450ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
           } ${
             expanded
               ? 'w-full rounded-[28px] p-4'
@@ -810,69 +812,86 @@ export function DynamicIsland({
                     </span>
                   </span>
                 ) : (
-                  <>
-                    {currentTrack ? (
-                      <span
-                        className="w-5 h-5 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
-                        style={{
-                          animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
-                        }}
-                      >
-                        <TrackArtwork
-                          src={currentTrack.artworkUrl}
-                          alt={currentTrack.title}
-                          className="w-full h-full"
-                          iconSize={11}
-                        />
-                      </span>
-                    ) : (
-                      <Disc3 size={15} className="text-[#A1A1AA] shrink-0" aria-hidden="true" />
-                    )}
-
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[180px] sm:max-w-[220px]">
-                        {currentTrack ? currentTrack.title : 'Sounway'}
-                      </p>
-                      {hasLiveLyricPreview && (
-                        <p className="text-[11px] text-[#D4D4D8] truncate max-w-[215px] sm:max-w-[245px] leading-tight mt-0.5">
-                          {cleanFallbackLyric}
-                        </p>
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.div
+                      key={currentTrack?.id || 'idle_pill'}
+                      initial={{ opacity: 0, y: 3 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -3 }}
+                      transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+                      className="flex items-center justify-center gap-2.5 min-w-0 flex-1"
+                    >
+                      {currentTrack ? (
+                        <span
+                          className="w-5 h-5 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
+                          style={{
+                            animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
+                          }}
+                        >
+                          <TrackArtwork
+                            src={currentTrack.artworkUrl}
+                            alt={currentTrack.title}
+                            className="w-full h-full"
+                            iconSize={11}
+                          />
+                        </span>
+                      ) : (
+                        <Disc3 size={15} className="text-[#A1A1AA] shrink-0" aria-hidden="true" />
                       )}
-                    </div>
 
-                    {isLoading ? (
-                      <span className="flex items-center gap-1 pr-0.5 shrink-0" aria-hidden="true">
-                        <span
-                          className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                          style={{ animationDelay: '0ms' }}
-                        />
-                        <span
-                          className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                          style={{ animationDelay: '150ms' }}
-                        />
-                        <span
-                          className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                          style={{ animationDelay: '300ms' }}
-                        />
-                      </span>
-                    ) : (
-                      currentTrack && (
-                        <FluidSpectrumWaveform
-                          isPlaying={isPlaying}
-                          isLoading={isLoading}
-                          effect={effect}
-                          glowColor={glowColor}
-                          barCount={5}
-                        />
-                      )
-                    )}
-                  </>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[180px] sm:max-w-[220px]">
+                          {currentTrack ? currentTrack.title : 'Sounway'}
+                        </p>
+                        {hasLiveLyricPreview && (
+                          <p className="text-[11px] text-[#D4D4D8] truncate max-w-[215px] sm:max-w-[245px] leading-tight mt-0.5">
+                            {cleanFallbackLyric}
+                          </p>
+                        )}
+                      </div>
+
+                      {isLoading ? (
+                        <span className="flex items-center gap-1 pr-0.5 shrink-0" aria-hidden="true">
+                          <span
+                            className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                            style={{ animationDelay: '0ms' }}
+                          />
+                          <span
+                            className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                            style={{ animationDelay: '150ms' }}
+                          />
+                          <span
+                            className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                            style={{ animationDelay: '300ms' }}
+                          />
+                        </span>
+                      ) : (
+                        currentTrack && (
+                          <FluidSpectrumWaveform
+                            isPlaying={isPlaying}
+                            isLoading={isLoading}
+                            effect={effect}
+                            glowColor={glowColor}
+                            barCount={5}
+                          />
+                        )
+                      )}
+                    </motion.div>
+                  </AnimatePresence>
                 )}
               </div>
             )
           ) : (
             /* Expanded Live Lyrics Dynamic Island (No X button, No effect buttons) */
-            <div className="space-y-3">
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={currentTrack?.id || 'idle_expanded'}
+                initial={{ opacity: 0, y: 4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+                className="space-y-3"
+              >
               {/* Top Header: Left = Circular Artwork + Title & Artist | Right = 5-bar Live Spectral Waveform */}
               <div className="flex items-center justify-between gap-3 min-w-0">
                 <div className="flex items-center gap-2.5 flex-1 min-w-0">
@@ -1100,7 +1119,8 @@ export function DynamicIsland({
                   </div>
                 )}
               </div>
-            </div>
+              </motion.div>
+            </AnimatePresence>
           )}
         </motion.div>
       </div>

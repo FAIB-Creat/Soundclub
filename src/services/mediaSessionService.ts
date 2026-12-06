@@ -59,6 +59,8 @@ export function registerMediaSessionHandlers(handlers: MediaSessionHandlers): ()
   };
 }
 
+let lastSyncedMetadataSignature = '';
+
 export function syncMediaSessionMetadata(
   track: Track | null,
   isPlaying: boolean,
@@ -68,6 +70,7 @@ export function syncMediaSessionMetadata(
   const ms = navigator.mediaSession;
 
   if (!track) {
+    lastSyncedMetadataSignature = '';
     try {
       ms.playbackState = 'none';
       ms.metadata = null;
@@ -80,18 +83,23 @@ export function syncMediaSessionMetadata(
   try {
     ms.playbackState = isPlaying ? 'playing' : 'paused';
     if (typeof MediaMetadata !== 'undefined') {
-      const artwork: MediaImage[] = track.artworkUrl
-        ? [
-            { src: track.artworkUrl, sizes: '192x192', type: 'image/jpeg' },
-            { src: track.artworkUrl, sizes: '512x512', type: 'image/jpeg' },
-          ]
-        : [];
-      ms.metadata = new MediaMetadata({
-        title: track.title,
-        artist: track.artist,
-        album: activeLyricLine?.trim() || track.album || 'Sounway',
-        artwork,
-      });
+      const albumLabel = activeLyricLine?.trim() || track.album || 'Sounway';
+      const sig = `${track.id}|${track.title}|${track.artist}|${albumLabel}|${track.artworkUrl || ''}`;
+      if (sig !== lastSyncedMetadataSignature || !ms.metadata) {
+        lastSyncedMetadataSignature = sig;
+        const artwork: MediaImage[] = track.artworkUrl
+          ? [
+              { src: track.artworkUrl, sizes: '192x192', type: 'image/jpeg' },
+              { src: track.artworkUrl, sizes: '512x512', type: 'image/jpeg' },
+            ]
+          : [];
+        ms.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.artist,
+          album: albumLabel,
+          artwork,
+        });
+      }
     }
   } catch {
     // ignore metadata errors
@@ -117,6 +125,20 @@ export function syncMediaSessionPosition(
     });
   } catch {
     // ignore unsupported position errors
+  }
+}
+
+export function reinforceActiveMediaSession(
+  track: Track | null,
+  isPlaying: boolean,
+  durationSec: number,
+  currentTimeSec: number,
+  activeLyricLine?: string,
+  playbackRate = 1
+): void {
+  syncMediaSessionMetadata(track, isPlaying, activeLyricLine);
+  if (track && durationSec > 0) {
+    syncMediaSessionPosition(durationSec, currentTimeSec, playbackRate);
   }
 }
 

@@ -24,6 +24,7 @@ export interface Track {
   fallbackUrls?: string[];
   source: TrackSource;
   duration: number;
+  officialDuration?: number;
   mood?: MoodCategory;
   genre?: string;
   album?: string;

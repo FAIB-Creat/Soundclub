@@ -5,6 +5,8 @@ import { inflateSync } from 'zlib';
 import { parseDurationLabel, upgradeItunesArtwork } from './src/utils/musicHelpers';
 import {
   buildStudioStreamSearchQueries,
+  HARD_MAX_DURATION_DIFF_SEC,
+  isStrictVerifiedStreamDuration,
   isWithinStrictDurationTolerance,
   scoreStrictTrackMatch,
   selectStudioAudioCandidates,
@@ -62,10 +64,19 @@ function isAllowedExternalAudioUrl(rawUrl: string): URL | null {
     const host = parsed.hostname.toLowerCase();
     if (
       host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
       host.startsWith('127.') ||
       host.startsWith('10.') ||
+      host.startsWith('169.254.') ||
       host.startsWith('192.168.') ||
-      host.endsWith('.local')
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
     ) {
       return null;
     }
@@ -92,10 +103,10 @@ const INVIDIOUS_INSTANCES = [
   'https://inv.nadeko.net',
   'https://invidious.nerdvpn.de',
   'https://yewtu.be',
-  'https://invidious.perennialte.ch',
 ];
 
 const RACE_TIMEOUT_MS = 2500;
+const SERVER_STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 
 async function fetchJsonWithTimeout<T>(
   url: string,
@@ -439,12 +450,12 @@ async function fetchYouTubeSearchCandidates(query: string): Promise<YouTubeSearc
 const MAX_SERVER_STREAM_CACHE = 120;
 const resolvedStreamCache = new Map<
   string,
-  { urls: string[]; videoIds: string[]; duration: number; expiresAt: number }
+  { urls: string[]; videoIds: string[]; duration: number; officialDuration?: number; expiresAt: number }
 >();
 
 function setServerStreamCache(
   key: string,
-  value: { urls: string[]; videoIds: string[]; duration: number; expiresAt: number }
+  value: { urls: string[]; videoIds: string[]; duration: number; officialDuration?: number; expiresAt: number }
 ): void {
   if (resolvedStreamCache.has(key)) resolvedStreamCache.delete(key);
   resolvedStreamCache.set(key, value);
@@ -454,124 +465,329 @@ function setServerStreamCache(
   }
 }
 
+const MAX_OFFICIAL_DURATION_CACHE = 300;
+const officialDurationCache = new Map<string, { duration: number; expiresAt: number }>();
+
+function setOfficialDurationCache(key: string, duration: number): void {
+  if (duration <= 20) return;
+  if (officialDurationCache.has(key)) officialDurationCache.delete(key);
+  officialDurationCache.set(key, {
+    duration,
+    expiresAt: Date.now() + 6 * 60 * 60 * 1000,
+  });
+  if (officialDurationCache.size > MAX_OFFICIAL_DURATION_CACHE) {
+    const oldest = officialDurationCache.keys().next().value;
+    if (oldest !== undefined) officialDurationCache.delete(oldest);
+  }
+}
+
+async function resolveOfficialStudioDurationServer(
+  title: string,
+  artist: string,
+  durationHint = 0,
+  durationVerified = false
+): Promise<number> {
+  const cleanTitle = title.trim();
+  const cleanArtist = artist.trim();
+  if (durationVerified && Number.isFinite(durationHint) && durationHint > 20) {
+    return Math.round(durationHint);
+  }
+  if (!cleanTitle) {
+    return Number.isFinite(durationHint) && durationHint > 20 ? Math.round(durationHint) : 0;
+  }
+
+  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
+  const cached = officialDurationCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.duration;
+  }
+
+  const term = `${cleanTitle} ${cleanArtist}`.trim();
+  const [itunesRes, deezerRes, lrclibRes] = await Promise.allSettled([
+    fetchJsonWithTimeout<{
+      results?: Array<{
+        trackName?: string;
+        artistName?: string;
+        trackTimeMillis?: number;
+      }>;
+    }>(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&country=ID&media=music&entity=song&limit=6`,
+      2000
+    ),
+    fetchJsonWithTimeout<{
+      data?: Array<{
+        title?: string;
+        duration?: number;
+        artist?: { name?: string };
+      }>;
+    }>(`https://api.deezer.com/search?q=${encodeURIComponent(term)}&limit=6`, 2000),
+    fetchJsonWithTimeout<
+      Array<{
+        trackName?: string;
+        artistName?: string;
+        duration?: number;
+      }>
+    >(
+      `https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}${
+        cleanArtist ? `&artist_name=${encodeURIComponent(cleanArtist)}` : ''
+      }`,
+      2000
+    ),
+  ]);
+
+  let bestScore = -1;
+  let bestOfficialDuration = 0;
+
+  if (itunesRes.status === 'fulfilled' && Array.isArray(itunesRes.value?.results)) {
+    for (const item of itunesRes.value.results) {
+      const cTitle = item.trackName?.trim() || '';
+      const cArtist = item.artistName?.trim() || '';
+      const dur =
+        typeof item.trackTimeMillis === 'number' && item.trackTimeMillis > 20000
+          ? Math.round(item.trackTimeMillis / 1000)
+          : 0;
+      if (!cTitle || dur <= 20) continue;
+      const sc = scoreStrictTrackMatch(cleanTitle, cleanArtist, cTitle, cArtist);
+      if (sc >= 0 && sc + 15 > bestScore) {
+        bestScore = sc + 15;
+        bestOfficialDuration = dur;
+      }
+    }
+  }
+
+  if (deezerRes.status === 'fulfilled' && Array.isArray(deezerRes.value?.data)) {
+    for (const item of deezerRes.value.data) {
+      const cTitle = item.title?.trim() || '';
+      const cArtist = item.artist?.name?.trim() || '';
+      const dur = typeof item.duration === 'number' && item.duration > 20 ? Math.round(item.duration) : 0;
+      if (!cTitle || dur <= 20) continue;
+      const sc = scoreStrictTrackMatch(cleanTitle, cleanArtist, cTitle, cArtist);
+      if (sc >= 0 && sc + 10 > bestScore) {
+        bestScore = sc + 10;
+        bestOfficialDuration = dur;
+      }
+    }
+  }
+
+  if (bestOfficialDuration <= 20 && lrclibRes.status === 'fulfilled' && Array.isArray(lrclibRes.value)) {
+    for (const item of lrclibRes.value) {
+      const cTitle = item.trackName?.trim() || '';
+      const cArtist = item.artistName?.trim() || '';
+      const dur = typeof item.duration === 'number' && item.duration > 20 ? Math.round(item.duration) : 0;
+      if (!cTitle || dur <= 20) continue;
+      const sc = scoreStrictTrackMatch(cleanTitle, cleanArtist, cTitle, cArtist);
+      if (sc >= 0 && sc > bestScore) {
+        bestScore = sc;
+        bestOfficialDuration = dur;
+      }
+    }
+  }
+
+  if (bestOfficialDuration > 20) {
+    setOfficialDurationCache(cacheKey, bestOfficialDuration);
+    return bestOfficialDuration;
+  }
+
+  return Number.isFinite(durationHint) && durationHint > 20 ? Math.round(durationHint) : 0;
+}
+
 async function resolveFullAudioStreams(
   query: string,
   titleHint: string,
   artistHint: string,
   videoIdHint?: string,
-  durationHint = 0
-): Promise<{ urls: string[]; videoIds: string[]; duration: number }> {
+  durationHint = 0,
+  durationVerified = false
+): Promise<{ urls: string[]; videoIds: string[]; duration: number; officialDuration?: number }> {
   const expectedTitle = (titleHint || query).trim();
   const expectedArtist = artistHint.trim();
-  const cacheKey = `${Math.round(durationHint)}::${expectedTitle.toLowerCase()}::${expectedArtist.toLowerCase()}::${query
-    .toLowerCase()
-    .trim()}`;
-  const cached = resolvedStreamCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { urls: cached.urls, videoIds: cached.videoIds, duration: cached.duration };
-  }
+  const normalizedTitleKey = expectedTitle.toLowerCase().replace(/\s+/g, ' ');
+  const normalizedArtistKey = expectedArtist.toLowerCase().replace(/\s+/g, ' ');
+  const normalizedQueryKey = query.toLowerCase().replace(/\s+/g, ' ').trim();
+  const hintDurationRounded =
+    Number.isFinite(durationHint) && durationHint > 20 ? Math.round(durationHint) : 0;
 
-  const urls: string[] = [];
-  const candidateVideoIds: string[] = [];
-  let duration = 0;
+  // 0. Instant 0ms 15-minute server cache check (by videoId, exact duration key, or normalized track key)
+  const preCacheKeys = [
+    hintDurationRounded > 0
+      ? `${hintDurationRounded}::${normalizedTitleKey}::${normalizedArtistKey}::${normalizedQueryKey}`
+      : '',
+    `track::${normalizedTitleKey}::${normalizedArtistKey}`,
+    videoIdHint ? `vid::${videoIdHint}` : '',
+  ].filter(Boolean);
 
-  const filterAndRankCandidates = (
-    rawItems: Array<{ vid: string; title: string; uploader: string; rawDuration: number }>
-  ): Array<{ videoId: string; duration: number; score: number }> =>
-    selectStudioAudioCandidates(rawItems, expectedTitle, expectedArtist, durationHint, 1.5);
-
-  const studioQueries = buildStudioStreamSearchQueries(expectedTitle, expectedArtist);
-  const topicQuery = studioQueries[0] || query;
-  const officialAudioQuery = studioQueries[1] || topicQuery;
-
-  // 1. Zero-Wait Parallel Studio Search Race ("${artist} - ${title} Topic" & "${title} ${artist} Official Audio")
-  if (query || studioQueries.length > 0) {
-    try {
-      const winner = await Promise.any([
-        ...PIPED_INSTANCES.map(async (base) => {
-          const data = await fetchJsonWithTimeout<{
-            items?: Array<{ url?: string; title?: string; uploaderName?: string; duration?: number }>;
-          }>(`${base}/search?q=${encodeURIComponent(topicQuery)}&filter=music_songs`, RACE_TIMEOUT_MS);
-          const raw = (data?.items || [])
-            .map((item) => {
-              const m = item.url?.match(/[?&]v=([^&]+)/) || item.url?.match(/\/watch\/([^/?]+)/);
-              return m && item.title
-                ? {
-                    vid: m[1],
-                    title: item.title,
-                    uploader: item.uploaderName || '',
-                    rawDuration: item.duration || 0,
-                  }
-                : null;
-            })
-            .filter((x): x is NonNullable<typeof x> => x !== null);
-          const ranked = filterAndRankCandidates(raw);
-          if (ranked.length === 0) throw new Error('No Piped studio match');
-          return ranked;
-        }),
-        ...INVIDIOUS_INSTANCES.map(async (base) => {
-          const data = await fetchJsonWithTimeout<
-            Array<{ title?: string; author?: string; videoId?: string; lengthSeconds?: number }>
-          >(`${base}/api/v1/search?q=${encodeURIComponent(officialAudioQuery)}&type=video`, RACE_TIMEOUT_MS);
-          const raw = (Array.isArray(data) ? data : [])
-            .filter((item) => item.videoId && item.title)
-            .map((item) => ({
-              vid: item.videoId as string,
-              title: item.title as string,
-              uploader: item.author || '',
-              rawDuration: item.lengthSeconds || 0,
-            }));
-          const ranked = filterAndRankCandidates(raw);
-          if (ranked.length === 0) throw new Error('No Invidious studio match');
-          return ranked;
-        }),
-        (async () => {
-          const [topicYt, audioYt] = await Promise.all([
-            fetchYouTubeSearchCandidates(topicQuery),
-            officialAudioQuery !== topicQuery
-              ? fetchYouTubeSearchCandidates(officialAudioQuery)
-              : Promise.resolve([]),
-          ]);
-          const merged = [...topicYt, ...audioYt];
-          const ranked = filterAndRankCandidates(
-            merged.map((item) => ({
-              vid: item.videoId,
-              title: item.title,
-              uploader: item.author,
-              rawDuration: item.duration,
-            }))
-          );
-          if (ranked.length === 0) throw new Error('No YT studio match');
-          return ranked;
-        })(),
-      ]);
-
-      for (const cand of winner) {
-        if (!candidateVideoIds.includes(cand.videoId)) {
-          candidateVideoIds.push(cand.videoId);
-        }
-        if (!duration && cand.duration > 0) {
-          duration = cand.duration;
-        }
-        if (candidateVideoIds.length >= 6) break;
-      }
-    } catch {
-      // All studio search sources timed out or had no strict studio match
+  for (const key of preCacheKeys) {
+    const cached = resolvedStreamCache.get(key);
+    if (cached && cached.expiresAt > Date.now() && (cached.urls.length > 0 || cached.videoIds.length > 0)) {
+      return {
+        urls: cached.urls,
+        videoIds: cached.videoIds,
+        duration: cached.duration,
+        ...(cached.officialDuration ? { officialDuration: cached.officialDuration } : {}),
+      };
     }
   }
 
-  if (candidateVideoIds.length === 0 && videoIdHint && !expectedArtist) {
-    candidateVideoIds.push(videoIdHint);
-  }
+  // Launch studio duration resolution IN PARALLEL with Tier 1 search queries so metadata never bottlenecks search
+  const officialDurationPromise: Promise<number> = expectedTitle
+    ? resolveOfficialStudioDurationServer(
+        expectedTitle,
+        expectedArtist,
+        durationHint,
+        durationVerified
+      )
+    : Promise.resolve(hintDurationRounded);
 
-  // 2. Priority 1: Parallel Stream Race with strict <=1.5s lyric-duration verification.
-  // If a stream resolves with >1.5s difference (e.g. MV intro/live clip), discard it and check next candidates.
-  const verifiedVideoIds: string[] = [];
-  const rejectedVideoIds = new Set<string>();
-  let fallbackStream: { urls: string[]; duration: number; vid: string } | null = null;
+  type RawCandidate = { vid: string; title: string; uploader: string; rawDuration: number };
+
+  const collectRawPoolForQueries = async (
+    queries: string[],
+    excludedIds: Set<string>
+  ): Promise<RawCandidate[]> => {
+    const uniqueQueries = Array.from(new Set(queries.map((q) => q.trim()).filter(Boolean))).slice(0, 3);
+    if (uniqueQueries.length === 0) return [];
+
+    const rawPool: RawCandidate[] = [];
+    const seenRawVids = new Set<string>();
+    const pushRaw = (item: RawCandidate) => {
+      if (!item.vid || !item.title || excludedIds.has(item.vid) || seenRawVids.has(item.vid)) return;
+      seenRawVids.add(item.vid);
+      rawPool.push(item);
+    };
+
+    const tasks: Array<Promise<void>> = [];
+    for (const qItem of uniqueQueries) {
+      tasks.push(
+        Promise.any(
+          PIPED_INSTANCES.map(async (base) => {
+            const data = await fetchJsonWithTimeout<{
+              items?: Array<{ url?: string; title?: string; uploaderName?: string; duration?: number }>;
+            }>(`${base}/search?q=${encodeURIComponent(qItem)}&filter=music_songs`, RACE_TIMEOUT_MS);
+            const items = data?.items || [];
+            if (items.length === 0) throw new Error('Empty Piped search');
+            return items;
+          })
+        )
+          .then((items) => {
+            for (const item of items) {
+              const m = item.url?.match(/[?&]v=([^&]+)/) || item.url?.match(/\/watch\/([^/?]+)/);
+              if (m && item.title) {
+                pushRaw({
+                  vid: m[1],
+                  title: item.title,
+                  uploader: item.uploaderName || '',
+                  rawDuration: item.duration || 0,
+                });
+              }
+            }
+          })
+          .catch(() => {})
+      );
+
+      tasks.push(
+        Promise.any(
+          INVIDIOUS_INSTANCES.map(async (base) => {
+            const data = await fetchJsonWithTimeout<
+              Array<{ title?: string; author?: string; videoId?: string; lengthSeconds?: number }>
+            >(`${base}/api/v1/search?q=${encodeURIComponent(qItem)}&type=video`, RACE_TIMEOUT_MS);
+            if (!Array.isArray(data) || data.length === 0) throw new Error('Empty Invidious search');
+            return data;
+          })
+        )
+          .then((items) => {
+            for (const item of items) {
+              if (item.videoId && item.title) {
+                pushRaw({
+                  vid: item.videoId,
+                  title: item.title,
+                  uploader: item.author || '',
+                  rawDuration: item.lengthSeconds || 0,
+                });
+              }
+            }
+          })
+          .catch(() => {})
+      );
+
+      tasks.push(
+        fetchYouTubeSearchCandidates(qItem)
+          .then((items) => {
+            for (const item of items) {
+              pushRaw({
+                vid: item.videoId,
+                title: item.title,
+                uploader: item.author,
+                rawDuration: item.duration,
+              });
+            }
+          })
+          .catch(() => {})
+      );
+    }
+
+    if (tasks.length === 0) return rawPool;
+    // Wait for all search races OR resolve 450ms after the first batch of raw candidates arrives
+    // so slow/dead Piped/Invidious instances never hold back fast results by 2.5s
+    await new Promise<void>((resolve) => {
+      let finished = 0;
+      let earlyTimer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (earlyTimer) {
+          clearTimeout(earlyTimer);
+          earlyTimer = null;
+        }
+        resolve();
+      };
+      for (const task of tasks) {
+        task.finally(() => {
+          finished += 1;
+          if (finished >= tasks.length) {
+            done();
+          } else if (rawPool.length > 0 && !earlyTimer) {
+            earlyTimer = setTimeout(done, 450);
+          }
+        });
+      }
+    });
+    return rawPool;
+  };
+
+  const rankRawPool = (
+    rawPool: RawCandidate[],
+    officialDur: number,
+    maxDiffSec: number
+  ): Array<{ videoId: string; duration: number; score: number }> => {
+    const ranked = selectStudioAudioCandidates(
+      rawPool,
+      expectedTitle,
+      expectedArtist,
+      officialDur,
+      maxDiffSec
+    );
+
+    if (officialDur > 20) {
+      return ranked.sort((a, b) => {
+        const aHasDur = a.duration > 20;
+        const bHasDur = b.duration > 20;
+        if (aHasDur && !bHasDur) return -1;
+        if (!aHasDur && bHasDur) return 1;
+        if (aHasDur && bHasDur) {
+          const diffA = Math.abs(a.duration - officialDur);
+          const diffB = Math.abs(b.duration - officialDur);
+          if (Math.abs(diffA - diffB) > 0.5) {
+            return diffA - diffB;
+          }
+        }
+        return b.score - a.score;
+      });
+    }
+
+    return ranked;
+  };
 
   const resolveCandidateStream = async (
-    vid: string
+    vid: string,
+    knownDuration = 0
   ): Promise<{ urls: string[]; duration: number; vid: string }> =>
     Promise.any([
       ...PIPED_INSTANCES.map(async (base) => {
@@ -586,7 +802,7 @@ async function resolveFullAudioStreams(
         return {
           vid,
           urls: list.slice(0, 3).map((s) => s.url as string),
-          duration: typeof data?.duration === 'number' ? Math.round(data.duration) : duration,
+          duration: typeof data?.duration === 'number' && data.duration > 0 ? Math.round(data.duration) : knownDuration,
         };
       }),
       ...INVIDIOUS_INSTANCES.map(async (base) => {
@@ -608,73 +824,161 @@ async function resolveFullAudioStreams(
           vid,
           urls: list.slice(0, 3).map((f) => f.url as string),
           duration:
-            typeof data?.lengthSeconds === 'number' ? Math.round(data.lengthSeconds) : duration,
+            typeof data?.lengthSeconds === 'number' && data.lengthSeconds > 0
+              ? Math.round(data.lengthSeconds)
+              : knownDuration,
         };
       }),
     ]);
 
-  for (let i = 0; i < candidateVideoIds.length; i += 2) {
-    const batch = candidateVideoIds.slice(i, i + 2);
-    const batchResults = await Promise.allSettled(batch.map((vid) => resolveCandidateStream(vid)));
+  const studioQueries = buildStudioStreamSearchQueries(expectedTitle, expectedArtist);
+  const topicQuery = studioQueries[0] || query;
+  const officialAudioQuery = studioQueries[2] || studioQueries[1] || topicQuery;
+  const rejectedVideoIds = new Set<string>();
+  const testedVideoIds = new Set<string>();
+  const verifiedVideoIds: string[] = [];
+  let bestVerifiedStream: { urls: string[]; duration: number; vid: string } | null = null;
 
-    let matchedStrict: { urls: string[]; duration: number; vid: string } | null = null;
-    for (const settled of batchResults) {
-      if (settled.status !== 'fulfilled') continue;
-      const streamRes = settled.value;
-      const withinStrictTolerance = isWithinStrictDurationTolerance(
+  const [officialDuration, tier1RawPool] = await Promise.all([
+    officialDurationPromise,
+    query || studioQueries.length > 0
+      ? collectRawPoolForQueries([topicQuery, officialAudioQuery], rejectedVideoIds)
+      : Promise.resolve([] as RawCandidate[]),
+  ]);
+
+  const verifyBatchCandidatesFastRace = async (
+    cands: Array<{ videoId: string; duration: number }>,
+    tightToleranceSec: number
+  ): Promise<{ urls: string[]; duration: number; vid: string } | null> => {
+    const queue = cands
+      .filter((c) => !testedVideoIds.has(c.videoId) && !rejectedVideoIds.has(c.videoId))
+      .slice(0, 4);
+    if (queue.length === 0) return null;
+
+    queue.forEach((c) => testedVideoIds.add(c.videoId));
+
+    // Race all candidate stream resolutions via Promise.any so the VERY FIRST valid stream
+    // passing the strict ±4s studio duration filter returns immediately without waiting for slower nodes
+    const tasks = queue.map(async (c) => {
+      const streamRes = await resolveCandidateStream(c.videoId, c.duration);
+      const withinHardCeiling = isStrictVerifiedStreamDuration(
         streamRes.duration,
-        durationHint,
-        1.5
+        officialDuration,
+        HARD_MAX_DURATION_DIFF_SEC
       );
-      if (withinStrictTolerance) {
-        if (!matchedStrict) matchedStrict = streamRes;
-        if (!verifiedVideoIds.includes(streamRes.vid)) {
-          verifiedVideoIds.push(streamRes.vid);
-        }
-      } else {
+      if (!withinHardCeiling) {
         rejectedVideoIds.add(streamRes.vid);
-        if (
-          !fallbackStream ||
-          (durationHint > 20 &&
-            streamRes.duration > 20 &&
-            Math.abs(streamRes.duration - durationHint) <
-              Math.abs((fallbackStream.duration || 0) - durationHint))
-        ) {
-          fallbackStream = streamRes;
-        }
+        throw new Error('Duration outside ±4s studio ceiling');
       }
-    }
+      if (!verifiedVideoIds.includes(streamRes.vid)) {
+        verifiedVideoIds.push(streamRes.vid);
+      }
+      if (
+        !bestVerifiedStream ||
+        (officialDuration > 20 &&
+          Math.abs(streamRes.duration - officialDuration) <
+            Math.abs(bestVerifiedStream.duration - officialDuration))
+      ) {
+        bestVerifiedStream = streamRes;
+      }
+      if (!isStrictVerifiedStreamDuration(streamRes.duration, officialDuration, tightToleranceSec)) {
+        throw new Error('Not within tight tolerance');
+      }
+      return streamRes;
+    });
 
-    if (matchedStrict && matchedStrict.urls.length > 0) {
-      urls.push(...matchedStrict.urls);
-      if (matchedStrict.duration > 0) duration = matchedStrict.duration;
-      break;
+    try {
+      return await Promise.any(tasks);
+    } catch {
+      return bestVerifiedStream;
+    }
+  };
+
+  const tier1Candidates = rankRawPool(tier1RawPool, officialDuration, HARD_MAX_DURATION_DIFF_SEC);
+  if (tier1Candidates.length === 0 && videoIdHint && !expectedArtist) {
+    tier1Candidates.push({ videoId: videoIdHint, duration: officialDuration, score: 100 });
+  }
+
+  let matchedStream = await verifyBatchCandidatesFastRace(tier1Candidates, HARD_MAX_DURATION_DIFF_SEC);
+  let tier2Candidates: Array<{ videoId: string; duration: number; score: number }> = [];
+
+  // Tier 2 fallback ONLY when Tier 1 search yielded zero valid ±4s studio candidates (or all stream checks rejected on duration)
+  const hasTier1ValidVideoIds = tier1Candidates.some(
+    (c) =>
+      !rejectedVideoIds.has(c.videoId) &&
+      (officialDuration <= 20 ||
+        isStrictVerifiedStreamDuration(c.duration, officialDuration, HARD_MAX_DURATION_DIFF_SEC))
+  );
+  if (!matchedStream && !bestVerifiedStream && !hasTier1ValidVideoIds && (query || studioQueries.length > 0)) {
+    const tier2Queries = Array.from(
+      new Set(
+        [
+          expectedArtist ? `${expectedArtist} - ${expectedTitle} Topic` : `${expectedTitle} Topic`,
+          expectedArtist
+            ? `${expectedArtist} - ${expectedTitle} Official Audio`
+            : `${expectedTitle} Official Audio`,
+          ...studioQueries,
+        ].filter(Boolean)
+      )
+    );
+    const tier2RawPool = await collectRawPoolForQueries(tier2Queries, rejectedVideoIds);
+    tier2Candidates = rankRawPool(tier2RawPool, officialDuration, HARD_MAX_DURATION_DIFF_SEC);
+    const tier2Matched = await verifyBatchCandidatesFastRace(
+      tier2Candidates,
+      HARD_MAX_DURATION_DIFF_SEC
+    );
+    if (tier2Matched) {
+      matchedStream = tier2Matched;
     }
   }
 
-  const finalVideoIds = [
-    ...verifiedVideoIds,
-    ...candidateVideoIds.filter((vid) => !rejectedVideoIds.has(vid) && !verifiedVideoIds.includes(vid)),
-  ];
-
-  if (urls.length === 0 && fallbackStream && fallbackStream.urls.length > 0) {
-    urls.push(...fallbackStream.urls);
-    if (fallbackStream.duration > 0) duration = fallbackStream.duration;
-    if (!finalVideoIds.includes(fallbackStream.vid)) {
-      finalVideoIds.push(fallbackStream.vid);
+  const urls: string[] = [];
+  let duration = 0;
+  const chosenStream = matchedStream || bestVerifiedStream;
+  if (chosenStream && chosenStream.urls.length > 0) {
+    urls.push(...chosenStream.urls);
+    if (chosenStream.duration > 0) {
+      duration = chosenStream.duration;
     }
   }
+
+  const allSearchPool = [...tier1Candidates, ...tier2Candidates];
+  const searchDurationVerifiedIds = allSearchPool
+    .filter(
+      (c) =>
+        !rejectedVideoIds.has(c.videoId) &&
+        !verifiedVideoIds.includes(c.videoId) &&
+        (officialDuration <= 20 ||
+          isStrictVerifiedStreamDuration(c.duration, officialDuration, HARD_MAX_DURATION_DIFF_SEC))
+    )
+    .map((c) => c.videoId);
+
+  const finalVideoIds = Array.from(new Set([...verifiedVideoIds, ...searchDurationVerifiedIds]));
 
   if (urls.length > 0 || finalVideoIds.length > 0) {
-    setServerStreamCache(cacheKey, {
+    const cacheEntry = {
       urls,
       videoIds: finalVideoIds,
-      duration,
-      expiresAt: Date.now() + 1000 * 60 * 20,
-    });
+      duration: duration || officialDuration || 0,
+      ...(officialDuration > 20 ? { officialDuration } : {}),
+      expiresAt: Date.now() + SERVER_STREAM_CACHE_TTL_MS,
+    };
+    const exactKey = `${officialDuration}::${normalizedTitleKey}::${normalizedArtistKey}::${normalizedQueryKey}`;
+    setServerStreamCache(exactKey, cacheEntry);
+    if (normalizedTitleKey) {
+      setServerStreamCache(`track::${normalizedTitleKey}::${normalizedArtistKey}`, cacheEntry);
+    }
+    if (videoIdHint && !expectedArtist) {
+      setServerStreamCache(`vid::${videoIdHint}`, cacheEntry);
+    }
   }
 
-  return { urls, videoIds: finalVideoIds, duration };
+  return {
+    urls,
+    videoIds: finalVideoIds,
+    duration: duration || officialDuration || 0,
+    ...(officialDuration > 20 ? { officialDuration } : {}),
+  };
 }
 
 const CHART_SOURCE_TIMEOUT_MS = 3000;
@@ -1759,25 +2063,30 @@ async function startServer() {
     });
   });
 
-  app.get('/api/full-stream', async (req, res) => {
+  async function handleFastStreamResolve(req: express.Request, res: express.Response): Promise<void> {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const title = typeof req.query.title === 'string' ? req.query.title.trim() : q;
     const artist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
     const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
     const duration = Number(req.query.duration || 0);
-    if (!q && !videoId) {
+    const verified = req.query.verified === '1';
+    if (!q && !title && !videoId) {
       res.status(400).json({ urls: [], videoIds: [], duration: 0 });
       return;
     }
     const result = await resolveFullAudioStreams(
-      q,
+      q || `${artist} ${title}`.trim(),
       title,
       artist,
       videoId,
-      Number.isFinite(duration) && duration > 0 ? duration : 0
+      Number.isFinite(duration) && duration > 0 ? duration : 0,
+      verified
     );
     res.json(result);
-  });
+  }
+
+  app.get('/api/stream', handleFastStreamResolve);
+  app.get('/api/full-stream', handleFastStreamResolve);
 
   interface LyricsSyncPayload {
     syncedLines: SyncedLyricLine[];
@@ -2282,32 +2591,66 @@ async function startServer() {
   app.post('/api/lyrics-sync', handleLyricsSync);
   app.get('/api/lyrics-sync', handleLyricsSync);
 
-  // Audio stream proxy for CORS-enabled Web Audio API processing (8D, Reverb, Auto-Mastering)
+  // Audio stream proxy with strict host/redirect validation & HTTP Range (206) support
   app.get('/api/audio-proxy', async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
-    const target = isAllowedExternalAudioUrl(rawUrl);
-    if (!target) {
+    const initialTarget = isAllowedExternalAudioUrl(rawUrl);
+    if (!initialTarget) {
       res.status(400).json({ error: 'Invalid or unsupported audio URL' });
       return;
     }
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+      controller.abort();
+    });
 
     try {
       const headers: Record<string, string> = {
         'User-Agent': 'Sounway/1.0',
       };
-      if (typeof req.headers.range === 'string') {
-        headers['Range'] = req.headers.range;
+      if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
+        headers['Range'] = req.headers.range.trim();
       }
 
-      const upstream = await fetch(target.toString(), {
-        headers,
-        signal: controller.signal,
-        redirect: 'follow',
-      });
+      let currentTarget: URL = initialTarget;
+      let upstream: Response | null = null;
+      for (let hop = 0; hop < 4; hop++) {
+        const candidateRes = await fetch(currentTarget.toString(), {
+          headers,
+          signal: controller.signal,
+          redirect: 'manual',
+        });
+        if (
+          candidateRes.status >= 300 &&
+          candidateRes.status < 400 &&
+          candidateRes.headers.get('location')
+        ) {
+          const nextRaw = new URL(
+            candidateRes.headers.get('location') as string,
+            currentTarget
+          ).toString();
+          const validatedNext = isAllowedExternalAudioUrl(nextRaw);
+          if (!validatedNext) {
+            clearTimeout(timeout);
+            res.status(400).json({ error: 'Blocked redirect audio host' });
+            return;
+          }
+          currentTarget = validatedNext;
+          continue;
+        }
+        upstream = candidateRes;
+        break;
+      }
       clearTimeout(timeout);
+
+      if (!upstream) {
+        res.status(502).json({ error: 'Upstream stream redirect limit exceeded' });
+        return;
+      }
 
       if (!upstream.ok && upstream.status !== 206) {
         res.status(upstream.status).end();
@@ -2316,10 +2659,11 @@ async function startServer() {
 
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+      res.setHeader('Cache-Control', 'private, max-age=300');
       const contentType = upstream.headers.get('content-type') || 'audio/mp4';
       res.setHeader('Content-Type', contentType);
-      const acceptRanges = upstream.headers.get('accept-ranges');
-      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
+      res.setHeader('Accept-Ranges', acceptRanges);
       const contentLength = upstream.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
       const contentRange = upstream.headers.get('content-range');
@@ -2336,18 +2680,24 @@ async function startServer() {
         reader.cancel().catch(() => {});
       });
 
-      while (true) {
+      while (!clientClosed) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value) res.write(Buffer.from(value));
+        if (value && !clientClosed) {
+          res.write(Buffer.from(value));
+        }
       }
-      res.end();
+      if (!clientClosed) {
+        res.end();
+      }
     } catch {
       clearTimeout(timeout);
-      if (!res.headersSent) {
-        res.status(502).json({ error: 'Upstream stream unavailable' });
-      } else {
-        res.end();
+      if (!clientClosed) {
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Upstream stream unavailable' });
+        } else {
+          res.end();
+        }
       }
     }
   });

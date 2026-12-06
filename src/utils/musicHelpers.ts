@@ -51,6 +51,13 @@ export function normalizeItunesTrack(item: Record<string, unknown>): Track | nul
   const releaseDate = typeof item.releaseDate === 'string' ? item.releaseDate : undefined;
   const genre = typeof item.primaryGenreName === 'string' ? item.primaryGenreName.trim() : undefined;
 
+  const durationSec =
+    typeof item.trackTimeMillis === 'number' ? Math.round(item.trackTimeMillis / 1000) : 210;
+  const officialDuration =
+    typeof item.trackTimeMillis === 'number' && item.trackTimeMillis > 20000
+      ? Math.round(item.trackTimeMillis / 1000)
+      : undefined;
+
   return {
     id: `itunes_${trackId}`,
     title,
@@ -59,7 +66,8 @@ export function normalizeItunesTrack(item: Record<string, unknown>): Track | nul
     streamUrl: '',
     searchQuery: `${title} ${artist}`.trim(),
     source: 'itunes',
-    duration: typeof item.trackTimeMillis === 'number' ? Math.round(item.trackTimeMillis / 1000) : 210,
+    duration: durationSec,
+    ...(officialDuration ? { officialDuration } : {}),
     ...(genre ? { genre } : {}),
     ...(releaseDate ? { releaseDate } : {}),
   };
