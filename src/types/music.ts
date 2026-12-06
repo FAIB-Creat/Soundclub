@@ -2,7 +2,7 @@ export type SoundEffectMode = 'original' | 'sped_up' | 'slowed_reverb' | 'bass_b
 
 export type MoodCategory = 'Viral TikTok' | 'Senang' | 'Bersantai' | 'Jedag-Jedug';
 
-export type TrackSource = 'curated' | 'itunes' | 'piped' | 'local';
+export type TrackSource = 'curated' | 'itunes' | 'deezer' | 'piped' | 'local';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 

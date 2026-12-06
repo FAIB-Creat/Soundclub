@@ -567,28 +567,19 @@ class SoundclubAudioEngine {
     }
 
     // Synchronous HTMLAudioElement unlock inside user gesture BEFORE async fetch(...) runs
-    const activeSlot = this.getActiveSlot();
-    if (activeSlot) {
-      if (activeSlot.el.getAttribute('src') && activeSlot.el.paused && !activeSlot.el.ended) {
-        activeSlot.el.muted = false;
-        activeSlot.el.play().catch(() => {});
-        this.audioElementUnlocked = true;
-      } else if (!this.audioElementUnlocked) {
-        const idleChannelId: ChannelId = this.activeChannelId === 'A' ? 'B' : 'A';
-        const idleSlot = this.channels[idleChannelId] || (!activeSlot.el.getAttribute('src') ? activeSlot : null);
-        if (idleSlot && !idleSlot.el.getAttribute('src')) {
-          try {
-            idleSlot.activeToken = -1;
-            idleSlot.el.muted = true;
-            idleSlot.el.src =
-              'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-            idleSlot.el.play().catch(() => {});
-            this.audioElementUnlocked = true;
-          } catch {
-            // ignore unlock edge errors
-          }
-        } else {
-          activeSlot.el.play().catch(() => {});
+    if (!this.audioElementUnlocked) {
+      const idleChannelId: ChannelId = this.activeChannelId === 'A' ? 'B' : 'A';
+      const idleSlot = this.ensureChannelSlot(idleChannelId);
+      if (idleSlot && !idleSlot.el.getAttribute('src')) {
+        try {
+          idleSlot.activeToken = -1;
+          idleSlot.el.muted = true;
+          idleSlot.el.src =
+            'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+          idleSlot.el.play().catch(() => {});
+          this.audioElementUnlocked = true;
+        } catch {
+          // ignore unlock edge errors
         }
       }
     }
@@ -703,7 +694,8 @@ class SoundclubAudioEngine {
         !this.state.smartHookActive &&
         !this.isFadingOutForEnd &&
         cur > OUTRO_MIN_ELAPSED_SEC &&
-        rawDur > OUTRO_MIN_ELAPSED_SEC
+        rawDur > OUTRO_MIN_ELAPSED_SEC &&
+        (this.officialDurationSec <= 45 || rawDur >= Math.max(45, this.officialDurationSec - 15))
       ) {
         const remaining = Math.max(0, rawDur - cur);
         if (!this.preEndFadeStarted && remaining <= AUTO_CROSSFADE_LEAD_SEC) {
@@ -729,6 +721,16 @@ class SoundclubAudioEngine {
     el.addEventListener('loadedmetadata', () => {
       if (!isSlotCurrent()) {
         slot.awaitingMetadataIntroCheck = false;
+        return;
+      }
+      if (
+        this.officialDurationSec > 45 &&
+        Number.isFinite(el.duration) &&
+        el.duration > 0 &&
+        el.duration < 45
+      ) {
+        slot.awaitingMetadataIntroCheck = false;
+        this.handleStreamError(slot.activeToken, slot.resumeAtSec);
         return;
       }
       this.enforceSlotVolumeLock(slot);
@@ -803,9 +805,6 @@ class SoundclubAudioEngine {
         }
         return;
       }
-      if (this.userIntentPlay && this.wantsPlay && el.paused && !el.ended) {
-        el.play().catch(() => {});
-      }
       this.clearStallWatchdog();
       this.reconnectAttempts = 0;
       this.isFadingOutForEnd = false;
@@ -836,9 +835,14 @@ class SoundclubAudioEngine {
         return;
       }
       // Anti Auto-Pause Guard: if userIntentPlay is true and song has NOT ended,
-      // never flip isPlaying to false — immediately resume audio playback.
+      // never flip isPlaying to false — resume cleanly only once audio is buffered (or wait for canplay).
       if (this.userIntentPlay && this.wantsPlay && !el.ended && Boolean(el.getAttribute('src'))) {
         if (!slot.awaitingMetadataIntroCheck && !this.isFadingOutForEnd) {
+          if (el.readyState < 3) {
+            this.state.isLoading = true;
+            this.emit();
+            return;
+          }
           if (this.ctx && (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')) {
             this.ctx.resume().catch(() => {});
           }
@@ -1999,17 +2003,27 @@ class SoundclubAudioEngine {
     const verified =
       typeof track.officialDuration === 'number' &&
       Number.isFinite(track.officialDuration) &&
-      track.officialDuration > 20
+      track.officialDuration > 45
         ? Math.round(track.officialDuration)
         : track.source !== 'piped' &&
           Number.isFinite(track.duration) &&
-          track.duration > 20
+          track.duration > 45
         ? Math.round(track.duration)
         : 0;
     this.officialDurationSec = verified;
   }
 
   private getEffectiveTrackDuration(rawStreamDuration: number): number {
+    if (this.officialDurationSec > 45) {
+      if (
+        !Number.isFinite(rawStreamDuration) ||
+        rawStreamDuration <= 0 ||
+        rawStreamDuration < Math.max(45, this.officialDurationSec - 15)
+      ) {
+        return this.officialDurationSec;
+      }
+      return rawStreamDuration;
+    }
     if (Number.isFinite(rawStreamDuration) && rawStreamDuration > 0) {
       return rawStreamDuration;
     }
@@ -2023,9 +2037,12 @@ class SoundclubAudioEngine {
   ): void {
     if (this.loadedTrackId !== trackId) return;
     if (typeof expectedToken === 'number' && expectedToken !== this.activePlaybackToken) return;
-    if (!Number.isFinite(officialDurationSec) || officialDurationSec <= 20) return;
+    if (!Number.isFinite(officialDurationSec) || officialDurationSec <= 45) return;
     this.officialDurationSec = Math.round(officialDurationSec);
-    if (this.state.duration <= 0) {
+    if (
+      this.state.duration <= 0 ||
+      this.state.duration < Math.max(45, this.officialDurationSec - 15)
+    ) {
       this.state.duration = this.officialDurationSec;
       this.emit();
     }
@@ -2047,10 +2064,13 @@ class SoundclubAudioEngine {
     if (
       typeof officialDurationSec === 'number' &&
       Number.isFinite(officialDurationSec) &&
-      officialDurationSec > 20
+      officialDurationSec > 45
     ) {
       this.officialDurationSec = Math.round(officialDurationSec);
-      if (this.state.duration <= 0) {
+      if (
+        this.state.duration <= 0 ||
+        this.state.duration < Math.max(45, this.officialDurationSec - 15)
+      ) {
         this.state.duration = this.officialDurationSec;
         this.emit();
       }
@@ -2169,7 +2189,11 @@ class SoundclubAudioEngine {
       }
 
       // Layer 3: True Dual-Deck Crossfade Pre-Fade (1.5s before end) + Strict End Advance (<= 0.8s or onended)
-      if (cur > OUTRO_MIN_ELAPSED_SEC && rawDur > OUTRO_MIN_ELAPSED_SEC) {
+      if (
+        cur > OUTRO_MIN_ELAPSED_SEC &&
+        rawDur > OUTRO_MIN_ELAPSED_SEC &&
+        (this.officialDurationSec <= 45 || rawDur >= Math.max(45, this.officialDurationSec - 15))
+      ) {
         const remaining = Math.max(0, rawDur - cur);
         if (!this.preEndFadeStarted && remaining <= AUTO_CROSSFADE_LEAD_SEC) {
           this.startPreEndOutgoingFade(slot);
@@ -2416,7 +2440,12 @@ class SoundclubAudioEngine {
 
   private buildCandidateUrls(track: Track): string[] {
     const rawList = [track.streamUrl, ...(track.fallbackUrls || [])].filter(
-      (u) => Boolean(u) && !u.includes('itunes.apple.com')
+      (u) =>
+        Boolean(u) &&
+        !u.includes('itunes.apple.com') &&
+        !u.includes('dzcdn.net') &&
+        !u.includes('cdnt-preview') &&
+        !u.includes('cdns-preview')
     );
 
     const uniqueRaw = Array.from(new Set(rawList));
@@ -3566,33 +3595,28 @@ class SoundclubAudioEngine {
         }
       }
 
-      // Trigger playback immediately after src + metadata positioning and mark playing cleanly
-      await el.play();
-      if (token !== this.activePlaybackToken) {
-        this.stopAndResetSlot(slot);
-        return;
+      // Start immediately only if already buffered; otherwise wait cleanly for single `canplay` event.
+      if (el.readyState >= 3) {
+        await el.play();
+        if (token !== this.activePlaybackToken) {
+          this.stopAndResetSlot(slot);
+          return;
+        }
+        this.state.isPlaying = true;
+        this.state.isLoading = false;
+        this.emit();
+      } else {
+        this.state.isLoading = true;
+        this.scheduleStallReconnectWatchdog(token, slot.resumeAtSec, 5500);
+        this.emit();
       }
-      this.state.isPlaying = true;
-      this.state.isLoading = false;
-      this.emit();
     } catch (err) {
       if (token !== this.activePlaybackToken) return;
       if (err instanceof DOMException && err.name === 'AbortError' && !slot.el.error) {
-        await new Promise((r) => setTimeout(r, 80));
-        if (token !== this.activePlaybackToken) return;
-        try {
-          await slot.el.play();
-          if (token !== this.activePlaybackToken) {
-            this.stopAndResetSlot(slot);
-            return;
-          }
-          this.state.isPlaying = true;
-          this.state.isLoading = false;
-          this.emit();
-          return;
-        } catch {
-          if (token !== this.activePlaybackToken) return;
-        }
+        this.state.isLoading = true;
+        this.scheduleStallReconnectWatchdog(token, slot.resumeAtSec, 5500);
+        this.emit();
+        return;
       }
       await this.tryLoadUrlAtIndex(index + 1, token, resumeAtSec);
     }
@@ -3665,7 +3689,12 @@ class SoundclubAudioEngine {
       if (this.ctx && (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')) {
         this.ctx.resume().catch(() => {});
       }
-      slot.el.play().catch(() => {});
+      if (slot.el.readyState >= 3) {
+        slot.el.play().catch(() => {});
+      } else {
+        this.state.isLoading = true;
+        this.emit();
+      }
     } else {
       this.userIntentPlay = false;
       this.wantsPlay = false;
@@ -3919,7 +3948,14 @@ class SoundclubAudioEngine {
         slot.activeToken === this.activePlaybackToken &&
         Boolean(slot.el.getAttribute('src'))
       ) {
-        if (slot.el.paused && !slot.el.ended && !slot.awaitingMetadataIntroCheck) {
+        if (
+          this.userIntentPlay &&
+          this.wantsPlay &&
+          slot.el.paused &&
+          !slot.el.ended &&
+          !slot.awaitingMetadataIntroCheck &&
+          slot.el.readyState >= 3
+        ) {
           slot.el.play().catch(() => {});
         }
         if (Number.isFinite(slot.el.currentTime) && slot.el.currentTime >= 0) {

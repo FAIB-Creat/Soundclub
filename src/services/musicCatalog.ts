@@ -159,12 +159,32 @@ export function deduplicateTracksByTitle(tracks: Track[]): Track[] {
 const NON_STUDIO_VARIANT_RE =
   /\b(cover|cover by|live|aransemen(?:\s+baru)?|lirik|lyrics?|karaoke|remix|sped up|slowed|reverb|acoustic|akustik|tribute|instrumental)\b/i;
 
+const CJK_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+
+function hasCjkScript(text: string): boolean {
+  return CJK_SCRIPT_RE.test(text);
+}
+
+function isPreviewAudioUrl(rawUrl: string): boolean {
+  const lower = rawUrl.toLowerCase();
+  return (
+    lower.includes('itunes.apple.com') ||
+    lower.includes('audio-ssl.itunes.apple.com') ||
+    lower.includes('dzcdn.net') ||
+    lower.includes('cdnt-preview') ||
+    lower.includes('cdns-preview')
+  );
+}
+
 function scoreStudioVersionPriority(track: Track): number {
   let score = 0;
-  if (track.source === 'itunes' || track.source === 'local') {
+  if (track.source === 'itunes' || track.source === 'deezer' || track.source === 'local') {
     score += 60;
   } else {
     score += 10;
+  }
+  if (!hasCjkScript(track.title) && !hasCjkScript(track.artist)) {
+    score += 24;
   }
   if (NON_STUDIO_VARIANT_RE.test(track.title)) {
     score -= 80;
@@ -293,13 +313,60 @@ export async function searchItunesMetadata(
   try {
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(
       term
-    )}&country=${country}&media=music&entity=song&limit=${limit}`;
+    )}&country=${country}&media=music&entity=song&limit=${limit}&lang=en_us`;
     const res = await fetchWithTimeout(url, 5500);
     if (!res.ok) return [];
     const json = (await res.json()) as { results?: Record<string, unknown>[] };
     const results = Array.isArray(json.results) ? json.results : [];
     return results
       .map(normalizeItunesTrack)
+      .filter((t): t is Track => t !== null);
+  } catch {
+    return [];
+  }
+}
+
+export async function searchDeezerTracks(
+  term: string,
+  limit = 25
+): Promise<Track[]> {
+  try {
+    const url = `https://api.deezer.com/search?q=${encodeURIComponent(term)}&limit=${limit}`;
+    const res = await fetchWithTimeout(url, 4500);
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      data?: Array<{
+        id?: number;
+        title?: string;
+        title_short?: string;
+        duration?: number;
+        artist?: { name?: string };
+        album?: { cover_xl?: string; cover_big?: string; cover_medium?: string };
+      }>;
+    };
+    const items = Array.isArray(json.data) ? json.data : [];
+    return items
+      .map((item): Track | null => {
+        const title = (item.title || item.title_short || '').trim();
+        const artist = (item.artist?.name || '').trim();
+        const dur = typeof item.duration === 'number' ? Math.round(item.duration) : 0;
+        const art =
+          item.album?.cover_xl || item.album?.cover_big || item.album?.cover_medium || '';
+        if (!item.id || !title || !artist || !art.startsWith('https://') || dur <= 45) {
+          return null;
+        }
+        return {
+          id: `deezer_${item.id}`,
+          title,
+          artist,
+          artworkUrl: art,
+          streamUrl: '',
+          searchQuery: `${title} ${artist}`.trim(),
+          source: 'deezer',
+          duration: dur,
+          officialDuration: dur,
+        };
+      })
       .filter((t): t is Track => t !== null);
   } catch {
     return [];
@@ -1598,7 +1665,7 @@ async function enrichTracksWithItunesHdMetadata(
       try {
         const url = `https://itunes.apple.com/search?term=${encodeURIComponent(
           `${t.title} ${t.artist}`.trim()
-        )}&country=ID&media=music&entity=song&limit=3`;
+        )}&country=ID&media=music&entity=song&limit=3&lang=en_us`;
         const res = await fetchWithTimeout(url, CHART_SOURCE_TIMEOUT_MS);
         if (!res.ok) return isCleanQualityTrack(t) ? entry : null;
         const json = (await res.json()) as { results?: Record<string, unknown>[] };
@@ -1660,6 +1727,7 @@ async function enrichTracksWithItunesHdMetadata(
 }
 
 export const VIRAL_DATA_VERSION_STORAGE_KEY = 'sounway_viral_data_version_v1';
+export const LATIN_CATALOG_VERSION_KEY = 'sounway_latin_catalog_v2';
 
 const PRESERVED_USER_STORAGE_KEYS = new Set([
   'sounway_playlists_v1',
@@ -1674,7 +1742,45 @@ const PRESERVED_USER_STORAGE_KEYS = new Set([
   'sounway_night_comfort',
   'sounway_auto_skip',
   VIRAL_DATA_VERSION_STORAGE_KEY,
+  LATIN_CATALOG_VERSION_KEY,
 ]);
+
+export function purgeStaleSearchCatalogCaches(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    const marker = localStorage.getItem(LATIN_CATALOG_VERSION_KEY);
+    if (marker === '2') return false;
+
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (
+        key.startsWith('soundclub_') ||
+        key.startsWith('sounway_search_cache') ||
+        key.startsWith('sounway_catalog_') ||
+        key === MULTI_CHART_STORAGE_KEY ||
+        (key.startsWith('sounway_') &&
+          !PRESERVED_USER_STORAGE_KEYS.has(key) &&
+          !key.startsWith('sounway_user_taste') &&
+          !key.startsWith('sounway_lyrics_'))
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+
+    streamCache.clear();
+    moodChartCache.clear();
+    eraChartCache.clear();
+    localStorage.setItem(LATIN_CATALOG_VERSION_KEY, '2');
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 let inFlightMultiCharts: Promise<MultiPlatformChartsResult> | null = null;
 let inFlightViralTikTok: Promise<Track[]> | null = null;
@@ -2918,7 +3024,7 @@ export function rankSearchResults(
     if (typeof idRank === 'number' && typeof usRank === 'number') {
       score += 18;
     } else if (idRank === undefined && usRank === undefined) {
-      if (track.source === 'itunes') {
+      if (track.source === 'itunes' || track.source === 'deezer') {
         score += Math.max(10, 44 - idx * 2.0);
       } else if (track.source === 'piped') {
         score += Math.max(0, 20 - idx * 1.6);
@@ -2933,6 +3039,9 @@ export function rankSearchResults(
     }
     if (isDemoted) {
       score -= 180;
+    }
+    if (!hasCjkScript(rawQuery) && (hasCjkScript(track.title) || hasCjkScript(track.artist))) {
+      score -= 140;
     }
 
     // 5. Prefer tracks with valid HD artwork
@@ -2996,30 +3105,97 @@ function buildTrackRankMap(tracks: Track[]): Map<string, number> {
   return rankMap;
 }
 
+interface ServerSearchTrack extends Track {
+  storefront?: 'ID' | 'US' | 'DEEZER';
+}
+
+async function fetchServerCatalogSearch(term: string): Promise<{
+  idTracks: Track[];
+  usTracks: Track[];
+  deezerTracks: Track[];
+} | null> {
+  if (!isWebServerOrigin()) return null;
+  try {
+    const res = await fetchWithTimeout(`/api/search?q=${encodeURIComponent(term)}`, 5000);
+    if (!res.ok) return null;
+    const json = (await res.json()) as { items?: ServerSearchTrack[] };
+    const items = Array.isArray(json.items) ? json.items : [];
+    if (items.length === 0) return null;
+
+    const idTracks: Track[] = [];
+    const usTracks: Track[] = [];
+    const deezerTracks: Track[] = [];
+
+    for (const item of items) {
+      if (!item.id || !item.title || !item.artworkUrl) continue;
+      const cleanTrack: Track = {
+        id: item.id,
+        title: item.title,
+        artist: item.artist,
+        artworkUrl: item.artworkUrl,
+        streamUrl: '',
+        searchQuery: item.searchQuery || `${item.title} ${item.artist}`.trim(),
+        source: item.source === 'deezer' ? 'deezer' : 'itunes',
+        duration: item.duration,
+        ...(item.officialDuration ? { officialDuration: item.officialDuration } : {}),
+        ...(item.genre ? { genre: item.genre } : {}),
+        ...(item.releaseDate ? { releaseDate: item.releaseDate } : {}),
+      };
+      if (item.storefront === 'DEEZER' || item.source === 'deezer') {
+        deezerTracks.push(cleanTrack);
+      } else if (item.storefront === 'US') {
+        usTracks.push(cleanTrack);
+      } else {
+        idTracks.push(cleanTrack);
+      }
+    }
+
+    return { idTracks, usTracks, deezerTracks };
+  } catch {
+    return null;
+  }
+}
+
 export async function searchAllCatalogs(term: string): Promise<Track[]> {
   const clean = term.trim();
   if (!clean) return [];
 
-  const [itunesIdRes, itunesUsRes, lastFmRes, pipedRes] =
-    await Promise.allSettled([
+  const [serverSearchRes, lastFmRes, pipedRes] = await Promise.allSettled([
+    fetchServerCatalogSearch(clean),
+    searchLastFmTracks(clean, 25),
+    searchPiped(clean, 12),
+  ]);
+
+  let itunesIdTracks: Track[] = [];
+  let itunesUsTracks: Track[] = [];
+  let deezerTracks: Track[] = [];
+
+  if (serverSearchRes.status === 'fulfilled' && serverSearchRes.value) {
+    itunesIdTracks = serverSearchRes.value.idTracks;
+    itunesUsTracks = serverSearchRes.value.usTracks;
+    deezerTracks = serverSearchRes.value.deezerTracks;
+  } else {
+    const [idDirectRes, usDirectRes, dzDirectRes] = await Promise.allSettled([
       searchItunesMetadata(clean, 25, 'ID'),
       searchItunesMetadata(clean, 25, 'US'),
-      searchLastFmTracks(clean, 25),
-      searchPiped(clean, 12),
+      searchDeezerTracks(clean, 25),
     ]);
+    itunesIdTracks = idDirectRes.status === 'fulfilled' ? idDirectRes.value : [];
+    itunesUsTracks = usDirectRes.status === 'fulfilled' ? usDirectRes.value : [];
+    deezerTracks = dzDirectRes.status === 'fulfilled' ? dzDirectRes.value : [];
+  }
 
-  const itunesIdTracks = itunesIdRes.status === 'fulfilled' ? itunesIdRes.value : [];
-  const itunesUsTracks = itunesUsRes.status === 'fulfilled' ? itunesUsRes.value : [];
   const lastFmMatches = lastFmRes.status === 'fulfilled' ? lastFmRes.value : [];
   const pipedTracks = pipedRes.status === 'fulfilled' ? pipedRes.value : [];
 
   const idRanks = buildTrackRankMap(itunesIdTracks);
-  const usRanks = buildTrackRankMap(itunesUsTracks);
-  const allItunesTracks = [...itunesIdTracks, ...itunesUsTracks];
+  const usRanks = buildTrackRankMap([...itunesUsTracks, ...deezerTracks]);
+  const allStudioTracks = [...itunesIdTracks, ...itunesUsTracks, ...deezerTracks];
 
   let combined = deduplicateTracks([
     ...itunesIdTracks,
     ...itunesUsTracks,
+    ...deezerTracks,
     ...pipedTracks,
   ]);
 
@@ -3036,30 +3212,81 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
     }
   }
 
+  const queryIsLatin = !hasCjkScript(clean);
+  const latinStudioPool = allStudioTracks.filter(
+    (t) => !hasCjkScript(t.title) && !hasCjkScript(t.artist)
+  );
+
   // Filter out podcasts, siaran ulang, compilations, karaoke, <90s and >480s items,
-  // clean Piped upload titles, enrich HD artwork when iTunes matches, then rank & deduplicate (>80% title similarity -> keep 1 best studio master)
+  // clean Piped upload titles, ensure Latin/international titles when available, then rank & deduplicate
   const cleanCandidates = combined.filter((t) => isCleanQualityTrack(t));
 
-  const enriched = cleanCandidates.map((t) => {
-    if (t.source === 'itunes') return t;
-    const parsed = cleanPlaylistTrackTitleAndArtist(t.title, t.artist);
-    const cleanedTrack: Track = {
-      ...t,
-      title: parsed.title || t.title,
-      artist: parsed.artist || t.artist,
-    };
-    const tTitleNorm = normalizeTitleDedupeKey(cleanedTrack.title, cleanedTrack.artist);
-    const matchingItunes = allItunesTracks.find(
-      (it) =>
-        it.artworkUrl &&
-        normalizeTitleDedupeKey(it.title, it.artist) === tTitleNorm &&
-        artistsOverlap(cleanedTrack.artist, it.artist)
-    );
-    if (matchingItunes?.artworkUrl) {
-      return { ...cleanedTrack, artworkUrl: matchingItunes.artworkUrl };
-    }
-    return cleanedTrack;
-  });
+  const enriched = cleanCandidates
+    .map((t): Track | null => {
+      if (t.source === 'itunes' || t.source === 'deezer') {
+        if (queryIsLatin && (hasCjkScript(t.title) || hasCjkScript(t.artist))) {
+          const latinMatch = latinStudioPool.find(
+            (lat) =>
+              lat.id === t.id ||
+              (Math.abs(lat.duration - t.duration) <= 3 &&
+                scoreStrictTrackMatch(lat.title, lat.artist, t.title, t.artist) >= 0)
+          );
+          if (latinMatch) {
+            return {
+              ...t,
+              title: latinMatch.title,
+              artist: latinMatch.artist,
+              searchQuery: `${latinMatch.title} ${latinMatch.artist}`.trim(),
+            };
+          }
+          if (latinStudioPool.length > 0) return null;
+        }
+        return t;
+      }
+
+      const parsed = cleanPlaylistTrackTitleAndArtist(t.title, t.artist);
+      const cleanedTrack: Track = {
+        ...t,
+        title: parsed.title || t.title,
+        artist: parsed.artist || t.artist,
+      };
+      if (queryIsLatin && (hasCjkScript(cleanedTrack.title) || hasCjkScript(cleanedTrack.artist))) {
+        const latinMatch = latinStudioPool.find(
+          (lat) =>
+            Math.abs(lat.duration - cleanedTrack.duration) <= 3 &&
+            scoreStrictTrackMatch(lat.title, lat.artist, cleanedTrack.title, cleanedTrack.artist) >= 0
+        );
+        if (latinMatch) {
+          return {
+            ...cleanedTrack,
+            title: latinMatch.title,
+            artist: latinMatch.artist,
+            artworkUrl: latinMatch.artworkUrl || cleanedTrack.artworkUrl,
+            officialDuration: latinMatch.officialDuration || latinMatch.duration,
+          };
+        }
+        if (latinStudioPool.length > 0) return null;
+      }
+
+      const tTitleNorm = normalizeTitleDedupeKey(cleanedTrack.title, cleanedTrack.artist);
+      const matchingStudio = allStudioTracks.find(
+        (it) =>
+          it.artworkUrl &&
+          normalizeTitleDedupeKey(it.title, it.artist) === tTitleNorm &&
+          artistsOverlap(cleanedTrack.artist, it.artist)
+      );
+      if (matchingStudio?.artworkUrl) {
+        return {
+          ...cleanedTrack,
+          artworkUrl: matchingStudio.artworkUrl,
+          ...(matchingStudio.officialDuration
+            ? { officialDuration: matchingStudio.officialDuration }
+            : {}),
+        };
+      }
+      return cleanedTrack;
+    })
+    .filter((t): t is Track => t !== null);
 
   const ranked = rankSearchResults(enriched, clean, {
     lastFmMatches,
@@ -3086,10 +3313,10 @@ function mergeVideoIds(...lists: Array<Array<string | undefined> | undefined>): 
 }
 
 async function resolveOfficialStudioDurationClient(track: Track): Promise<number> {
-  if (typeof track.officialDuration === 'number' && track.officialDuration > 20) {
+  if (typeof track.officialDuration === 'number' && track.officialDuration > 45) {
     return Math.round(track.officialDuration);
   }
-  if (track.source === 'itunes' && track.duration > 20) {
+  if ((track.source === 'itunes' || track.source === 'deezer') && track.duration > 45) {
     return Math.round(track.duration);
   }
 
@@ -3097,20 +3324,29 @@ async function resolveOfficialStudioDurationClient(track: Track): Promise<number
   if (!term) return 0;
 
   try {
-    const matches = await searchItunesMetadata(term, 5, 'ID');
+    const [idRes, usRes, dzRes] = await Promise.allSettled([
+      searchItunesMetadata(term, 5, 'ID'),
+      searchItunesMetadata(term, 5, 'US'),
+      searchDeezerTracks(term, 5),
+    ]);
+    const pool = [
+      ...(idRes.status === 'fulfilled' ? idRes.value : []),
+      ...(usRes.status === 'fulfilled' ? usRes.value : []),
+      ...(dzRes.status === 'fulfilled' ? dzRes.value : []),
+    ];
     let bestScore = -1;
     let bestDur = 0;
-    for (const m of matches) {
-      if (!m.duration || m.duration <= 20) continue;
+    for (const m of pool) {
+      if (!m.duration || m.duration <= 45) continue;
       const sc = scoreStrictTrackMatch(track.title, track.artist, m.title, m.artist);
       if (sc >= 0 && sc > bestScore) {
         bestScore = sc;
         bestDur = Math.round(m.duration);
       }
     }
-    if (bestDur > 20) return bestDur;
+    if (bestDur > 45) return bestDur;
   } catch {
-    // ignore iTunes fallback errors
+    // ignore metadata lookup errors
   }
 
   return 0;
@@ -3126,14 +3362,14 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
   const collectedUrls: string[] = [];
   const serverVideoIds: string[] = [];
   let officialDuration =
-    typeof track.officialDuration === 'number' && track.officialDuration > 20
+    typeof track.officialDuration === 'number' && track.officialDuration > 45
       ? Math.round(track.officialDuration)
-      : track.source === 'itunes' && track.duration > 20
+      : (track.source === 'itunes' || track.source === 'deezer') && track.duration > 45
       ? Math.round(track.duration)
       : 0;
   let resolvedDuration = officialDuration || track.duration;
 
-  // 1. Server Fast-Race (/api/stream runs parallel Promise.any across instances with 2.5s timeout & <=4s duration lock)
+  // 1. Server Fast-Race (/api/stream runs parallel Promise.any across instances with 2.5s timeout, URL probing & <=4s duration lock)
   if (isWebServerOrigin()) {
     try {
       const params = new URLSearchParams({
@@ -3141,16 +3377,16 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
         title: track.title,
         artist: track.artist,
       });
-      if (officialDuration > 20) {
+      if (officialDuration > 45) {
         params.set('duration', String(officialDuration));
         params.set('verified', '1');
-      } else if (track.duration > 20) {
+      } else if (track.duration > 45) {
         params.set('duration', String(Math.round(track.duration)));
       }
       if (track.source === 'piped' && !track.artist && track.pipedVideoId) {
         params.set('videoId', track.pipedVideoId);
       }
-      const res = await fetchWithTimeout(`/api/stream?${params.toString()}`, 8500);
+      const res = await fetchWithTimeout(`/api/stream?${params.toString()}`, 9500);
       if (res.ok) {
         const json = (await res.json()) as {
           urls?: string[];
@@ -3158,12 +3394,12 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
           duration?: number;
           officialDuration?: number;
         };
-        if (typeof json.officialDuration === 'number' && json.officialDuration > 20) {
+        if (typeof json.officialDuration === 'number' && json.officialDuration > 45) {
           officialDuration = Math.round(json.officialDuration);
         }
         if (Array.isArray(json.urls)) {
           for (const u of json.urls) {
-            if (u && !u.includes('itunes.apple.com') && !collectedUrls.includes(u)) {
+            if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) {
               collectedUrls.push(u);
             }
           }

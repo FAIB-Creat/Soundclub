@@ -2413,3 +2413,44 @@ test('Anti auto-pause guard (userIntentPlayRef), synchronous gesture unlock, fas
   assert.equal(engineSource.includes('/api/audio-proxy?url='), true);
   assert.equal(engineSource.includes('reconnectStreamAtPosition'), true);
 });
+
+test('Full studio duration lock (no 10s previews), Latin ID/US/Deezer search (no country=JP), stream failover probe, and clean canplay gating are permanently enforced', () => {
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const catalogSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/musicCatalog.ts'),
+    'utf8'
+  );
+  const engineSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/audio/soundclubEngine.ts'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  // 1. Zero previewUrl / country=JP / synthetic song stream usage
+  assert.equal(serverSource.includes('country=JP'), false);
+  assert.equal(serverSource.includes('previewUrl'), false);
+  assert.equal(catalogSource.includes('country=JP'), false);
+  assert.equal(catalogSource.includes('previewUrl'), false);
+  assert.equal(engineSource.includes('previewUrl'), false);
+  assert.equal(engineSource.includes('dzcdn.net'), true);
+  assert.equal(engineSource.includes('cdns-preview'), true);
+  assert.equal(engineSource.includes('el.duration < 45'), true);
+  assert.equal(engineSource.includes('this.officialDurationSec > 45'), true);
+
+  // 2. Latin International Search & Startup Cache Purge
+  assert.equal(serverSource.includes("app.get('/api/search'"), true);
+  assert.equal(serverSource.includes('&lang=en_us'), true);
+  assert.equal(serverSource.includes('api.deezer.com/search'), true);
+  assert.equal(catalogSource.includes('purgeStaleSearchCatalogCaches'), true);
+  assert.equal(catalogSource.includes('LATIN_CATALOG_VERSION_KEY'), true);
+  assert.equal(appSource.includes('purgeStaleSearchCatalogCaches()'), true);
+  assert.equal(appSource.includes('LATIN_CATALOG_VERSION_KEY'), true);
+
+  // 3. Server Stream Failover Probing, Range/Backpressure Audio Proxy & Clean Buffering Gating
+  assert.equal(serverSource.includes('probeAudioStreamUrl'), true);
+  assert.equal(serverSource.includes('filterAndProbeStreamUrls'), true);
+  assert.equal(serverSource.includes("once(res, 'drain')"), true);
+  assert.equal(engineSource.includes('el.readyState < 3'), true);
+  assert.equal(engineSource.includes('slot.el.readyState >= 3'), true);
+});
+

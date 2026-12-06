@@ -26,8 +26,10 @@ import {
   getCachedPlayableTrack,
   getLastViralCacheMeta,
   isCleanQualityTrack,
+  LATIN_CATALOG_VERSION_KEY,
   normalizeTitleDedupeKey,
   prefetchTracksInBackground,
+  purgeStaleSearchCatalogCaches,
   resolveFreshBackupStreams,
   resolveNextQueueStep,
   resolvePrevQueueStep,
@@ -319,6 +321,8 @@ export default function App() {
   // Migrate user data to sounway_ keys and purge all legacy soundclub_ & stale sounway_ caches on startup
   useEffect(() => {
     try {
+      purgeStaleSearchCatalogCaches();
+
       for (const [legacyKey, nextKey] of LEGACY_USER_KEY_MIGRATIONS) {
         if (localStorage.getItem(nextKey) === null) {
           const val = localStorage.getItem(legacyKey);
@@ -343,6 +347,7 @@ export default function App() {
         CAPSULE_MODE_STORAGE_KEY,
         CAPSULE_CORNER_STORAGE_KEY,
         VIRAL_DATA_VERSION_STORAGE_KEY,
+        LATIN_CATALOG_VERSION_KEY,
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -1114,7 +1119,7 @@ export default function App() {
         setActiveTrackLyrics(cachedLyrics?.syncedLines || []);
         setActiveMatchedLyricDuration(cachedLyrics?.matchedDuration);
         let lockedLyricDuration =
-          cachedLyrics?.matchedDuration && cachedLyrics.matchedDuration > 20
+          cachedLyrics?.matchedDuration && cachedLyrics.matchedDuration > 45
             ? cachedLyrics.matchedDuration
             : 0;
         let lyricsReadyPromise: Promise<number> | null = null;
@@ -1138,10 +1143,11 @@ export default function App() {
                 setActiveTrackLyrics(res.syncedLines || []);
                 setActiveMatchedLyricDuration(res.matchedDuration);
                 const resolvedOfficialDur =
-                  track.officialDuration ||
-                  (res.matchedDuration && res.matchedDuration > 20
+                  track.officialDuration && track.officialDuration > 45
+                    ? track.officialDuration
+                    : res.matchedDuration && res.matchedDuration > 45
                     ? res.matchedDuration
-                    : undefined);
+                    : undefined;
                 soundclubEngine.setTrackLyricBounds(
                   track.id,
                   extractLyricBoundaryTimes(res),
@@ -1149,7 +1155,7 @@ export default function App() {
                   res.syncedLines,
                   resolvedOfficialDur
                 );
-                if (res.matchedDuration && res.matchedDuration > 20) {
+                if (res.matchedDuration && res.matchedDuration > 45) {
                   lockedLyricDuration = res.matchedDuration;
                   return res.matchedDuration;
                 }
@@ -1161,9 +1167,9 @@ export default function App() {
 
         try {
           const effectiveOfficialInitial =
-            lockedLyricDuration > 20
+            lockedLyricDuration > 45
               ? lockedLyricDuration
-              : track.officialDuration && track.officialDuration > 20
+              : track.officialDuration && track.officialDuration > 45
               ? track.officialDuration
               : undefined;
           const durationLockedInitial: Track = effectiveOfficialInitial
@@ -1181,7 +1187,7 @@ export default function App() {
               : cachedReady;
             currentTrackRef.current = cappedReady;
             setCurrentTrack(cappedReady);
-            if (cappedReady.officialDuration && cappedReady.officialDuration > 20) {
+            if (cappedReady.officialDuration && cappedReady.officialDuration > 45) {
               soundclubEngine.setTrackOfficialDuration(
                 cappedReady.id,
                 cappedReady.officialDuration,
@@ -1199,13 +1205,13 @@ export default function App() {
               new Promise<number>((resolve) => window.setTimeout(() => resolve(0), 380)),
             ]);
             if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
-            if (fastDur > 20) lockedLyricDuration = fastDur;
+            if (fastDur > 45) lockedLyricDuration = fastDur;
           }
 
           const effectiveOfficialDur =
-            track.officialDuration && track.officialDuration > 20
+            track.officialDuration && track.officialDuration > 45
               ? track.officialDuration
-              : lockedLyricDuration > 20
+              : lockedLyricDuration > 45
               ? lockedLyricDuration
               : undefined;
           const durationLockedTrack: Track = effectiveOfficialDur
@@ -1214,9 +1220,9 @@ export default function App() {
           const resolved = await resolveTrackPlayable(durationLockedTrack, controller.signal);
           if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
           const finalOfficialDur =
-            resolved.officialDuration ||
+            (resolved.officialDuration && resolved.officialDuration > 45 ? resolved.officialDuration : undefined) ||
             effectiveOfficialDur ||
-            (lockedLyricDuration > 20 ? lockedLyricDuration : undefined);
+            (lockedLyricDuration > 45 ? lockedLyricDuration : undefined);
           const finalTrack: Track = finalOfficialDur
             ? {
                 ...resolved,
@@ -1226,7 +1232,7 @@ export default function App() {
             : resolved;
           currentTrackRef.current = finalTrack;
           setCurrentTrack(finalTrack);
-          if (finalOfficialDur && finalOfficialDur > 20) {
+          if (finalOfficialDur && finalOfficialDur > 45) {
             soundclubEngine.setTrackOfficialDuration(finalTrack.id, finalOfficialDur, sessionId);
           }
           soundclubEngine.lockMasterVolume(masterVolumeRef.current);
