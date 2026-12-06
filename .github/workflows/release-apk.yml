@@ -1,0 +1,126 @@
+name: Build & Release Sounway Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag versi rilis (contoh: v4.6.1)'
+        required: true
+        default: 'v4.6.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-apk:
+    name: Build Signed APK & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build web bundle
+        run: npm run build
+
+      - name: Sync Capacitor Android project
+        run: |
+          if [ -f capacitor.config.ts ] && [ -f capacitor.config.json ]; then
+            mv capacitor.config.ts capacitor.config.ts.ci-bak
+          fi
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          if [ -f capacitor.config.ts.ci-bak ]; then
+            mv capacitor.config.ts.ci-bak capacitor.config.ts
+          fi
+
+      - name: Prepare Android release signing keystore
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/sounway-release.keystore"
+          if [ -n "$SECRET_KEYSTORE_B64" ]; then
+            echo "$SECRET_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+            STORE_PASS="${SECRET_STORE_PASS}"
+            KEY_ALIAS="${SECRET_KEY_ALIAS:-sounway}"
+            KEY_PASS="${SECRET_KEY_PASS:-$SECRET_STORE_PASS}"
+          else
+            STORE_PASS="sounway-studio-release-461"
+            KEY_ALIAS="sounway"
+            KEY_PASS="sounway-studio-release-461"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$STORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=Sounway Studio, OU=Mobile, O=Sounway, L=Jakarta, S=ID, C=ID"
+          fi
+          echo "SOUNWAY_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "SOUNWAY_KEYSTORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "SOUNWAY_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "SOUNWAY_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK via Gradle
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Rename APK output to Sounway-${{ github.ref_name }}.apk
+        id: apk_output
+        run: |
+          RELEASE_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}"
+          APK_SOURCE="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "Error: Release APK tidak ditemukan di $APK_SOURCE" >&2
+            exit 1
+          fi
+          APK_TARGET="Sounway-${RELEASE_TAG}.apk"
+          cp "$APK_SOURCE" "$APK_TARGET"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "apk_file=$APK_TARGET" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK_TARGET"
+
+      - name: Publish GitHub Release with APK Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.apk_output.outputs.release_tag }}
+          name: Sounway ${{ steps.apk_output.outputs.release_tag }}
+          files: ${{ steps.apk_output.outputs.apk_file }}
+          generate_release_notes: true
+          make_latest: true
+          draft: false
+          prerelease: false

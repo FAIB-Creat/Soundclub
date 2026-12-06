@@ -1,6 +1,7 @@
 {
   "appId": "com.sounway.app",
   "appName": "Sounway",
+  "version": "4.6.1",
   "webDir": "dist",
   "bundledWebRuntime": false,
   "server": {

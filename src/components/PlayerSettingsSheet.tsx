@@ -22,6 +22,7 @@ import type {
 } from '../types/music';
 import type { SystemCapsuleCapability } from '../utils/capsuleDisplay';
 import { estimateTrackBpm, formatDuration } from '../utils/musicHelpers';
+import { APP_VERSION } from '../version';
 
 export interface ActiveSleepTimerInfo {
   preset: SleepTimerPreset;
@@ -51,6 +52,7 @@ interface PlayerSettingsSheetProps {
   sleepTimer: ActiveSleepTimerInfo | null;
   onSelectSleepTimer: (preset: SleepTimerPreset) => void;
   onCancelSleepTimer: () => void;
+  onCheckUpdates?: () => void;
 }
 
 const SLEEP_PRESETS: Array<{ value: SleepTimerPreset; label: string }> = [
@@ -120,6 +122,7 @@ export function PlayerSettingsSheet({
   sleepTimer,
   onSelectSleepTimer,
   onCancelSleepTimer,
+  onCheckUpdates,
 }: PlayerSettingsSheetProps) {
   const [activeTab, setActiveTab] = useState<'settings' | 'sleep'>(initialTab);
   const dragControls = useDragControls();
@@ -586,6 +589,25 @@ export function PlayerSettingsSheet({
                       </div>
                     </dl>
                   </section>
+
+                  {/* 5. Version & Release Notes Footer */}
+                  <footer className="pt-1 pb-2 px-1 flex items-center justify-between gap-3">
+                    <span className="text-xs text-[#71717A] font-mono tabular-nums whitespace-nowrap">
+                      Sounway · v{APP_VERSION}
+                    </span>
+                    {onCheckUpdates && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onCheckUpdates();
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[#E4E4E7] hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Cek Pembaruan
+                      </button>
+                    )}
+                  </footer>
                 </>
               ) : (
                 /* SLEEP TIMER TAB */

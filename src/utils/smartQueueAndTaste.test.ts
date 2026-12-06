@@ -49,6 +49,15 @@ import {
 } from './capsuleDisplay';
 import fs from 'node:fs';
 import path from 'node:path';
+import { APP_VERSION, CHANGELOG } from '../version';
+import {
+  checkAppUpdate,
+  compareSemVer,
+  findApkDownloadAsset,
+  GITHUB_RELEASES_LATEST_URL,
+  isNewerVersion,
+  parseReleaseNotesLines,
+} from '../services/appUpdateService';
 import {
   buildLineWordTimings,
   computeDurationDeltaOffset,
@@ -2453,4 +2462,157 @@ test('Full studio duration lock (no 10s previews), Latin ID/US/Deezer search (no
   assert.equal(engineSource.includes('el.readyState < 3'), true);
   assert.equal(engineSource.includes('slot.el.readyState >= 3'), true);
 });
+
+test('Release v4.6.1 config parity, Organic Studio Splash Screen (1.6s session-only), and GitHub Releases SemVer auto-update are properly wired', async () => {
+  // 1. Version parity across package.json, metadata.json, capacitor configs, and src/version.ts
+  assert.equal(APP_VERSION, '4.6.1');
+  assert.equal(CHANGELOG[0]?.version, '4.6.1');
+
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
+  const meta = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'metadata.json'), 'utf8'));
+  const capJson = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'capacitor.config.json'), 'utf8')
+  );
+  const capTs = fs.readFileSync(path.resolve(process.cwd(), 'capacitor.config.ts'), 'utf8');
+
+  assert.equal(pkg.version, '4.6.1');
+  assert.equal(meta.version, '4.6.1');
+  assert.equal(capJson.version, '4.6.1');
+  assert.equal(capTs.includes("version: '4.6.1'"), true);
+
+  // 2. SemVer comparison, APK asset extraction, and silent error handling
+  assert.equal(compareSemVer('4.6.2', '4.6.1'), 1);
+  assert.equal(compareSemVer('v4.6.10', '4.6.2'), 1);
+  assert.equal(compareSemVer('v4.6.1', '4.6.1'), 0);
+  assert.equal(compareSemVer('4.5.9', '4.6.1'), -1);
+  assert.equal(isNewerVersion('v4.6.2', '4.6.1'), true);
+  assert.equal(isNewerVersion('v4.6.1', '4.6.1'), false);
+
+  const apk = findApkDownloadAsset([
+    { name: 'checksums.txt', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/checksums.txt' },
+    { name: 'Sounway-v4.6.2.apk', browser_download_url: 'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/Sounway-v4.6.2.apk', size: 12345678 },
+  ]);
+  assert.equal(apk?.name, 'Sounway-v4.6.2.apk');
+  assert.equal(
+    apk?.url,
+    'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/Sounway-v4.6.2.apk'
+  );
+
+  const parsedNotes = parseReleaseNotesLines('### Apa yang Baru\n- Perbaikan streaming audio\n* Animasi splash baru');
+  assert.deepEqual(parsedNotes, [
+    'Apa yang Baru',
+    'Perbaikan streaming audio',
+    'Animasi splash baru',
+  ]);
+
+  assert.equal(
+    GITHUB_RELEASES_LATEST_URL,
+    'https://api.github.com/repos/FAIB-Creat/Sounway/releases/latest'
+  );
+
+  const updateFound = await checkAppUpdate({
+    currentVersion: '4.6.1',
+    fetchImpl: (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tag_name: 'v4.6.2',
+          name: 'Sounway v4.6.2',
+          body: '- Stabilitas audio ditingkatkan\n- Optimalisasi Android APK',
+          html_url: 'https://github.com/FAIB-Creat/Sounway/releases/tag/v4.6.2',
+          assets: [
+            {
+              name: 'Sounway-v4.6.2.apk',
+              browser_download_url:
+                'https://github.com/FAIB-Creat/Sounway/releases/download/v4.6.2/Sounway-v4.6.2.apk',
+              size: 14000000,
+            },
+          ],
+        }),
+      }) as Response) as typeof fetch,
+  });
+  assert.equal(updateFound.status, 'update_available');
+  assert.equal(updateFound.release?.version, '4.6.2');
+  assert.equal(updateFound.release?.apkAsset?.name, 'Sounway-v4.6.2.apk');
+
+  const silentOffline = await checkAppUpdate({
+    currentVersion: '4.6.1',
+    fetchImpl: (async () => {
+      throw new Error('Network offline');
+    }) as typeof fetch,
+  });
+  assert.equal(silentOffline.status, 'error');
+
+  // 3. UI wiring checks (Splash 1.6s session-only, 3s background update check, Cek Pembaruan & APK download sheet)
+  const splashSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/StudioSplashScreen.tsx'),
+    'utf8'
+  );
+  const updateSheetSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/ReleaseUpdateSheet.tsx'),
+    'utf8'
+  );
+  const settingsSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PlayerSettingsSheet.tsx'),
+    'utf8'
+  );
+  const librarySource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/LibraryView.tsx'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  assert.equal(splashSource.includes('STUDIO_SPLASH_DURATION_MS = 1500'), true);
+  assert.equal(splashSource.includes('SPLASH_SEEN_SESSION_KEY'), true);
+  assert.equal(splashSource.includes('#0A0A0C'), true);
+  assert.equal(appSource.includes('key !== SPLASH_SEEN_SESSION_KEY'), true);
+  assert.equal(appSource.includes("runAppUpdateCheck('background', controller.signal)"), true);
+  assert.equal(appSource.includes('}, 3000);'), true);
+  assert.equal(settingsSource.includes('Sounway · v{APP_VERSION}'), true);
+  assert.equal(settingsSource.includes('Cek Pembaruan'), true);
+  assert.equal(librarySource.includes('Sounway · v{APP_VERSION}'), true);
+  assert.equal(librarySource.includes('Cek Pembaruan'), true);
+  assert.equal(updateSheetSource.includes('Unduh &amp; Pasang Sekarang'), true);
+  assert.equal(updateSheetSource.includes('Tunda'), true);
+
+  // 4. Native Android Capacitor config, manifest permissions, FileProvider, updater plugin & GitHub Actions workflow
+  const gradleBuild = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/build.gradle'),
+    'utf8'
+  );
+  const manifestXml = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/AndroidManifest.xml'),
+    'utf8'
+  );
+  const filePathsXml = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/res/xml/file_paths.xml'),
+    'utf8'
+  );
+  const updaterPluginJava = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/com/sounway/app/SounwayUpdaterPlugin.java'),
+    'utf8'
+  );
+  const releaseWorkflow = fs.readFileSync(
+    path.resolve(process.cwd(), '.github/workflows/release-apk.yml'),
+    'utf8'
+  );
+
+  assert.equal(gradleBuild.includes('versionCode 461'), true);
+  assert.equal(gradleBuild.includes('versionName "4.6.1"'), true);
+  assert.equal(manifestXml.includes('android.permission.INTERNET'), true);
+  assert.equal(manifestXml.includes('android.permission.FOREGROUND_SERVICE'), true);
+  assert.equal(manifestXml.includes('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK'), true);
+  assert.equal(manifestXml.includes('android.permission.REQUEST_INSTALL_PACKAGES'), true);
+  assert.equal(manifestXml.includes('androidx.core.content.FileProvider'), true);
+  assert.equal(filePathsXml.includes('apk_updates'), true);
+  assert.equal(updaterPluginJava.includes('application/vnd.android.package-archive'), true);
+  assert.equal(updaterPluginJava.includes('FileProvider.getUriForFile'), true);
+  assert.equal(releaseWorkflow.includes("node-version: '20'"), true);
+  assert.equal(releaseWorkflow.includes("java-version: '17'"), true);
+  assert.equal(releaseWorkflow.includes('./gradlew assembleRelease'), true);
+  assert.equal(releaseWorkflow.includes('softprops/action-gh-release@v2'), true);
+  assert.equal(releaseWorkflow.includes('Sounway-${{ github.ref_name }}.apk'), true);
+});
+
 

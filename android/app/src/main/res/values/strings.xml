@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Sounway</string>
+    <string name="title_activity_main">Sounway</string>
+    <string name="package_name">com.sounway.app</string>
+    <string name="custom_url_scheme">com.sounway.app</string>
+</resources>

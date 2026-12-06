@@ -105,6 +105,12 @@ import { MiniPlayer } from './components/MiniPlayer';
 import { FullPlayer } from './components/FullPlayer';
 import { AmbientMeshGlow } from './components/AmbientMeshGlow';
 import { useAdaptiveGlowColor } from './components/TrackArtwork';
+import {
+  SPLASH_SEEN_SESSION_KEY,
+  StudioSplashScreen,
+  shouldShowStudioSplashThisSession,
+} from './components/StudioSplashScreen';
+import { checkAppUpdate, type AppReleaseInfo } from './services/appUpdateService';
 
 const EffectsModal = lazy(() =>
   import('./components/EffectsModal').then((m) => ({ default: m.EffectsModal }))
@@ -117,6 +123,9 @@ const AddToPlaylistModal = lazy(() =>
 );
 const PlayerSettingsSheet = lazy(() =>
   import('./components/PlayerSettingsSheet').then((m) => ({ default: m.PlayerSettingsSheet }))
+);
+const ReleaseUpdateSheet = lazy(() =>
+  import('./components/ReleaseUpdateSheet').then((m) => ({ default: m.ReleaseUpdateSheet }))
 );
 
 const STORAGE_PLAYLISTS_KEY = 'sounway_playlists_v1';
@@ -371,7 +380,11 @@ export default function App() {
         const sessionKeysToRemove: string[] = [];
         for (let i = 0; i < sessionStorage.length; i++) {
           const key = sessionStorage.key(i);
-          if (key && (key.startsWith('soundclub_') || key.startsWith('sounway_'))) {
+          if (
+            key &&
+            key !== SPLASH_SEEN_SESSION_KEY &&
+            (key.startsWith('soundclub_') || key.startsWith('sounway_'))
+          ) {
             sessionKeysToRemove.push(key);
           }
         }
@@ -589,11 +602,74 @@ export default function App() {
   useEffect(() => {
     likedTracksRef.current = likedTracks;
   }, [likedTracks]);
+  const [showStudioSplash, setShowStudioSplash] = useState<boolean>(() =>
+    shouldShowStudioSplashThisSession()
+  );
   const [trackToSave, setTrackToSave] = useState<Track | null>(null);
   const [effectsOpen, setEffectsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [playerSettingsOpen, setPlayerSettingsOpen] = useState(false);
   const [playerSettingsTab, setPlayerSettingsTab] = useState<'settings' | 'sleep'>('settings');
+  const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
+  const [updateSheetMode, setUpdateSheetMode] = useState<'update' | 'whats_new'>('whats_new');
+  const [availableRelease, setAvailableRelease] = useState<AppReleaseInfo | null>(null);
+  const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
+  const [updateCheckStatus, setUpdateCheckStatus] = useState<
+    'idle' | 'checking' | 'up_to_date' | 'update_available' | 'error'
+  >('idle');
+  const deferredUpdateTagRef = useRef<string | null>(null);
+
+  const runAppUpdateCheck = useCallback(
+    async (source: 'background' | 'manual', signal?: AbortSignal) => {
+      if (source === 'manual') {
+        setIsCheckingUpdates(true);
+        setUpdateCheckStatus('checking');
+      }
+      const res = await checkAppUpdate({ signal });
+      if (signal?.aborted) return;
+
+      if (res.status === 'update_available' && res.release) {
+        setAvailableRelease(res.release);
+        setUpdateCheckStatus('update_available');
+        if (source === 'manual' || deferredUpdateTagRef.current !== res.release.tagName) {
+          setUpdateSheetMode('update');
+          setUpdateSheetOpen(true);
+        }
+      } else {
+        setUpdateCheckStatus(res.status === 'error' ? 'error' : 'up_to_date');
+      }
+
+      if (source === 'manual') {
+        setIsCheckingUpdates(false);
+      }
+    },
+    []
+  );
+
+  // Silent background release check 3s after app startup
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void runAppUpdateCheck('background', controller.signal);
+    }, 3000);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [runAppUpdateCheck]);
+
+  const handleOpenReleaseInfoAndCheck = useCallback(() => {
+    setUpdateSheetMode('whats_new');
+    setUpdateSheetOpen(true);
+    void runAppUpdateCheck('manual');
+  }, [runAppUpdateCheck]);
+
+  const handleDeferUpdate = useCallback(() => {
+    if (availableRelease) {
+      deferredUpdateTagRef.current = availableRelease.tagName;
+    }
+    setUpdateSheetOpen(false);
+  }, [availableRelease]);
 
   // Repeat, Lyric Size & Sleep Timer state
   const [repeatMode, setRepeatMode] = useState<RepeatMode>(readStoredRepeatMode);
@@ -2229,6 +2305,7 @@ export default function App() {
                     onPlayTrackWithEffect={(track, savedEffect, list, isCustomPlaylist) =>
                       void handlePlayTrack(track, list, savedEffect, Boolean(isCustomPlaylist))
                     }
+                    onCheckUpdates={handleOpenReleaseInfoAndCheck}
                   />
                 </motion.div>
               )}
@@ -2383,6 +2460,7 @@ export default function App() {
               }
               onSelectSleepTimer={handleSelectSleepTimer}
               onCancelSleepTimer={handleCancelSleepTimer}
+              onCheckUpdates={handleOpenReleaseInfoAndCheck}
             />
           )}
 
@@ -2422,8 +2500,28 @@ export default function App() {
               onCreateAndAdd={handleCreateAndAdd}
             />
           )}
+
+          {updateSheetOpen && (
+            <ReleaseUpdateSheet
+              open={updateSheetOpen}
+              mode={updateSheetMode}
+              availableRelease={availableRelease}
+              isChecking={isCheckingUpdates}
+              checkStatus={updateCheckStatus}
+              onDeferUpdate={handleDeferUpdate}
+              onClose={() => setUpdateSheetOpen(false)}
+              onRetryCheck={() => void runAppUpdateCheck('manual')}
+            />
+          )}
           </Suspense>
         </ErrorBoundary>
+
+        {/* Organic Studio Splash Screen (once per browser session, 1.6s) */}
+        <AnimatePresence>
+          {showStudioSplash && (
+            <StudioSplashScreen onComplete={() => setShowStudioSplash(false)} />
+          )}
+        </AnimatePresence>
 
         {/* Floating Audio Device / 8D Gate Toast */}
         <AnimatePresence>
