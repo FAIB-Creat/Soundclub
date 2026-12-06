@@ -57,6 +57,10 @@ export function normalizeItunesTrack(item: Record<string, unknown>): Track | nul
     typeof item.trackTimeMillis === 'number' && item.trackTimeMillis > 20000
       ? Math.round(item.trackTimeMillis / 1000)
       : undefined;
+  const previewUrl =
+    typeof item.previewUrl === 'string' && /^https?:\/\//i.test(item.previewUrl.trim())
+      ? item.previewUrl.trim()
+      : undefined;
 
   return {
     id: `itunes_${trackId}`,
@@ -70,6 +74,7 @@ export function normalizeItunesTrack(item: Record<string, unknown>): Track | nul
     ...(officialDuration ? { officialDuration } : {}),
     ...(genre ? { genre } : {}),
     ...(releaseDate ? { releaseDate } : {}),
+    ...(previewUrl ? { previewUrl } : {}),
   };
 }
 

@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type { AudioDeviceStatus, SoundEffectMode, Track } from '../types/music';
 import {
   computeSmartIntroTarget,
@@ -12,6 +13,12 @@ import {
   getPlaybackRateForEffect,
   type DetectedAudioOutputState,
 } from '../utils/musicHelpers';
+
+function isPreviewAudioUrl(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return lower.includes('itunes.apple.com') || lower.includes('audio-ssl.itunes.apple.com');
+}
 
 const STORAGE_8D_KEY = 'soundway_8d_enabled';
 const STORAGE_VOLUME_KEY = 'soundway_volume';
@@ -305,7 +312,7 @@ export interface VocalBandMetrics {
 
 type Listener = (snapshot: EngineSnapshot) => void;
 type ActiveBackend = 'html_audio' | 'youtube_iframe';
-type ChannelId = 'A' | 'B';
+type ChannelId = 'A' | 'B' | 'PLAIN';
 
 interface AudioChannelSlot {
   id: ChannelId;
@@ -447,14 +454,23 @@ class SoundclubAudioEngine {
   private audioElementUnlocked = false;
   private reconnectAttempts = 0;
   private reconnectInFlight = false;
+  private forcePlainUrl: string | null = null;
   private stallWatchdogTimer: number | null = null;
   private keepAliveTimer: number | null = null;
   private ownedBlobUrls = new Set<string>();
   private backupStreamResolver:
-    | ((track: Track) => Promise<{ urls: string[]; videoIds?: string[]; duration?: number } | null>)
+    | ((
+        track: Track
+      ) => Promise<{
+        urls: string[];
+        videoIds?: string[];
+        duration?: number;
+        isPreviewFallback?: boolean;
+      } | null>)
     | null = null;
   private listeners = new Set<Listener>();
   private eightDAutoDisableListeners = new Set<(message: string) => void>();
+  private playbackErrorListeners = new Set<(message: string) => void>();
   private onEndedCallback: (() => void) | null = null;
   private manualTwsOverride: boolean | null = null;
   private hardwareTwsConnected = false;
@@ -533,13 +549,31 @@ class SoundclubAudioEngine {
     };
   }
 
+  public subscribePlaybackError(cb: (message: string) => void): () => void {
+    this.playbackErrorListeners.add(cb);
+    return () => {
+      this.playbackErrorListeners.delete(cb);
+    };
+  }
+
+  private emitPlaybackError(message: string): void {
+    this.playbackErrorListeners.forEach((cb) => cb(message));
+  }
+
   public setOnEnded(cb: (() => void) | null): void {
     this.onEndedCallback = cb;
   }
 
   public setBackupStreamResolver(
     resolver:
-      | ((track: Track) => Promise<{ urls: string[]; videoIds?: string[]; duration?: number } | null>)
+      | ((
+          track: Track
+        ) => Promise<{
+          urls: string[];
+          videoIds?: string[];
+          duration?: number;
+          isPreviewFallback?: boolean;
+        } | null>)
       | null
   ): void {
     this.backupStreamResolver = resolver;
@@ -582,6 +616,7 @@ class SoundclubAudioEngine {
           // ignore unlock edge errors
         }
       }
+      this.ensureChannelSlot('PLAIN');
     }
   }
 
@@ -641,7 +676,9 @@ class SoundclubAudioEngine {
     const initialScale = this.getMasterVolumeScale();
     const el = new Audio();
     el.preload = 'auto';
-    el.crossOrigin = 'anonymous';
+    if (id !== 'PLAIN') {
+      el.crossOrigin = 'anonymous';
+    }
     el.volume = initialScale;
     (
       el as HTMLAudioElement & { preservesPitch?: boolean; webkitPreservesPitch?: boolean }
@@ -723,7 +760,11 @@ class SoundclubAudioEngine {
         slot.awaitingMetadataIntroCheck = false;
         return;
       }
+      const isIntentionalPreview =
+        Boolean(this.currentTrackMeta?.isPreviewFallback) ||
+        isPreviewAudioUrl(slot.loadedStreamUrl || '');
       if (
+        !isIntentionalPreview &&
         this.officialDurationSec > 45 &&
         Number.isFinite(el.duration) &&
         el.duration > 0 &&
@@ -770,7 +811,15 @@ class SoundclubAudioEngine {
             this.state.isLoading = false;
             this.emit();
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (!isSlotCurrent()) return;
+            if (err instanceof DOMException && err.name === 'NotAllowedError') {
+              this.state.isLoading = false;
+              this.state.isPlaying = false;
+              this.emit();
+              this.emitPlaybackError('Ketuk tombol Putar untuk memulai audio di perangkat ini.');
+            }
+          });
       }
       this.emit();
     });
@@ -939,6 +988,7 @@ class SoundclubAudioEngine {
   }
 
   private connectSlotToGraph(slot: AudioChannelSlot): void {
+    if (slot.id === 'PLAIN') return;
     if (!this.ctx || !this.eqLowNode) return;
     if (slot.sourceNode && slot.gainNode) return;
     try {
@@ -1167,8 +1217,10 @@ class SoundclubAudioEngine {
   private applyPlaybackRateToElement(): void {
     const slotA = this.channels.A;
     const slotB = this.channels.B;
+    const slotPlain = this.channels.PLAIN;
     if (slotA) this.applyPlaybackRateToSlot(slotA);
     if (slotB) this.applyPlaybackRateToSlot(slotB);
+    if (slotPlain) this.applyPlaybackRateToSlot(slotPlain);
 
     if (this.activeBackend === 'youtube_iframe' && this.ytPlayer && this.ytPlayerReady) {
       try {
@@ -1303,10 +1355,12 @@ class SoundclubAudioEngine {
       // ignore
     }
     if (previousUrl && previousUrl.startsWith('blob:')) {
-      const otherSlotId: ChannelId = slot.id === 'A' ? 'B' : 'A';
-      const otherSlotUrl = this.channels[otherSlotId]?.loadedStreamUrl;
+      const otherIds = (['A', 'B', 'PLAIN'] as const).filter((cid) => cid !== slot.id);
+      const usedElsewhere = otherIds.some(
+        (cid) => this.channels[cid]?.loadedStreamUrl === previousUrl
+      );
       const incomingTrackUrl = this.currentTrackMeta?.streamUrl;
-      if (previousUrl !== otherSlotUrl && previousUrl !== incomingTrackUrl) {
+      if (!usedElsewhere && previousUrl !== incomingTrackUrl) {
         this.revokeBlobUrlSafely(previousUrl);
       }
     }
@@ -2014,6 +2068,12 @@ class SoundclubAudioEngine {
   }
 
   private getEffectiveTrackDuration(rawStreamDuration: number): number {
+    const activeUrl = this.channels[this.activeChannelId]?.loadedStreamUrl || '';
+    const isIntentionalPreview =
+      Boolean(this.currentTrackMeta?.isPreviewFallback) || isPreviewAudioUrl(activeUrl);
+    if (isIntentionalPreview && Number.isFinite(rawStreamDuration) && rawStreamDuration > 0) {
+      return rawStreamDuration;
+    }
     if (this.officialDurationSec > 45) {
       if (
         !Number.isFinite(rawStreamDuration) ||
@@ -2431,18 +2491,31 @@ class SoundclubAudioEngine {
   }
 
   private isWebProxyOrigin(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      if (typeof Capacitor?.isNativePlatform === 'function' && Capacitor.isNativePlatform()) {
+        return false;
+      }
+    } catch {
+      // ignore outside Capacitor runtime
+    }
     return (
-      typeof window !== 'undefined' &&
       (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
-      !window.location.origin.includes('capacitor://')
+      !window.location.origin.includes('capacitor://') &&
+      !window.location.origin.includes('ionic://')
     );
   }
 
   private buildCandidateUrls(track: Track): string[] {
-    const rawList = [track.streamUrl, ...(track.fallbackUrls || [])].filter(
-      (u) =>
+    const allowItunesPreview = Boolean(track.isPreviewFallback);
+    const rawList = [
+      track.streamUrl,
+      ...(track.fallbackUrls || []),
+      ...(allowItunesPreview && track.previewUrl ? [track.previewUrl] : []),
+    ].filter(
+      (u): u is string =>
         Boolean(u) &&
-        !u.includes('itunes.apple.com') &&
+        (allowItunesPreview || !isPreviewAudioUrl(u)) &&
         !u.includes('dzcdn.net') &&
         !u.includes('cdnt-preview') &&
         !u.includes('cdns-preview')
@@ -2457,12 +2530,16 @@ class SoundclubAudioEngine {
         urls.push(raw);
         continue;
       }
-      // Try direct CDN URL first for minimal latency; if it fails CORS or stalls at 2-5s,
-      // immediately fall back to /api/audio-proxy?url=... with HTTP Range forwarding.
+      // Try direct CDN URL first for minimal latency; on web server origin, also include /api/audio-proxy fallback
       urls.push(raw);
-      if (canProxy && raw.startsWith('https://')) {
+      if (canProxy && raw.startsWith('https://') && !isPreviewAudioUrl(raw)) {
         urls.push(`/api/audio-proxy?url=${encodeURIComponent(raw)}`);
       }
+    }
+
+    // If no primary stream URL exists yet but previewUrl was stored on the track, keep it as tail fallback
+    if (urls.length === 0 && track.previewUrl && /^https?:\/\//i.test(track.previewUrl)) {
+      urls.push(track.previewUrl);
     }
 
     return Array.from(new Set(urls));
@@ -2922,7 +2999,7 @@ class SoundclubAudioEngine {
     for (const u of incomingTrack?.fallbackUrls || []) {
       if (u) preserveUrls.add(u);
     }
-    for (const channelId of ['A', 'B'] as const) {
+    for (const channelId of ['A', 'B', 'PLAIN'] as const) {
       const slot = this.channels[channelId];
       if (slot?.loadedStreamUrl && (slot.activeToken !== -1 || channelId === this.outgoingChannelId)) {
         preserveUrls.add(slot.loadedStreamUrl);
@@ -2955,12 +3032,16 @@ class SoundclubAudioEngine {
     this.clearYouTubeTimers();
     this.stopYouTubePlayer();
 
-    for (const channelId of ['A', 'B'] as const) {
+    for (const channelId of ['A', 'B', 'PLAIN'] as const) {
       const slot = this.channels[channelId];
       if (slot) {
         this.stopAndResetSlot(slot);
       }
     }
+    if (this.activeChannelId === 'PLAIN') {
+      this.activeChannelId = 'A';
+    }
+    this.forcePlainUrl = null;
 
     this.clearStallWatchdog();
     this.stopBackgroundKeepAlive();
@@ -3011,7 +3092,7 @@ class SoundclubAudioEngine {
     this.stopYouTubePlayer();
 
     let fadingChannelId: ChannelId | null = null;
-    for (const channelId of ['A', 'B'] as const) {
+    for (const channelId of ['A', 'B', 'PLAIN'] as const) {
       const slot = this.channels[channelId];
       if (!slot) continue;
       // Lock token immediately so stale events from previous audio never fire
@@ -3047,7 +3128,10 @@ class SoundclubAudioEngine {
       if (incomingSlot && incomingSlot.cleanupTimer === null) {
         this.stopAndResetSlot(incomingSlot);
       }
+    } else if (this.activeChannelId === 'PLAIN') {
+      this.activeChannelId = 'A';
     }
+    this.forcePlainUrl = null;
 
     this.outgoingChannelId = null;
     this.outgoingBackend = null;
@@ -3173,11 +3257,15 @@ class SoundclubAudioEngine {
       } else {
         this.outgoingChannelId = null;
         this.outgoingBackend = null;
+        if (this.activeChannelId === 'PLAIN') {
+          this.activeChannelId = 'A';
+        }
       }
     } else if (this.activeBackend === 'youtube_iframe') {
       this.outgoingChannelId = null;
       this.outgoingBackend = 'youtube_iframe';
     }
+    this.forcePlainUrl = null;
 
     if (effectOverride) {
       this.state.effect = effectOverride;
@@ -3428,6 +3516,13 @@ class SoundclubAudioEngine {
         const backup = await this.backupStreamResolver(this.currentTrackMeta).catch(() => null);
         if (token !== this.activePlaybackToken) return;
         if (backup) {
+          if (backup.isPreviewFallback && this.currentTrackMeta) {
+            this.currentTrackMeta = {
+              ...this.currentTrackMeta,
+              isPreviewFallback: true,
+              previewUrl: backup.urls[0] || this.currentTrackMeta.previewUrl,
+            };
+          }
           if (Array.isArray(backup.videoIds)) {
             for (const vid of backup.videoIds) {
               if (vid && !this.ytCandidateIds.includes(vid)) {
@@ -3465,11 +3560,8 @@ class SoundclubAudioEngine {
   ): Promise<void> {
     if (token !== this.activePlaybackToken) return;
 
-    const slot = this.getActiveSlot();
-    if (!slot) return;
-
     if (index >= this.currentUrls.length) {
-      if (resumeAtSec > 1 && this.reconnectAttempts < 3 && this.backupStreamResolver && this.currentTrackMeta) {
+      if (this.reconnectAttempts < 3 && this.backupStreamResolver && this.currentTrackMeta) {
         await this.reconnectStreamAtPosition(token, resumeAtSec);
         return;
       }
@@ -3484,6 +3576,30 @@ class SoundclubAudioEngine {
     this.activeBackend = 'html_audio';
     this.urlIndex = index;
     const url = this.currentUrls[index];
+
+    const usePlainSlot =
+      isPreviewAudioUrl(url) ||
+      Boolean(this.currentTrackMeta?.isPreviewFallback) ||
+      this.forcePlainUrl === url;
+
+    if (usePlainSlot) {
+      if (this.activeChannelId !== 'PLAIN') {
+        const prevSlot = this.channels[this.activeChannelId];
+        if (prevSlot && prevSlot.cleanupTimer === null) {
+          this.stopAndResetSlot(prevSlot);
+        }
+      }
+      this.activeChannelId = 'PLAIN';
+    } else if (this.activeChannelId === 'PLAIN') {
+      const plainSlot = this.channels.PLAIN;
+      if (plainSlot) {
+        this.stopAndResetSlot(plainSlot);
+      }
+      this.activeChannelId = 'A';
+    }
+
+    const slot = this.getActiveSlot();
+    if (!slot) return;
 
     if (token !== this.activePlaybackToken) return;
 
@@ -3505,7 +3621,11 @@ class SoundclubAudioEngine {
         try {
           el.pause();
           el.preload = 'auto';
-          el.crossOrigin = 'anonymous';
+          if (slot.id === 'PLAIN') {
+            el.removeAttribute('crossorigin');
+          } else {
+            el.crossOrigin = 'anonymous';
+          }
           slot.awaitingMetadataIntroCheck = true;
           if (url.startsWith('blob:')) {
             this.ownedBlobUrls.add(url);
@@ -3618,12 +3738,32 @@ class SoundclubAudioEngine {
         this.emit();
         return;
       }
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        this.state.isLoading = false;
+        this.state.isPlaying = false;
+        this.emit();
+        this.emitPlaybackError('Ketuk tombol Putar untuk memulai pemutaran audio.');
+        return;
+      }
       await this.tryLoadUrlAtIndex(index + 1, token, resumeAtSec);
     }
   }
 
   private handleStreamError(token: number, resumeAtSec = 0): void {
     if (this.activeBackend !== 'html_audio' || token !== this.activePlaybackToken) return;
+    const failedUrl = this.currentUrls[this.urlIndex] || '';
+    // On native Capacitor WebView (or direct external HTTPS), retry same URL once on PLAIN (no crossOrigin)
+    if (
+      this.activeChannelId !== 'PLAIN' &&
+      failedUrl &&
+      failedUrl.startsWith('http') &&
+      this.forcePlainUrl !== failedUrl
+    ) {
+      this.forcePlainUrl = failedUrl;
+      void this.tryLoadUrlAtIndex(this.urlIndex, token, resumeAtSec);
+      return;
+    }
+    this.forcePlainUrl = null;
     if (this.urlIndex + 1 < this.currentUrls.length) {
       void this.tryLoadUrlAtIndex(this.urlIndex + 1, token, resumeAtSec);
     } else if (this.backupStreamResolver && this.currentTrackMeta && this.reconnectAttempts < 3) {
@@ -3639,6 +3779,7 @@ class SoundclubAudioEngine {
     if (token !== this.activePlaybackToken) return;
     this.userIntentPlay = false;
     this.wantsPlay = false;
+    this.forcePlainUrl = null;
     this.stopBackgroundKeepAlive();
     this.fadeOutOutgoing(300);
     this.stopYouTubePlayer();
@@ -3651,6 +3792,9 @@ class SoundclubAudioEngine {
     this.state.isLoading = false;
     this.state.isPlaying = false;
     this.emit();
+    this.emitPlaybackError(
+      'Gagal memuat stream audio. Periksa koneksi internet atau pilih lagu lain.'
+    );
   }
 
   public togglePlayPause(): void {
@@ -3690,10 +3834,13 @@ class SoundclubAudioEngine {
         this.ctx.resume().catch(() => {});
       }
       if (slot.el.readyState >= 3) {
-        slot.el.play().catch(() => {});
+        slot.el.play().catch(() => {
+          this.emitPlaybackError('Gagal memutar audio di perangkat. Ketuk Putar untuk mencoba lagi.');
+        });
       } else {
         this.state.isLoading = true;
         this.emit();
+        slot.el.play().catch(() => {});
       }
     } else {
       this.userIntentPlay = false;

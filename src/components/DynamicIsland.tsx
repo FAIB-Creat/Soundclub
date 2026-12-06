@@ -688,6 +688,10 @@ export function DynamicIsland({
     ? `${deviceStatus.deviceLabel || 'TWS Terhubung'} · 8D Ready`
     : 'Speaker Perangkat';
 
+  if (!currentTrack) {
+    return null;
+  }
+
   return (
     <>
       {/* Tap outside expanded Dynamic Island to collapse back smoothly */}

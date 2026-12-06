@@ -1,16 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Headphones, Home, Library, Search } from 'lucide-react';
-import type { User } from 'firebase/auth';
-import {
-  backupPlaylistsToCloud,
-  deleteCloudPlaylist,
-  fetchCloudPlaylists,
-  signInWithGoogle,
-  signOutGoogle,
-  subscribeAuth,
-  testFirestoreConnection,
-} from './firebase';
+import { STARTER_TRACKS_BY_MOOD } from './data/starterTracks';
+import { APP_VERSION } from './version';
 import { soundclubEngine, type EngineSnapshot } from './audio/soundclubEngine';
 import { useAudioOutputDevice } from './hooks/useAudioOutputDevice';
 import {
@@ -254,10 +246,14 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('beranda');
   const [selectedMood, setSelectedMood] = useState<MoodCategory>('Viral TikTok');
 
-  const [homeTracks, setHomeTracks] = useState<Track[]>([]);
-  const [isHomeLoading, setIsHomeLoading] = useState(true);
+  const [homeTracks, setHomeTracks] = useState<Track[]>(
+    () => STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []
+  );
+  const [isHomeLoading, setIsHomeLoading] = useState(false);
 
-  const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>([]);
+  const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>(
+    () => STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []
+  );
   const [crossPlatformHitTracks, setCrossPlatformHitTracks] = useState<Track[]>([]);
 
   const [userTaste, setUserTaste] = useState<UserTasteProfile>(() => readUserTasteProfile());
@@ -470,20 +466,24 @@ export default function App() {
   // Fetch mood chart for Speed Dial 3x3 when switching mood filter tabs
   useEffect(() => {
     let active = true;
-    if (selectedMood === 'Viral TikTok') {
-      if (youtubeTrendingTracks.length > 0) {
-        setHomeTracks(youtubeTrendingTracks);
-        if (!currentTrackRef.current) {
-          currentQueueIndexRef.current = 0;
-          syncQueue(youtubeTrendingTracks);
-        }
-        setIsHomeLoading(false);
-        return () => {
-          active = false;
-        };
+    if (selectedMood === 'Viral TikTok' && youtubeTrendingTracks.length > 0) {
+      setHomeTracks(youtubeTrendingTracks);
+      if (!currentTrackRef.current) {
+        currentQueueIndexRef.current = 0;
+        syncQueue(youtubeTrendingTracks);
       }
+      setIsHomeLoading(false);
+      return () => {
+        active = false;
+      };
     }
-    setIsHomeLoading(true);
+    const instantStarter = STARTER_TRACKS_BY_MOOD[selectedMood] || [];
+    if (instantStarter.length > 0) {
+      setHomeTracks(instantStarter);
+      setIsHomeLoading(false);
+    } else {
+      setIsHomeLoading(true);
+    }
     fetchLiveViralCharts(selectedMood)
       .then((tracks) => {
         if (active && tracks.length > 0) {
@@ -736,11 +736,9 @@ export default function App() {
     engineDurationRef.current = engineState.duration;
   }, [engineState.duration]);
 
-  // Optional Google Auth & Backup
-  const [user, setUser] = useState<User | null>(null);
+  // Offline-First Backup & Toast Feedback
   const userUidRef = useRef<string | null>(null);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [audioToast, setAudioToast] = useState<string | null>(null);
   const audioToastTimerRef = useRef<number | null>(null);
   const audioOutputDevice = useAudioOutputDevice();
@@ -927,10 +925,14 @@ export default function App() {
     const unsubAutoDisable = soundclubEngine.subscribeEightDAutoDisable((msg) => {
       showAudioToast(msg);
     });
+    const unsubPlaybackError = soundclubEngine.subscribePlaybackError((msg) => {
+      showAudioToast(msg);
+    });
     return () => {
       soundclubEngine.setBackupStreamResolver(null);
       unsubEngine();
       unsubAutoDisable();
+      unsubPlaybackError();
     };
   }, [showAudioToast]);
 
@@ -988,28 +990,6 @@ export default function App() {
       // ignore
     }
   }, [searchHistory]);
-
-  // Optional Firebase Auth + connection test + per-account isolated taste profile
-  useEffect(() => {
-    void testFirestoreConnection();
-    const unsub = subscribeAuth(async (nextUser) => {
-      setUser(nextUser);
-      const nextUid = nextUser?.uid || null;
-      userUidRef.current = nextUid;
-      setUserTaste(readUserTasteProfile(nextUid));
-      if (nextUser) {
-        try {
-          const cloud = await fetchCloudPlaylists(nextUser.uid);
-          if (cloud.length > 0) {
-            setPlaylists((prev) => mergePlaylists(prev, cloud));
-          }
-        } catch {
-          // Non-blocking if offline or permission issue
-        }
-      }
-    });
-    return unsub;
-  }, []);
 
   const likedTrackIds = useMemo(
     () => new Set(likedTracks.map((t) => t.id)),
@@ -2032,115 +2012,108 @@ export default function App() {
     setIsSearching(false);
   }, []);
 
-  const syncIfSignedIn = useCallback(
-    async (updatedPlaylists: Playlist[]) => {
-      if (!user) return;
-      try {
-        await backupPlaylistsToCloud(user.uid, updatedPlaylists);
-      } catch {
-        // Silent background backup; localStorage already saved
-      }
-    },
-    [user]
-  );
+  const handleCreatePlaylist = useCallback((name: string) => {
+    const created = createPlaylistEntry(name);
+    setPlaylists((prev) => [created, ...prev]);
+  }, []);
 
-  const handleCreatePlaylist = useCallback(
-    (name: string) => {
-      const created = createPlaylistEntry(name);
-      setPlaylists((prev) => {
-        const next = [created, ...prev];
-        void syncIfSignedIn(next);
-        return next;
-      });
-    },
-    [syncIfSignedIn]
-  );
-
-  const handleDeletePlaylist = useCallback(
-    (playlistId: string) => {
-      setPlaylists((prev) => deletePlaylistById(prev, playlistId));
-      if (user) {
-        void deleteCloudPlaylist(user.uid, playlistId).catch(() => {});
-      }
-    },
-    [user]
-  );
+  const handleDeletePlaylist = useCallback((playlistId: string) => {
+    setPlaylists((prev) => deletePlaylistById(prev, playlistId));
+  }, []);
 
   const handleAddTrackToPlaylist = useCallback(
     (playlistId: string, track: Track, effect: SoundEffectMode) => {
-      setPlaylists((prev) => {
-        const next = addTrackToPlaylist(prev, playlistId, track, effect);
-        void syncIfSignedIn(next);
-        return next;
-      });
+      setPlaylists((prev) => addTrackToPlaylist(prev, playlistId, track, effect));
     },
-    [syncIfSignedIn]
+    []
   );
 
   const handleCreateAndAdd = useCallback(
     (playlistName: string, track: Track, effect: SoundEffectMode) => {
       const created = createPlaylistEntry(playlistName);
-      setPlaylists((prev) => {
-        const withPl = [created, ...prev];
-        const next = addTrackToPlaylist(withPl, created.id, track, effect);
-        void syncIfSignedIn(next);
-        return next;
-      });
+      setPlaylists((prev) => addTrackToPlaylist([created, ...prev], created.id, track, effect));
     },
-    [syncIfSignedIn]
+    []
   );
 
   const handleRemoveTrackFromPlaylist = useCallback(
     (playlistId: string, trackId: string) => {
-      setPlaylists((prev) => {
-        const next = removeTrackFromPlaylist(prev, playlistId, trackId);
-        void syncIfSignedIn(next);
-        return next;
-      });
+      setPlaylists((prev) => removeTrackFromPlaylist(prev, playlistId, trackId));
     },
-    [syncIfSignedIn]
+    []
   );
 
-  const handleSignIn = async () => {
-    setAuthBusy(true);
-    setSyncMessage(null);
+  const handleExportBackup = useCallback(() => {
     try {
-      const signedInUser = await signInWithGoogle();
-      const cloud = await fetchCloudPlaylists(signedInUser.uid);
-      const mergedSnapshot = mergePlaylists(playlistsRef.current, cloud);
-      setPlaylists(mergedSnapshot);
-      await backupPlaylistsToCloud(signedInUser.uid, mergedSnapshot);
-      setSyncMessage('Berhasil masuk & menyinkronkan playlist Anda.');
+      const payload = {
+        app: 'Soundway',
+        version: APP_VERSION,
+        exportedAt: new Date().toISOString(),
+        playlists: playlistsRef.current,
+        likedTracks: likedTracksRef.current,
+      };
+      const jsonText = JSON.stringify(payload, null, 2);
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+      const downloadUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 10);
+      link.href = downloadUrl;
+      link.download = `soundway-backup-${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => {
+        try {
+          URL.revokeObjectURL(downloadUrl);
+        } catch {
+          // ignore
+        }
+      }, 2500);
+      setBackupMessage(
+        `Cadangan ${playlistsRef.current.length} playlist & ${likedTracksRef.current.length} lagu disukai berhasil diekspor.`
+      );
     } catch {
-      setSyncMessage('Login dibatalkan atau popup diblokir browser.');
-    } finally {
-      setAuthBusy(false);
+      setBackupMessage('Gagal mengekspor file cadangan JSON di perangkat ini.');
     }
-  };
+  }, []);
 
-  const handleSignOut = async () => {
-    setAuthBusy(true);
+  const handleImportBackup = useCallback(async (file: File) => {
     try {
-      await signOutGoogle();
-      setSyncMessage('Anda keluar. Playlist lokal tetap aman di perangkat.');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as {
+        playlists?: unknown;
+        likedTracks?: unknown;
+      };
+      const rawPlaylists = Array.isArray(parsed?.playlists) ? (parsed.playlists as Playlist[]) : [];
+      const validPlaylists: Playlist[] = rawPlaylists
+        .filter((pl) => pl && typeof pl.id === 'string' && typeof pl.name === 'string')
+        .map((pl) => ({
+          ...pl,
+          tracks: Array.isArray(pl.tracks)
+            ? pl.tracks.filter((item) => !isLegacyOrBlockedTrack(item?.track))
+            : [],
+        }));
+      const rawLiked = Array.isArray(parsed?.likedTracks) ? (parsed.likedTracks as Track[]) : [];
+      const validLiked = rawLiked.filter((t) => !isLegacyOrBlockedTrack(t));
 
-  const handleBackupNow = async () => {
-    if (!user) return;
-    setAuthBusy(true);
-    setSyncMessage(null);
-    try {
-      await backupPlaylistsToCloud(user.uid, playlists);
-      setSyncMessage('Semua playlist berhasil dicadangkan ke akun Google Anda.');
+      if (validPlaylists.length === 0 && validLiked.length === 0) {
+        setBackupMessage('File cadangan tidak berisi playlist atau lagu yang valid.');
+        return;
+      }
+
+      if (validPlaylists.length > 0) {
+        setPlaylists((prev) => mergePlaylists(prev, validPlaylists));
+      }
+      if (validLiked.length > 0) {
+        setLikedTracks((prev) => deduplicateTracks([...validLiked, ...prev]));
+      }
+      setBackupMessage(
+        `Berhasil mengimpor ${validPlaylists.length} playlist & ${validLiked.length} lagu disukai.`
+      );
     } catch {
-      setSyncMessage('Gagal mencadangkan sementara. Data lokal tetap aman.');
-    } finally {
-      setAuthBusy(false);
+      setBackupMessage('File cadangan JSON tidak valid atau gagal dibaca.');
     }
-  };
+  }, []);
 
   const progressPercent = useMemo(() => {
     if (!engineState.duration || engineState.duration <= 0) return 0;
@@ -2162,9 +2135,9 @@ export default function App() {
           isLoading={engineState.isLoading}
           variant="hero"
         />
-        {/* Center-Locked Top Dynamic Island with Live Lyrics */}
+        {/* Center-Locked Top Dynamic Island with Live Lyrics (shown only when a track is active) */}
         <ErrorBoundary silent>
-          {effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp && (
+          {effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp && currentTrack && (
             <DynamicIsland
               currentTrack={currentTrack}
               isPlaying={engineState.isPlaying}
@@ -2192,7 +2165,7 @@ export default function App() {
         >
           <div
             className={`relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 ${
-              effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp
+              effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp && currentTrack
                 ? 'pt-16'
                 : 'pt-4 sm:pt-6'
             } ${
@@ -2234,7 +2207,6 @@ export default function App() {
                     isHomeLoading={isHomeLoading}
                     effect={engineState.effect}
                     deviceStatus={engineState.deviceStatus}
-                    user={user}
                     onPlayTrack={(track, list) => void handlePlayTrack(track, list)}
                     onTogglePlay={handleTogglePlay}
                     onOpenEffects={() => setEffectsOpen(true)}
@@ -2292,7 +2264,7 @@ export default function App() {
                   <LibraryView
                     playlists={playlists}
                     likedTracks={likedTracks}
-                    isSignedIn={Boolean(user)}
+                    isSignedIn={false}
                     currentTrack={currentTrack}
                     isPlaying={engineState.isPlaying}
                     isLoading={engineState.isLoading}
@@ -2480,13 +2452,12 @@ export default function App() {
             <ProfileModal
               open={profileOpen}
               onClose={() => setProfileOpen(false)}
-              user={user}
-              authBusy={authBusy}
-              syncMessage={syncMessage}
               playlistCount={playlists.length}
-              onSignIn={() => void handleSignIn()}
-              onSignOut={() => void handleSignOut()}
-              onBackupNow={() => void handleBackupNow()}
+              likedCount={likedTracks.length}
+              backupMessage={backupMessage}
+              onExportBackup={handleExportBackup}
+              onImportBackup={(file) => void handleImportBackup(file)}
+              onCheckUpdates={handleOpenReleaseInfoAndCheck}
             />
           )}
 

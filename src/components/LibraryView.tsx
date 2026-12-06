@@ -3,7 +3,6 @@ import {
   ChevronLeft,
   ChevronRight,
   CloudCheck,
-  Headphones,
   Heart,
   ListMusic,
   Pause,
@@ -382,17 +381,9 @@ export function LibraryView({
   return (
     <div className="space-y-6">
       <header className="pt-2 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <span
-            className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-white/[0.06] border border-white/10 text-white shrink-0"
-            aria-hidden="true"
-          >
-            <Headphones size={16} />
-          </span>
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#F4F4F5]">
-            Koleksi
-          </h1>
-        </div>
+        <h1 className="text-[28px] sm:text-3xl font-bold tracking-tight text-[#F4F4F5]">
+          Koleksi
+        </h1>
         {isSignedIn && (
           <span className="inline-flex items-center gap-1.5 text-xs text-[#A1A1AA]">
             <CloudCheck size={15} />

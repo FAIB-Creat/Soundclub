@@ -1,3 +1,4 @@
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { MoodCategory, Track } from '../types/music';
 import { STARTER_TRACKS_BY_MOOD } from '../data/starterTracks';
 import {
@@ -66,6 +67,8 @@ const INVIDIOUS_INSTANCES = [
   'https://invidious.nerdvpn.de',
   'https://yewtu.be',
 ];
+
+const MIRROR_SEQUENTIAL_TIMEOUT_MS = 3000;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 
@@ -285,6 +288,14 @@ function createTimeoutAbortSignal(timeoutMs: number, externalSignal?: AbortSigna
   return controller.signal;
 }
 
+function isNativeCapacitorPlatform(): boolean {
+  try {
+    return Boolean(Capacitor?.isNativePlatform?.());
+  } catch {
+    return false;
+  }
+}
+
 async function fetchWithTimeout(
   url: string,
   timeoutMs = 4500,
@@ -297,12 +308,97 @@ async function fetchWithTimeout(
   return await fetch(url, { signal });
 }
 
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs = 4500,
+  externalSignal?: AbortSignal
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  if (externalSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  if (isNativeCapacitorPlatform() && typeof CapacitorHttp?.get === 'function') {
+    try {
+      const httpPromise = CapacitorHttp.get({
+        url,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
+        headers: {
+          Accept: 'application/json',
+        },
+      });
+
+      const res = await new Promise<{ status: number; data: unknown }>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error('CapacitorHttp timeout'));
+        }, timeoutMs + 250);
+
+        externalSignal?.addEventListener('abort', onAbort, { once: true });
+        httpPromise.then(
+          (r) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            externalSignal?.removeEventListener('abort', onAbort);
+            resolve(r);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            externalSignal?.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      });
+
+      let parsed: T | null = null;
+      if (typeof res.data === 'string') {
+        try {
+          parsed = JSON.parse(res.data) as T;
+        } catch {
+          parsed = null;
+        }
+      } else if (res.data !== undefined && res.data !== null) {
+        parsed = res.data as T;
+      }
+
+      return {
+        ok: res.status >= 200 && res.status < 300,
+        status: res.status,
+        data: parsed,
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      // Fall through to standard fetchWithTimeout if CapacitorHttp plugin call fails
+    }
+  }
+
+  const res = await fetchWithTimeout(url, timeoutMs, externalSignal);
+  if (!res.ok) {
+    return { ok: false, status: res.status, data: null };
+  }
+  const data = (await res.json()) as T;
+  return { ok: true, status: res.status, data };
+}
+
 function isWebServerOrigin(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
-    !window.location.origin.includes('capacitor://')
-  );
+  if (typeof window === 'undefined') return false;
+  if (isNativeCapacitorPlatform()) return false;
+  const { protocol, origin } = window.location;
+  if (protocol !== 'http:' && protocol !== 'https:') return false;
+  if (origin.includes('capacitor://') || origin.includes('ionic://')) return false;
+  return true;
 }
 
 export async function searchItunesMetadata(
@@ -314,10 +410,9 @@ export async function searchItunesMetadata(
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(
       term
     )}&country=${country}&media=music&entity=song&limit=${limit}&lang=en_us`;
-    const res = await fetchWithTimeout(url, 5500);
-    if (!res.ok) return [];
-    const json = (await res.json()) as { results?: Record<string, unknown>[] };
-    const results = Array.isArray(json.results) ? json.results : [];
+    const res = await fetchJsonWithTimeout<{ results?: Record<string, unknown>[] }>(url, 5500);
+    if (!res.ok || !res.data) return [];
+    const results = Array.isArray(res.data.results) ? res.data.results : [];
     return results
       .map(normalizeItunesTrack)
       .filter((t): t is Track => t !== null);
@@ -332,9 +427,7 @@ export async function searchDeezerTracks(
 ): Promise<Track[]> {
   try {
     const url = `https://api.deezer.com/search?q=${encodeURIComponent(term)}&limit=${limit}`;
-    const res = await fetchWithTimeout(url, 4500);
-    if (!res.ok) return [];
-    const json = (await res.json()) as {
+    const res = await fetchJsonWithTimeout<{
       data?: Array<{
         id?: number;
         title?: string;
@@ -343,8 +436,9 @@ export async function searchDeezerTracks(
         artist?: { name?: string };
         album?: { cover_xl?: string; cover_big?: string; cover_medium?: string };
       }>;
-    };
-    const items = Array.isArray(json.data) ? json.data : [];
+    }>(url, 4500);
+    if (!res.ok || !res.data) return [];
+    const items = Array.isArray(res.data.data) ? res.data.data : [];
     return items
       .map((item): Track | null => {
         const title = (item.title || item.title_short || '').trim();
@@ -389,9 +483,7 @@ export async function searchLastFmTracks(
     const url = `https://ws.audioscrobbler.com/2.0/?method=track.search&track=${encodeURIComponent(
       term
     )}&api_key=b25b959554ed76058ac220b7b2e0a026&format=json&limit=${limit}`;
-    const res = await fetchWithTimeout(url, 4500);
-    if (!res.ok) return [];
-    const json = (await res.json()) as {
+    const res = await fetchJsonWithTimeout<{
       results?: {
         trackmatches?: {
           track?:
@@ -399,8 +491,9 @@ export async function searchLastFmTracks(
             | { name?: string; artist?: string; listeners?: string | number };
         };
       };
-    };
-    const rawTracks = json?.results?.trackmatches?.track;
+    }>(url, 4500);
+    if (!res.ok || !res.data) return [];
+    const rawTracks = res.data?.results?.trackmatches?.track;
     const list = Array.isArray(rawTracks)
       ? rawTracks
       : rawTracks
@@ -512,15 +605,14 @@ async function searchPipedPlaylists(
   try {
     return await Promise.any(
       PIPED_INSTANCES.map(async (instance) => {
-        const res = await fetchWithTimeout(
-          `${instance}/search?q=${encodeURIComponent(query)}&filter=playlists`,
-          3500
-        );
-        if (!res.ok) throw new Error('Piped playlist search failed');
-        const json = (await res.json()) as {
+        const res = await fetchJsonWithTimeout<{
           items?: Array<{ url?: string; name?: string; videos?: number }>;
-        };
-        const items = (Array.isArray(json.items) ? json.items : [])
+        }>(
+          `${instance}/search?q=${encodeURIComponent(query)}&filter=playlists`,
+          MIRROR_SEQUENTIAL_TIMEOUT_MS
+        );
+        if (!res.ok || !res.data) throw new Error('Piped playlist search failed');
+        const items = (Array.isArray(res.data.items) ? res.data.items : [])
           .map((item) => {
             const m = item.url?.match(/[?&]list=([a-zA-Z0-9_-]{8,64})/);
             return m?.[1] && item.name
@@ -585,12 +677,7 @@ async function fetchPipedPlaylistItems(playlistId: string): Promise<RawChartCand
   try {
     return await Promise.any(
       PIPED_INSTANCES.map(async (instance) => {
-        const res = await fetchWithTimeout(
-          `${instance}/playlists/${encodeURIComponent(playlistId)}`,
-          3500
-        );
-        if (!res.ok) throw new Error('Piped playlist fetch failed');
-        const json = (await res.json()) as {
+        const res = await fetchJsonWithTimeout<{
           relatedStreams?: Array<{
             url?: string;
             title?: string;
@@ -598,8 +685,12 @@ async function fetchPipedPlaylistItems(playlistId: string): Promise<RawChartCand
             duration?: number;
             thumbnail?: string;
           }>;
-        };
-        const streams = Array.isArray(json.relatedStreams) ? json.relatedStreams : [];
+        }>(
+          `${instance}/playlists/${encodeURIComponent(playlistId)}`,
+          MIRROR_SEQUENTIAL_TIMEOUT_MS
+        );
+        if (!res.ok || !res.data) throw new Error('Piped playlist fetch failed');
+        const streams = Array.isArray(res.data.relatedStreams) ? res.data.relatedStreams : [];
         const items: RawChartCandidate[] = streams
           .filter((s) => s.title)
           .map((s) => {
@@ -630,9 +721,7 @@ export async function fetchLastFmTopTracksIndonesia(
 ): Promise<RawChartCandidate[]> {
   try {
     const url = `https://ws.audioscrobbler.com/2.0/?method=geo.gettoptracks&country=indonesia&api_key=b25b959554ed76058ac220b7b2e0a026&format=json&limit=${limit}`;
-    const res = await fetchWithTimeout(url, 4000);
-    if (!res.ok) return [];
-    const json = (await res.json()) as {
+    const res = await fetchJsonWithTimeout<{
       tracks?: {
         track?: Array<{
           name?: string;
@@ -640,8 +729,9 @@ export async function fetchLastFmTopTracksIndonesia(
           artist?: { name?: string };
         }>;
       };
-    };
-    const items = Array.isArray(json?.tracks?.track) ? json.tracks.track : [];
+    }>(url, 4000);
+    if (!res.ok || !res.data) return [];
+    const items = Array.isArray(res.data?.tracks?.track) ? res.data.tracks.track : [];
     return items
       .map((item): RawChartCandidate | null => {
         const title = item.name?.trim() || '';
@@ -796,6 +886,61 @@ async function enrichChartCandidatesWithItunesCovers(
   return deduplicateTracksByTitle(enriched).slice(0, 18);
 }
 
+async function queryPipedSearchInstance(
+  instance: string,
+  term: string,
+  limit: number,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  const url = `${instance}/search?q=${encodeURIComponent(term)}&filter=music_songs`;
+  const res = await fetchJsonWithTimeout<{ items?: Record<string, unknown>[] }>(
+    url,
+    timeoutMs,
+    signal
+  );
+  if (!res.ok || !res.data) throw new Error('Piped search failed');
+  const items = Array.isArray(res.data.items) ? res.data.items.slice(0, limit) : [];
+  const tracks = items.map(normalizePipedTrack).filter((t): t is Track => t !== null);
+  if (tracks.length === 0) throw new Error('Empty piped tracks');
+  return tracks;
+}
+
+async function queryInvidiousSearchInstance(
+  instance: string,
+  term: string,
+  limit: number,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  const url = `${instance}/api/v1/search?q=${encodeURIComponent(term)}&type=video`;
+  const res = await fetchJsonWithTimeout<
+    Array<{
+      videoId?: string;
+      title?: string;
+      author?: string;
+      lengthSeconds?: number;
+    }>
+  >(url, timeoutMs, signal);
+  if (!res.ok || !Array.isArray(res.data)) throw new Error('Invidious search failed');
+  const tracks = res.data
+    .slice(0, limit)
+    .map((item) =>
+      normalizePipedTrack({
+        url: item.videoId ? `/watch?v=${item.videoId}` : '',
+        title: item.title,
+        uploaderName: item.author || 'YouTube Music',
+        duration: item.lengthSeconds || 180,
+        thumbnail: item.videoId
+          ? `https://i.ytimg.com/vi/${encodeURIComponent(item.videoId)}/hqdefault.jpg`
+          : '',
+      })
+    )
+    .filter((t): t is Track => t !== null);
+  if (tracks.length === 0) throw new Error('Empty invidious tracks');
+  return tracks;
+}
+
 export async function searchPiped(
   term: string,
   limit = 12,
@@ -819,51 +964,103 @@ export async function searchPiped(
     return [];
   }
 
+  // On Android Capacitor WebView, probe active Piped & Invidious mirrors sequentially with 3s timeout per mirror
+  if (isNativeCapacitorPlatform()) {
+    for (const instance of PIPED_INSTANCES) {
+      if (signal?.aborted) return [];
+      try {
+        const tracks = await queryPipedSearchInstance(
+          instance,
+          term,
+          limit,
+          MIRROR_SEQUENTIAL_TIMEOUT_MS,
+          signal
+        );
+        if (tracks.length > 0) return tracks;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return [];
+      }
+    }
+    for (const instance of INVIDIOUS_INSTANCES) {
+      if (signal?.aborted) return [];
+      try {
+        const tracks = await queryInvidiousSearchInstance(
+          instance,
+          term,
+          limit,
+          MIRROR_SEQUENTIAL_TIMEOUT_MS,
+          signal
+        );
+        if (tracks.length > 0) return tracks;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return [];
+      }
+    }
+    return [];
+  }
+
   try {
     return await Promise.any([
-      ...PIPED_INSTANCES.map(async (instance) => {
-        const url = `${instance}/search?q=${encodeURIComponent(term)}&filter=music_songs`;
-        const res = await fetchWithTimeout(url, RACE_TIMEOUT_MS, signal);
-        if (!res.ok) throw new Error('Piped search failed');
-        const json = (await res.json()) as { items?: Record<string, unknown>[] };
-        const items = Array.isArray(json.items) ? json.items.slice(0, limit) : [];
-        const tracks = items
-          .map(normalizePipedTrack)
-          .filter((t): t is Track => t !== null);
-        if (tracks.length === 0) throw new Error('Empty piped tracks');
-        return tracks;
-      }),
-      ...INVIDIOUS_INSTANCES.map(async (instance) => {
-        const url = `${instance}/api/v1/search?q=${encodeURIComponent(term)}&type=video`;
-        const res = await fetchWithTimeout(url, RACE_TIMEOUT_MS, signal);
-        if (!res.ok) throw new Error('Invidious search failed');
-        const items = (await res.json()) as Array<{
-          videoId?: string;
-          title?: string;
-          author?: string;
-          lengthSeconds?: number;
-        }>;
-        const tracks = (Array.isArray(items) ? items : [])
-          .slice(0, limit)
-          .map((item) =>
-            normalizePipedTrack({
-              url: item.videoId ? `/watch?v=${item.videoId}` : '',
-              title: item.title,
-              uploaderName: item.author || 'YouTube Music',
-              duration: item.lengthSeconds || 180,
-              thumbnail: item.videoId
-                ? `https://i.ytimg.com/vi/${encodeURIComponent(item.videoId)}/hqdefault.jpg`
-                : '',
-            })
-          )
-          .filter((t): t is Track => t !== null);
-        if (tracks.length === 0) throw new Error('Empty invidious tracks');
-        return tracks;
-      }),
+      ...PIPED_INSTANCES.map((instance) =>
+        queryPipedSearchInstance(instance, term, limit, RACE_TIMEOUT_MS, signal)
+      ),
+      ...INVIDIOUS_INSTANCES.map((instance) =>
+        queryInvidiousSearchInstance(instance, term, limit, RACE_TIMEOUT_MS, signal)
+      ),
     ]);
   } catch {
     return [];
   }
+}
+
+async function queryPipedStreamInstance(
+  instance: string,
+  videoId: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<{ urls: string[]; duration: number }> {
+  const res = await fetchJsonWithTimeout<{
+    duration?: number;
+    audioStreams?: Array<{ url?: string; bitrate?: number }>;
+  }>(`${instance}/streams/${encodeURIComponent(videoId)}`, timeoutMs, signal);
+  if (!res.ok || !res.data) throw new Error('Piped stream failed');
+  const streams = Array.isArray(res.data.audioStreams) ? res.data.audioStreams : [];
+  const sorted = streams
+    .filter((s) => typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  if (sorted.length === 0) throw new Error('No audio streams');
+  return {
+    urls: sorted.map((s) => s.url as string).slice(0, 3),
+    duration: typeof res.data.duration === 'number' ? Math.round(res.data.duration) : 0,
+  };
+}
+
+async function queryInvidiousStreamInstance(
+  instance: string,
+  videoId: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<{ urls: string[]; duration: number }> {
+  const res = await fetchJsonWithTimeout<{
+    lengthSeconds?: number;
+    adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string }>;
+  }>(`${instance}/api/v1/videos/${encodeURIComponent(videoId)}`, timeoutMs, signal);
+  if (!res.ok || !res.data) throw new Error('Invidious stream failed');
+  const streams = Array.isArray(res.data.adaptiveFormats) ? res.data.adaptiveFormats : [];
+  const sorted = streams
+    .filter(
+      (s) =>
+        typeof s.url === 'string' &&
+        /^https?:\/\//i.test(s.url) &&
+        typeof s.type === 'string' &&
+        s.type.startsWith('audio/')
+    )
+    .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+  if (sorted.length === 0) throw new Error('No audio formats');
+  return {
+    urls: sorted.map((s) => s.url as string).slice(0, 3),
+    duration: typeof res.data.lengthSeconds === 'number' ? Math.round(res.data.lengthSeconds) : 0,
+  };
 }
 
 export async function resolvePipedStreamWithMeta(
@@ -899,56 +1096,51 @@ export async function resolvePipedStreamWithMeta(
     return { urls: [], duration: 0 };
   }
 
+  // On Android Capacitor WebView, probe active Piped & Invidious mirrors sequentially with 3s timeout per mirror
+  if (isNativeCapacitorPlatform()) {
+    for (const instance of PIPED_INSTANCES) {
+      if (signal?.aborted) return { urls: [], duration: 0 };
+      try {
+        const meta = await queryPipedStreamInstance(
+          instance,
+          videoId,
+          MIRROR_SEQUENTIAL_TIMEOUT_MS,
+          signal
+        );
+        if (meta.urls.length > 0) return meta;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return { urls: [], duration: 0 };
+        }
+      }
+    }
+    for (const instance of INVIDIOUS_INSTANCES) {
+      if (signal?.aborted) return { urls: [], duration: 0 };
+      try {
+        const meta = await queryInvidiousStreamInstance(
+          instance,
+          videoId,
+          MIRROR_SEQUENTIAL_TIMEOUT_MS,
+          signal
+        );
+        if (meta.urls.length > 0) return meta;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return { urls: [], duration: 0 };
+        }
+      }
+    }
+    return { urls: [], duration: 0 };
+  }
+
   try {
     return await Promise.any([
-      ...PIPED_INSTANCES.map(async (instance) => {
-        const res = await fetchWithTimeout(
-          `${instance}/streams/${encodeURIComponent(videoId)}`,
-          RACE_TIMEOUT_MS,
-          signal
-        );
-        if (!res.ok) throw new Error('Piped stream failed');
-        const json = (await res.json()) as {
-          duration?: number;
-          audioStreams?: Array<{ url?: string; bitrate?: number }>;
-        };
-        const streams = Array.isArray(json.audioStreams) ? json.audioStreams : [];
-        const sorted = streams
-          .filter((s) => typeof s.url === 'string' && s.url.startsWith('https://'))
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        if (sorted.length === 0) throw new Error('No audio streams');
-        return {
-          urls: sorted.map((s) => s.url as string).slice(0, 3),
-          duration: typeof json.duration === 'number' ? Math.round(json.duration) : 0,
-        };
-      }),
-      ...INVIDIOUS_INSTANCES.map(async (instance) => {
-        const res = await fetchWithTimeout(
-          `${instance}/api/v1/videos/${encodeURIComponent(videoId)}`,
-          RACE_TIMEOUT_MS,
-          signal
-        );
-        if (!res.ok) throw new Error('Invidious stream failed');
-        const json = (await res.json()) as {
-          lengthSeconds?: number;
-          adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string }>;
-        };
-        const streams = Array.isArray(json.adaptiveFormats) ? json.adaptiveFormats : [];
-        const sorted = streams
-          .filter(
-            (s) =>
-              typeof s.url === 'string' &&
-              s.url.startsWith('https://') &&
-              typeof s.type === 'string' &&
-              s.type.startsWith('audio/')
-          )
-          .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-        if (sorted.length === 0) throw new Error('No audio formats');
-        return {
-          urls: sorted.map((s) => s.url as string).slice(0, 3),
-          duration: typeof json.lengthSeconds === 'number' ? Math.round(json.lengthSeconds) : 0,
-        };
-      }),
+      ...PIPED_INSTANCES.map((instance) =>
+        queryPipedStreamInstance(instance, videoId, RACE_TIMEOUT_MS, signal)
+      ),
+      ...INVIDIOUS_INSTANCES.map((instance) =>
+        queryInvidiousStreamInstance(instance, videoId, RACE_TIMEOUT_MS, signal)
+      ),
     ]);
   } catch {
     return { urls: [], duration: 0 };
@@ -1366,19 +1558,17 @@ async function fetchYoutubeMusicTrendingIndonesia(): Promise<MultiPlatformRawCan
     try {
       return await Promise.any(
         PIPED_INSTANCES.map(async (base) => {
-          const res = await fetchWithTimeout(
-            `${base}/trending?region=ID`,
-            CHART_SOURCE_TIMEOUT_MS
-          );
-          if (!res.ok) throw new Error('Piped trending failed');
-          const list = (await res.json()) as Array<{
-            url?: string;
-            title?: string;
-            uploaderName?: string;
-            duration?: number;
-            thumbnail?: string;
-          }>;
-          const items = (Array.isArray(list) ? list : [])
+          const res = await fetchJsonWithTimeout<
+            Array<{
+              url?: string;
+              title?: string;
+              uploaderName?: string;
+              duration?: number;
+              thumbnail?: string;
+            }>
+          >(`${base}/trending?region=ID`, CHART_SOURCE_TIMEOUT_MS);
+          if (!res.ok || !Array.isArray(res.data)) throw new Error('Piped trending failed');
+          const items = res.data
             .map((it, idx): MultiPlatformRawCandidate | null => {
               const m = it.url?.match(/[?&]v=([^&]+)/) || it.url?.match(/\/watch\/([^/?]+)/);
               const vid = m?.[1];
@@ -1463,12 +1653,7 @@ async function fetchDeezerTopChart(): Promise<MultiPlatformRawCandidate[]> {
   }
 
   try {
-    const res = await fetchWithTimeout(
-      'https://api.deezer.com/chart/0/tracks?limit=30',
-      CHART_SOURCE_TIMEOUT_MS
-    );
-    if (!res.ok) return [];
-    const json = (await res.json()) as {
+    const res = await fetchJsonWithTimeout<{
       data?: Array<{
         title?: string;
         duration?: number;
@@ -1476,8 +1661,9 @@ async function fetchDeezerTopChart(): Promise<MultiPlatformRawCandidate[]> {
         artist?: { name?: string };
         album?: { cover_xl?: string; cover_big?: string };
       }>;
-    };
-    return (Array.isArray(json.data) ? json.data : [])
+    }>('https://api.deezer.com/chart/0/tracks?limit=30', CHART_SOURCE_TIMEOUT_MS);
+    if (!res.ok || !res.data) return [];
+    return (Array.isArray(res.data.data) ? res.data.data : [])
       .map((it, idx): MultiPlatformRawCandidate | null => {
         const title = it.title?.trim() || '';
         const artist = it.artist?.name?.trim() || '';
@@ -1497,8 +1683,8 @@ async function fetchDeezerTopChart(): Promise<MultiPlatformRawCandidate[]> {
   }
 }
 
-async function fetchAppleItunesTop30Indonesia(): Promise<MultiPlatformRawCandidate[]> {
-  if (isWebServerOrigin()) {
+async function fetchAppleItunesTop30Indonesia(limit: 15 | 30 = 30): Promise<MultiPlatformRawCandidate[]> {
+  if (isWebServerOrigin() && limit === 30) {
     try {
       const res = await fetchWithTimeout('/api/itunes-topsongs', CHART_SOURCE_TIMEOUT_MS);
       if (res.ok) {
@@ -1511,7 +1697,7 @@ async function fetchAppleItunesTop30Indonesia(): Promise<MultiPlatformRawCandida
             releaseDate?: string;
           }>;
         };
-        return (Array.isArray(json.items) ? json.items : [])
+        const items = (Array.isArray(json.items) ? json.items : [])
           .filter((it) => it.title && it.artist)
           .map((it, idx) => ({
             platform: 'apple' as const,
@@ -1521,20 +1707,15 @@ async function fetchAppleItunesTop30Indonesia(): Promise<MultiPlatformRawCandida
             artworkUrl: it.thumbnail,
             releaseDate: it.releaseDate,
           }));
+        if (items.length > 0) return items;
       }
     } catch {
-      return [];
+      // fall through to public CORS-friendly iTunes RSS URL
     }
-    return [];
   }
 
   try {
-    const res = await fetchWithTimeout(
-      'https://itunes.apple.com/id/rss/topsongs/limit=30/json',
-      CHART_SOURCE_TIMEOUT_MS
-    );
-    if (!res.ok) return [];
-    const json = (await res.json()) as {
+    const res = await fetchJsonWithTimeout<{
       feed?: {
         entry?: Array<{
           ['im:name']?: { label?: string };
@@ -1543,8 +1724,9 @@ async function fetchAppleItunesTop30Indonesia(): Promise<MultiPlatformRawCandida
           ['im:releaseDate']?: { label?: string };
         }>;
       };
-    };
-    const entries = Array.isArray(json?.feed?.entry) ? json.feed.entry : [];
+    }>(`https://itunes.apple.com/id/rss/topsongs/limit=${limit}/json`, 4500);
+    if (!res.ok || !res.data) return [];
+    const entries = Array.isArray(res.data?.feed?.entry) ? res.data.feed.entry : [];
     return entries
       .map((entry, idx): MultiPlatformRawCandidate | null => {
         const title = entry['im:name']?.label?.trim() || '';
@@ -1598,32 +1780,35 @@ async function fetchLastFmMultiPlatformCharts(): Promise<MultiPlatformRawCandida
     return [];
   }
 
+  type LastFmGeoPayload = {
+    tracks?: {
+      track?: Array<{
+        name?: string;
+        duration?: string | number;
+        listeners?: string | number;
+        artist?: { name?: string };
+      }>;
+    };
+  };
+
   const [geoRes, globalRes] = await Promise.allSettled([
-    fetchWithTimeout(
+    fetchJsonWithTimeout<LastFmGeoPayload>(
       'https://ws.audioscrobbler.com/2.0/?method=geo.gettoptracks&country=indonesia&api_key=b25b959554ed76058ac220b7b2e0a026&format=json&limit=25',
       CHART_SOURCE_TIMEOUT_MS
     ),
-    fetchWithTimeout(
+    fetchJsonWithTimeout<LastFmGeoPayload>(
       'https://ws.audioscrobbler.com/2.0/?method=chart.gettoptracks&api_key=b25b959554ed76058ac220b7b2e0a026&format=json&limit=25',
       CHART_SOURCE_TIMEOUT_MS
     ),
   ]);
 
-  const parseTracks = async (
-    settled: PromiseSettledResult<Response>
-  ): Promise<MultiPlatformRawCandidate[]> => {
-    if (settled.status !== 'fulfilled' || !settled.value.ok) return [];
-    const json = (await settled.value.json()) as {
-      tracks?: {
-        track?: Array<{
-          name?: string;
-          duration?: string | number;
-          listeners?: string | number;
-          artist?: { name?: string };
-        }>;
-      };
-    };
-    const items = Array.isArray(json?.tracks?.track) ? json.tracks.track : [];
+  const parseTracks = (
+    settled: PromiseSettledResult<{ ok: boolean; status: number; data: LastFmGeoPayload | null }>
+  ): MultiPlatformRawCandidate[] => {
+    if (settled.status !== 'fulfilled' || !settled.value.ok || !settled.value.data) return [];
+    const items = Array.isArray(settled.value.data?.tracks?.track)
+      ? settled.value.data.tracks.track
+      : [];
     return items
       .map((it, idx): MultiPlatformRawCandidate | null => {
         const title = it.name?.trim() || '';
@@ -1643,8 +1828,7 @@ async function fetchLastFmMultiPlatformCharts(): Promise<MultiPlatformRawCandida
       .filter((x): x is MultiPlatformRawCandidate => x !== null);
   };
 
-  const [geo, global] = await Promise.all([parseTracks(geoRes), parseTracks(globalRes)]);
-  return [...geo, ...global];
+  return [...parseTracks(geoRes), ...parseTracks(globalRes)];
 }
 
 async function enrichTracksWithItunesHdMetadata(
@@ -1666,10 +1850,12 @@ async function enrichTracksWithItunesHdMetadata(
         const url = `https://itunes.apple.com/search?term=${encodeURIComponent(
           `${t.title} ${t.artist}`.trim()
         )}&country=ID&media=music&entity=song&limit=3&lang=en_us`;
-        const res = await fetchWithTimeout(url, CHART_SOURCE_TIMEOUT_MS);
-        if (!res.ok) return isCleanQualityTrack(t) ? entry : null;
-        const json = (await res.json()) as { results?: Record<string, unknown>[] };
-        const itunesTracks = (Array.isArray(json.results) ? json.results : [])
+        const res = await fetchJsonWithTimeout<{ results?: Record<string, unknown>[] }>(
+          url,
+          CHART_SOURCE_TIMEOUT_MS
+        );
+        if (!res.ok || !res.data) return isCleanQualityTrack(t) ? entry : null;
+        const itunesTracks = (Array.isArray(res.data.results) ? res.data.results : [])
           .map(normalizeItunesTrack)
           .filter((x): x is Track => x !== null);
 
@@ -1839,6 +2025,39 @@ export function syncBrowserViralCacheVersion(dataVersion?: string): boolean {
   }
 }
 
+function getCuratedViralFallbackTracks(): Track[] {
+  return deduplicateTracksByTitle(
+    filterCleanIndonesianTracks(STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [], 0)
+  );
+}
+
+async function fetchCorsFriendlyItunesViralIndonesia(): Promise<Track[]> {
+  const [rssRes, hitsIdRes] = await Promise.allSettled([
+    fetchAppleItunesTop30Indonesia(15),
+    searchItunesMetadata('Garam Madu Komang Sial Bernadya Mahalini', 12, 'ID'),
+  ]);
+
+  const rssCandidates = rssRes.status === 'fulfilled' ? rssRes.value : [];
+  const scoredRss = mergeAndScoreMultiPlatformCharts(rssCandidates);
+  const enrichedRss =
+    scoredRss.length > 0 ? await enrichTracksWithItunesHdMetadata(scoredRss, 15) : [];
+
+  const rssTracks = enrichedRss.map((e) => ({ ...e.track, mood: 'Viral TikTok' as MoodCategory }));
+  const directHits =
+    hitsIdRes.status === 'fulfilled'
+      ? filterCleanIndonesianTracks(hitsIdRes.value, 2018).map((t) => ({
+          ...t,
+          mood: 'Viral TikTok' as MoodCategory,
+        }))
+      : [];
+
+  return deduplicateTracksByTitle([
+    ...rssTracks,
+    ...directHits,
+    ...getCuratedViralFallbackTracks(),
+  ]).slice(0, 15);
+}
+
 export async function fetchBackendViralTikTok(forceRefresh = false): Promise<Track[]> {
   if (isWebServerOrigin()) {
     const runFetch = async (): Promise<Track[]> => {
@@ -1847,28 +2066,31 @@ export async function fetchBackendViralTikTok(forceRefresh = false): Promise<Tra
           `/api/viral-tiktok${forceRefresh ? '?refresh=1' : ''}`,
           9000
         );
-        if (!res.ok) return [];
-        const json = (await res.json()) as {
-          tracks?: Track[];
-          updatedAt?: number;
-          expiresAt?: number;
-          dataVersion?: string;
-        };
-        if (json.dataVersion) {
-          syncBrowserViralCacheVersion(json.dataVersion);
-        }
-        if (typeof json.expiresAt === 'number' && typeof json.updatedAt === 'number') {
-          lastViralCacheMeta = {
-            updatedAt: json.updatedAt,
-            expiresAt: json.expiresAt,
-            dataVersion: json.dataVersion || '',
+        if (res.ok) {
+          const json = (await res.json()) as {
+            tracks?: Track[];
+            updatedAt?: number;
+            expiresAt?: number;
+            dataVersion?: string;
           };
+          if (json.dataVersion) {
+            syncBrowserViralCacheVersion(json.dataVersion);
+          }
+          if (typeof json.expiresAt === 'number' && typeof json.updatedAt === 'number') {
+            lastViralCacheMeta = {
+              updatedAt: json.updatedAt,
+              expiresAt: json.expiresAt,
+              dataVersion: json.dataVersion || '',
+            };
+          }
+          const raw = Array.isArray(json.tracks) ? json.tracks : [];
+          const clean = deduplicateTracksByTitle(raw.filter(isCleanQualityTrack));
+          if (clean.length > 0) return clean;
         }
-        const raw = Array.isArray(json.tracks) ? json.tracks : [];
-        return deduplicateTracksByTitle(raw.filter(isCleanQualityTrack));
       } catch {
-        return [];
+        // fall through to public RSS / curated fallback
       }
+      return await fetchCorsFriendlyItunesViralIndonesia();
     };
 
     if (forceRefresh) {
@@ -1882,15 +2104,29 @@ export async function fetchBackendViralTikTok(forceRefresh = false): Promise<Tra
     return await inFlightViralTikTok;
   }
 
-  const multi = await buildFreshMultiPlatformCharts();
-  return multi.allRankedTracks;
+  try {
+    const multi = await buildFreshMultiPlatformCharts();
+    if (multi.allRankedTracks.length >= 9) {
+      return multi.allRankedTracks;
+    }
+    if (multi.allRankedTracks.length > 0) {
+      return deduplicateTracksByTitle([
+        ...multi.allRankedTracks,
+        ...getCuratedViralFallbackTracks(),
+      ]).slice(0, 18);
+    }
+  } catch {
+    // ignore and use CORS-friendly iTunes RSS + starter fallback
+  }
+
+  return await fetchCorsFriendlyItunesViralIndonesia();
 }
 
 async function buildFreshMultiPlatformCharts(): Promise<MultiPlatformChartsResult> {
   const [ytRes, deezerRes, appleRes, lastFmRes] = await Promise.allSettled([
     fetchYoutubeMusicTrendingIndonesia(),
     fetchDeezerTopChart(),
-    fetchAppleItunesTop30Indonesia(),
+    fetchAppleItunesTop30Indonesia(15),
     fetchLastFmMultiPlatformCharts(),
   ]);
 
@@ -1908,7 +2144,11 @@ async function buildFreshMultiPlatformCharts(): Promise<MultiPlatformChartsResul
 
   const scoredAll = mergeAndScoreMultiPlatformCharts(allRaw);
   const enrichedAll = await enrichTracksWithItunesHdMetadata(scoredAll, 24);
-  const allRankedTracks = deduplicateTracksByTitle(enrichedAll.map((e) => e.track));
+  const curatedFallback = getCuratedViralFallbackTracks();
+  const allRankedTracks = deduplicateTracksByTitle([
+    ...enrichedAll.map((e) => e.track),
+    ...curatedFallback,
+  ]).slice(0, 18);
 
   // YouTube Trending rail (enriched with HD covers)
   const ytScored = mergeAndScoreMultiPlatformCharts(ytCandidates);
@@ -1957,13 +2197,15 @@ export async function fetchMultiPlatformCharts(options?: {
 export async function fetchLiveViralCharts(mood: MoodCategory = 'Viral TikTok'): Promise<Track[]> {
   if (mood === 'Viral TikTok') {
     const backendViral = await fetchBackendViralTikTok();
-    if (backendViral.length > 0) {
-      moodChartCache.set(mood, {
-        tracks: backendViral,
-        expiresAt: Date.now() + CHART_CACHE_TTL_MS,
-      });
-    }
-    return backendViral;
+    const resolved =
+      backendViral.length >= 9
+        ? backendViral
+        : deduplicateTracksByTitle([...backendViral, ...getCuratedViralFallbackTracks()]);
+    moodChartCache.set(mood, {
+      tracks: resolved,
+      expiresAt: Date.now() + CHART_CACHE_TTL_MS,
+    });
+    return resolved;
   }
 
   const cached = moodChartCache.get(mood);
@@ -3352,6 +3594,45 @@ async function resolveOfficialStudioDurationClient(track: Track): Promise<number
   return 0;
 }
 
+async function fetchItunesPreviewFallbackUrl(
+  track: Track,
+  signal?: AbortSignal
+): Promise<string | null> {
+  if (track.previewUrl && /^https?:\/\//i.test(track.previewUrl)) {
+    return track.previewUrl;
+  }
+  const term = `${track.title} ${track.artist}`.trim();
+  if (!term) return null;
+
+  try {
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=5`;
+    const res = await fetchJsonWithTimeout<{ results?: Record<string, unknown>[] }>(
+      url,
+      4500,
+      signal
+    );
+    if (!res.ok || !res.data) return null;
+    const rawItems = Array.isArray(res.data.results) ? res.data.results : [];
+    const candidates = rawItems
+      .map((item) => {
+        const title = typeof item.trackName === 'string' ? item.trackName.trim() : '';
+        const artist = typeof item.artistName === 'string' ? item.artistName.trim() : '';
+        const previewUrl = typeof item.previewUrl === 'string' ? item.previewUrl.trim() : '';
+        if (!title || !/^https?:\/\//i.test(previewUrl)) return null;
+        return {
+          previewUrl,
+          score: scoreStrictTrackMatch(track.title, track.artist, title, artist),
+        };
+      })
+      .filter((x): x is { previewUrl: string; score: number } => x !== null)
+      .sort((a, b) => b.score - a.score);
+
+    return candidates[0]?.previewUrl || null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveTrackInternal(track: Track): Promise<Track> {
   const studioQueries = buildStudioStreamSearchQueries(track.title, track.artist);
   const query =
@@ -3428,7 +3709,7 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
       : undefined
   );
 
-  // 2. Client-side Piped/Invidious Parallel Race ONLY on native/static origins without /api/full-stream
+  // 2. Client-side Piped/Invidious Parallel/Sequential Race ONLY on native/static origins without /api/full-stream
   if (collectedUrls.length === 0 && !isWebServerOrigin()) {
     if (officialDuration <= 20) {
       officialDuration = await resolveOfficialStudioDurationClient(track);
@@ -3518,7 +3799,7 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
     };
 
     // Tier 1: tight 1.5s match on Topic / Official Audio
-    let tierIds =
+    const tierIds =
       collectedVideoIds.length > 0
         ? [...collectedVideoIds]
         : await runClientSearchTier([studioQueries[0] || query, studioQueries[1] || ''], 1.5);
@@ -3559,6 +3840,8 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
       : resolvedDuration || track.duration;
 
   if (collectedUrls.length > 0 || collectedVideoIds.length > 0) {
+    // Also fetch previewUrl silently in background metadata if missing? No—only if needed on total stream failure,
+    // or preserve track.previewUrl as backup field without overwriting streamUrl.
     const entry: CachedStreamEntry = {
       streamUrl: collectedUrls[0] || '',
       fallbackUrls: collectedUrls.slice(1),
@@ -3575,6 +3858,21 @@ async function resolveTrackInternal(track: Track): Promise<Track> {
       streamUrl: entry.streamUrl,
       fallbackUrls: entry.fallbackUrls,
       candidateVideoIds: collectedVideoIds,
+      duration: finalDuration,
+      isPreviewFallback: false,
+      ...(finalOfficialDuration ? { officialDuration: finalOfficialDuration } : {}),
+    };
+  }
+
+  // 3. Last-resort high-quality iTunes Search previewUrl fallback when all primary stream mirrors are down
+  const previewFallback = await fetchItunesPreviewFallbackUrl(track);
+  if (previewFallback) {
+    return {
+      ...track,
+      streamUrl: previewFallback,
+      fallbackUrls: [],
+      previewUrl: previewFallback,
+      isPreviewFallback: true,
       duration: finalDuration,
       ...(finalOfficialDuration ? { officialDuration: finalOfficialDuration } : {}),
     };
@@ -3614,7 +3912,7 @@ export function getCachedPlayableTrack(track: Track): Track | null {
 
 export async function resolveFreshBackupStreams(
   track: Track
-): Promise<{ urls: string[]; videoIds: string[]; duration: number } | null> {
+): Promise<{ urls: string[]; videoIds: string[]; duration: number; isPreviewFallback?: boolean } | null> {
   if (track.source === 'local') return null;
 
   const keyByTitle = getTrackCacheKey(track);
@@ -3667,8 +3965,18 @@ export async function resolveFreshBackupStreams(
           urls,
           videoIds: fresh.candidateVideoIds || candidateVideoIds,
           duration: fresh.officialDuration || fresh.duration || resolvedDuration,
+          ...(fresh.isPreviewFallback ? { isPreviewFallback: true } : {}),
         };
       }
+    }
+    const previewFallback = await fetchItunesPreviewFallbackUrl(track);
+    if (previewFallback) {
+      return {
+        urls: [previewFallback],
+        videoIds: candidateVideoIds,
+        duration: 30,
+        isPreviewFallback: true,
+      };
     }
     return null;
   }

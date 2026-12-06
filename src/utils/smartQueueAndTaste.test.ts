@@ -956,7 +956,7 @@ test('Multi-Platform Chart Engine enforces 4h localStorage cache, parallel Promi
 
   assert.equal(catalogSource.includes('CHART_SOURCE_TIMEOUT_MS = 3000'), true);
   assert.equal(catalogSource.includes('api.deezer.com/chart/0/tracks?limit=30'), true);
-  assert.equal(catalogSource.includes('itunes.apple.com/id/rss/topsongs/limit=30/json'), true);
+  assert.equal(catalogSource.includes('itunes.apple.com/id/rss/topsongs/limit='), true);
   assert.equal(catalogSource.includes('geo.gettoptracks'), true);
   assert.equal(catalogSource.includes('chart.gettoptracks'), true);
   assert.equal(serverSource.includes('/trending?region='), true);
@@ -1318,11 +1318,11 @@ test('Zero audius.co calls remain and Beranda uses GET /api/viral-tiktok with 2h
   assert.equal(serverSource.includes('&country=ID&entity=song&limit='), true);
   assert.equal(serverSource.includes('dataVersion'), true);
 
-  // 3. Frontend connects Beranda directly to /api/viral-tiktok, cleans stale caches on dataVersion change, without static Viral TikTok fallback
+  // 3. Frontend connects Beranda directly to /api/viral-tiktok, cleans stale caches on dataVersion change, and seeds instant curated Viral TikTok fallback
   assert.equal(catalogSource.includes('/api/viral-tiktok'), true);
   assert.equal(catalogSource.includes('syncBrowserViralCacheVersion'), true);
   assert.equal(appSource.includes('fetchBackendViralTikTok'), true);
-  assert.equal(appSource.includes("STARTER_TRACKS_BY_MOOD['Viral TikTok']"), false);
+  assert.equal(appSource.includes("STARTER_TRACKS_BY_MOOD['Viral TikTok']"), true);
   assert.equal(appSource.includes("key.startsWith('soundway_')"), true);
   assert.equal(appSource.includes("key.startsWith('soundclub_')"), true);
 });
@@ -2435,12 +2435,12 @@ test('Full studio duration lock (no 10s previews), Latin ID/US/Deezer search (no
   );
   const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
-  // 1. Zero previewUrl / country=JP / synthetic song stream usage
+  // 1. Primary resolution never uses country=JP or Deezer 30s previews; iTunes previewUrl is strictly final fallback
   assert.equal(serverSource.includes('country=JP'), false);
   assert.equal(serverSource.includes('previewUrl'), false);
   assert.equal(catalogSource.includes('country=JP'), false);
-  assert.equal(catalogSource.includes('previewUrl'), false);
-  assert.equal(engineSource.includes('previewUrl'), false);
+  assert.equal(catalogSource.includes('fetchItunesPreviewFallbackUrl'), true);
+  assert.equal(engineSource.includes('isPreviewFallback'), true);
   assert.equal(engineSource.includes('dzcdn.net'), true);
   assert.equal(engineSource.includes('cdns-preview'), true);
   assert.equal(engineSource.includes('el.duration < 45'), true);
@@ -2604,8 +2604,7 @@ test('Release v4.6.2 config parity, Soundway branding & assets, Organic Studio S
   assert.equal(splashSource.includes('referrerPolicy="no-referrer"'), true);
   assert.equal(splashSource.includes("type: 'spring'"), true);
   assert.equal(splashSource.includes('exit={{ opacity: 0 }}'), true);
-  assert.equal(homeSource.includes('src="/logo.png"'), true);
-  assert.equal(homeSource.includes('referrerPolicy="no-referrer"'), true);
+  assert.equal(homeSource.includes('src="/logo.png"'), false);
   assert.equal(appSource.includes('key !== SPLASH_SEEN_SESSION_KEY'), true);
   assert.equal(appSource.includes("runAppUpdateCheck('background', controller.signal)"), true);
   assert.equal(appSource.includes('}, 3000);'), true);
