@@ -12,20 +12,31 @@ import {
   testFirestoreConnection,
 } from './firebase';
 import { soundclubEngine, type EngineSnapshot } from './audio/soundclubEngine';
-import { STARTER_TRACKS_BY_MOOD } from './data/starterTracks';
 import {
+  appendRecommendationsToQueueTail,
   buildSmartAutoDjQueue,
+  fetchBackendViralTikTok,
   fetchExploreEraOrGenre,
   fetchLiveViralCharts,
+  fetchMultiPlatformCharts,
   fetchPersonalizedRecommendations,
   fetchSmartAutoDjExpansion,
   filterUnplayedTracks,
+  isCleanQualityTrack,
   normalizeTitleDedupeKey,
   prefetchTracksInBackground,
+  resolveNextQueueStep,
+  resolvePrevQueueStep,
   resolveTrackPlayable,
   searchAllCatalogs,
   type HomeEraId,
+  type MultiPlatformChartsResult,
 } from './services/musicCatalog';
+import {
+  extractLyricBoundaryTimes,
+  fetchTrackLyrics,
+  getCachedLyrics,
+} from './services/lyricsService';
 import {
   getTopPreferencesSummary,
   readUserTasteProfile,
@@ -44,6 +55,7 @@ import {
   addSearchHistoryItem,
   addTrackToPlaylist,
   createPlaylistEntry,
+  deduplicateTracks,
   deletePlaylistById,
   mergePlaylists,
   removeSearchHistoryItem,
@@ -71,13 +83,29 @@ const AddToPlaylistModal = lazy(() =>
 const STORAGE_PLAYLISTS_KEY = 'soundclub_playlists_v1';
 const STORAGE_HISTORY_KEY = 'soundclub_search_history_v1';
 const STORAGE_LIKED_KEY = 'soundclub_liked_v1';
+const STORAGE_TASTE_KEY = 'soundclub_user_taste_profile_v1';
+
+function isLegacyOrBlockedTrack(track: unknown): boolean {
+  if (!track || typeof track !== 'object') return true;
+  const t = track as Partial<Track>;
+  if (!t.id || !t.title) return true;
+  if ((t.source as string) === 'audius' || String(t.id).startsWith('audius_')) return true;
+  if (t.source !== 'local' && !isCleanQualityTrack(t as Track)) return true;
+  return false;
+}
 
 function readStoredPlaylists(): Playlist[] {
   try {
     const raw = localStorage.getItem(STORAGE_PLAYLISTS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((pl: Playlist) => ({
+      ...pl,
+      tracks: Array.isArray(pl.tracks)
+        ? pl.tracks.filter((item) => !isLegacyOrBlockedTrack(item?.track))
+        : [],
+    }));
   } catch {
     return [];
   }
@@ -99,7 +127,9 @@ function readStoredLiked(): Track[] {
     const raw = localStorage.getItem(STORAGE_LIKED_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((t) => !isLegacyOrBlockedTrack(t))
+      : [];
   } catch {
     return [];
   }
@@ -112,7 +142,8 @@ export default function App() {
   const [homeTracks, setHomeTracks] = useState<Track[]>([]);
   const [isHomeLoading, setIsHomeLoading] = useState(true);
 
-  const [viralHighlightTracks, setViralHighlightTracks] = useState<Track[]>([]);
+  const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>([]);
+  const [crossPlatformHitTracks, setCrossPlatformHitTracks] = useState<Track[]>([]);
 
   const [userTaste, setUserTaste] = useState<UserTasteProfile>(readUserTasteProfile);
   const userTasteRef = useRef<UserTasteProfile>(userTaste);
@@ -120,34 +151,43 @@ export default function App() {
     userTasteRef.current = userTaste;
   }, [userTaste]);
 
-  const [personalizedTracks, setPersonalizedTracks] = useState<Track[]>(
-    STARTER_TRACKS_BY_MOOD['Senang'].slice(0, 6)
-  );
+  const [personalizedTracks, setPersonalizedTracks] = useState<Track[]>([]);
   const [isPersonalizedLoading, setIsPersonalizedLoading] = useState(false);
 
   const [selectedEra, setSelectedEra] = useState<HomeEraId>('terkini_2026');
-  const [eraTracks, setEraTracks] = useState<Track[]>(
-    STARTER_TRACKS_BY_MOOD['Viral TikTok'].slice(0, 8)
-  );
+  const [eraTracks, setEraTracks] = useState<Track[]>([]);
   const [isEraLoading, setIsEraLoading] = useState(false);
 
-  const [queue, setQueue] = useState<Track[]>(STARTER_TRACKS_BY_MOOD['Viral TikTok']);
+  const [queue, setQueue] = useState<Track[]>([]);
+  const queueRef = useRef<Track[]>([]);
+  const currentQueueIndexRef = useRef<number>(0);
+  const queueContextIdRef = useRef<number>(0);
+  const queueTopUpInFlightRef = useRef<boolean>(false);
+
+  const syncQueue = useCallback((nextQueue: Track[]) => {
+    queueRef.current = nextQueue;
+    setQueue(nextQueue);
+  }, []);
+
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const currentTrackRef = useRef<Track | null>(null);
   useEffect(() => {
     currentTrackRef.current = currentTrack;
   }, [currentTrack]);
 
-  // Keep refs of Home/Personalized/Viral pools for synchronous Smart Auto-DJ enrichment
+  // Keep refs of Home/YouTube/CrossPlatform/Personalized pools for synchronous Smart Auto-DJ enrichment
   const homeTracksRef = useRef<Track[]>(homeTracks);
-  const viralTracksRef = useRef<Track[]>(viralHighlightTracks);
+  const viralTracksRef = useRef<Track[]>(youtubeTrendingTracks);
   const personalizedTracksRef = useRef<Track[]>(personalizedTracks);
   useEffect(() => {
     homeTracksRef.current = homeTracks;
   }, [homeTracks]);
   useEffect(() => {
-    viralTracksRef.current = viralHighlightTracks;
-  }, [viralHighlightTracks]);
+    viralTracksRef.current = deduplicateTracks([
+      ...youtubeTrendingTracks,
+      ...crossPlatformHitTracks,
+    ]);
+  }, [youtubeTrendingTracks, crossPlatformHitTracks]);
   useEffect(() => {
     personalizedTracksRef.current = personalizedTracks;
   }, [personalizedTracks]);
@@ -172,22 +212,19 @@ export default function App() {
     ready: false,
   });
 
-  // Clean any legacy Beranda/chart localStorage caches on startup so stale tracks never appear
+  // Purge all legacy soundclub_ localStorage caches on startup (including soundclub_multi_charts_v1)
   useEffect(() => {
     try {
-      const legacyPrefixes = [
-        'soundclub_home',
-        'soundclub_viral',
-        'soundclub_chart',
-        'soundclub_beranda',
-        'soundclub_mood',
-        'soundclub_era',
-        'soundclub_cache',
-      ];
+      const preservedUserKeys = new Set([
+        STORAGE_PLAYLISTS_KEY,
+        STORAGE_HISTORY_KEY,
+        STORAGE_LIKED_KEY,
+        STORAGE_TASTE_KEY,
+      ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key && legacyPrefixes.some((p) => key.startsWith(p))) {
+        if (key && key.startsWith('soundclub_') && !preservedUserKeys.has(key)) {
           keysToRemove.push(key);
         }
       }
@@ -199,19 +236,81 @@ export default function App() {
     }
   }, []);
 
-  // Fetch mood chart for Speed Dial 3x3
+  const selectedMoodRef = useRef<MoodCategory>(selectedMood);
+  useEffect(() => {
+    selectedMoodRef.current = selectedMood;
+  }, [selectedMood]);
+
+  const applyMultiPlatformCharts = useCallback((multi: MultiPlatformChartsResult) => {
+    if (multi.crossPlatformHits.length > 0) {
+      setCrossPlatformHitTracks(multi.crossPlatformHits);
+    }
+  }, []);
+
+  // Load Beranda Viral TikTok chart directly from backend Express (/api/viral-tiktok, 3h server cache)
+  // and fetch Multi-Platform Cross Hits in parallel
   useEffect(() => {
     let active = true;
+    fetchBackendViralTikTok()
+      .then((viralTracks) => {
+        if (!active || viralTracks.length === 0) return;
+        setYoutubeTrendingTracks(viralTracks);
+        if (selectedMoodRef.current === 'Viral TikTok') {
+          setHomeTracks(viralTracks);
+          if (!currentTrackRef.current) {
+            currentQueueIndexRef.current = 0;
+            syncQueue(viralTracks);
+          }
+          prefetchTracksInBackground(viralTracks.slice(0, 3));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active && selectedMoodRef.current === 'Viral TikTok') {
+          setIsHomeLoading(false);
+        }
+      });
+
+    fetchMultiPlatformCharts()
+      .then((multi) => {
+        if (active) {
+          applyMultiPlatformCharts(multi);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [applyMultiPlatformCharts, syncQueue]);
+
+  // Fetch mood chart for Speed Dial 3x3 when switching mood filter tabs
+  useEffect(() => {
+    let active = true;
+    if (selectedMood === 'Viral TikTok') {
+      if (youtubeTrendingTracks.length > 0) {
+        setHomeTracks(youtubeTrendingTracks);
+        if (!currentTrackRef.current) {
+          currentQueueIndexRef.current = 0;
+          syncQueue(youtubeTrendingTracks);
+        }
+        setIsHomeLoading(false);
+        return () => {
+          active = false;
+        };
+      }
+    }
     setIsHomeLoading(true);
     fetchLiveViralCharts(selectedMood)
       .then((tracks) => {
         if (active && tracks.length > 0) {
           setHomeTracks(tracks);
           if (selectedMood === 'Viral TikTok') {
-            setViralHighlightTracks(tracks);
+            setYoutubeTrendingTracks(tracks);
           }
           if (!currentTrackRef.current) {
-            setQueue(tracks);
+            currentQueueIndexRef.current = 0;
+            syncQueue(tracks);
           }
         }
       })
@@ -222,23 +321,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [selectedMood]);
-
-  // Always keep fresh Viral TikTok highlight rail updated & gently pre-warm top 3 Speed Dial tracks
-  useEffect(() => {
-    let active = true;
-    fetchLiveViralCharts('Viral TikTok')
-      .then((tracks) => {
-        if (active && tracks.length > 0) {
-          setViralHighlightTracks(tracks);
-          prefetchTracksInBackground(tracks.slice(0, 3));
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
+  }, [selectedMood, syncQueue, youtubeTrendingTracks]);
 
   // Personalized recommendations driven by real-time UserTasteProfile (+5 / -3 scoring)
   const prefSummary = useMemo(() => getTopPreferencesSummary(userTaste), [userTaste]);
@@ -297,6 +380,7 @@ export default function App() {
   }, [selectedEra]);
 
   const [fullPlayerOpen, setFullPlayerOpen] = useState(false);
+  const [trackTransitionDir, setTrackTransitionDir] = useState<1 | -1>(1);
 
   const [engineState, setEngineState] = useState<EngineSnapshot>({
     isPlaying: false,
@@ -331,13 +415,24 @@ export default function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
-  const playRequestSeq = useRef(0);
+  const playbackTokenRef = useRef(0);
   const playAbortControllerRef = useRef<AbortController | null>(null);
+  const skipDebounceTimerRef = useRef<number | null>(null);
+  const lastTrackDispatchAtRef = useRef(0);
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const playlistsRef = useRef<Playlist[]>(playlists);
   useEffect(() => {
     playlistsRef.current = playlists;
   }, [playlists]);
+
+  useEffect(() => {
+    return () => {
+      if (skipDebounceTimerRef.current !== null) {
+        window.clearTimeout(skipDebounceTimerRef.current);
+      }
+      playAbortControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     mainScrollRef.current?.scrollTo({ top: 0 });
@@ -442,28 +537,50 @@ export default function App() {
     [likedTracks, engineState.effect]
   );
 
-  const handlePlayTrack = useCallback(
-    async (
-      track: Track,
-      nextQueue?: Track[],
-      effectOverride?: SoundEffectMode,
-      isCustomPlaylist = false
-    ) => {
-      // Zero-cancel guard: if user taps the currently loaded/loading track, never reset streamUrl or abort
-      if (currentTrackRef.current?.id === track.id) {
-        if (soundclubEngine.isTrackLoading(track.id)) {
-          return;
-        }
-        if (soundclubEngine.hasActiveSourceForTrack(track.id)) {
-          if (effectOverride) {
-            soundclubEngine.setEffect(effectOverride);
-          }
-          soundclubEngine.togglePlayPause();
-          return;
-        }
-      }
+  const topUpQueueTailInBackground = useCallback(
+    (seedTrack: Track, contextId: number) => {
+      if (queueIsCustomPlaylistRef.current || queueTopUpInFlightRef.current) return;
+      queueTopUpInFlightRef.current = true;
 
-      // Evaluate quick-skip penalty (-3 points) if switching away from a track before 15s
+      void fetchSmartAutoDjExpansion(seedTrack, userTasteRef.current, queueRef.current, {
+        playedTrackIds: playedTrackIdsRef.current,
+        playedNormalizedTitles: playedNormalizedTitlesRef.current,
+      })
+        .then((expanded) => {
+          if (contextId !== queueContextIdRef.current || expanded.length <= 1) return;
+          const appendedQueue = appendRecommendationsToQueueTail(
+            queueRef.current,
+            expanded.slice(1),
+            {
+              playedTrackIds: playedTrackIdsRef.current,
+              playedNormalizedTitles: playedNormalizedTitlesRef.current,
+            }
+          );
+          if (appendedQueue !== queueRef.current) {
+            syncQueue(appendedQueue);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (contextId === queueContextIdRef.current) {
+            queueTopUpInFlightRef.current = false;
+          }
+        });
+    },
+    [syncQueue]
+  );
+
+  const startLockedTrackPlayback = useCallback(
+    (
+      track: Track,
+      effectOverride?: SoundEffectMode,
+      debounceMs = 0,
+      options?: {
+        transitionMode?: 'manual' | 'auto_crossfade';
+        direction?: 1 | -1;
+      }
+    ) => {
+      // Evaluate quick-skip penalty (-3 points) only if previous track actually started playing
       const prevTrack = currentTrackRef.current;
       const prevSession = playSessionRef.current;
       if (
@@ -486,43 +603,27 @@ export default function App() {
         if (prevTitleKey) playedNormalizedTitlesRef.current.add(prevTitleKey);
       }
 
-      // Record newly started track in session anti-loop history
       playedTrackIdsRef.current.add(track.id);
       const currentTitleKey = normalizeTitleDedupeKey(track.title);
       if (currentTitleKey) {
         playedNormalizedTitlesRef.current.add(currentTitleKey);
       }
 
-      queueIsCustomPlaylistRef.current = Boolean(isCustomPlaylist);
-      const rawPool = isCustomPlaylist
-        ? nextQueue && nextQueue.length > 0
-          ? nextQueue
-          : [track]
-        : [
-            ...(nextQueue && nextQueue.length > 0 ? nextQueue : []),
-            ...personalizedTracksRef.current,
-            ...viralTracksRef.current,
-            ...homeTracksRef.current,
-          ];
-
-      const smartQueue = buildSmartAutoDjQueue(track, rawPool, userTasteRef.current, {
-        isCustomPlaylist,
-        playedTrackIds: playedTrackIdsRef.current,
-        playedNormalizedTitles: playedNormalizedTitlesRef.current,
-        maxUpcoming: 15,
-      });
-      setQueue(smartQueue);
-      if (smartQueue.length > 1) {
-        prefetchTracksInBackground(smartQueue.slice(1, 3));
+      // 1. Atomic Playback Lock & Cancellation:
+      //    - Clear pending skip debounce timer
+      //    - Advance global playbackTokenRef
+      //    - Abort all previous stream fetch requests
+      //    - Apply smooth audio transition (2.5s auto crossfade vs 120ms micro-fade out + 250ms attack fade-in)
+      if (skipDebounceTimerRef.current !== null) {
+        window.clearTimeout(skipDebounceTimerRef.current);
+        skipDebounceTimerRef.current = null;
       }
-
+      const token = ++playbackTokenRef.current;
       playAbortControllerRef.current?.abort();
       const controller = new AbortController();
       playAbortControllerRef.current = controller;
 
       const resolvedEffect = effectOverride ?? track.preferredEffect;
-      const seq = ++playRequestSeq.current;
-      // Reset engagement session for the new track
       playSessionRef.current = {
         trackId: track.id,
         maxSec: 0,
@@ -532,45 +633,151 @@ export default function App() {
         ready: false,
       };
 
-      // Dual-channel prepare: keeps previous track alive cleanly for true 600ms overlapping crossfade
-      const engineSeq = soundclubEngine.prepareNewTrack(track, resolvedEffect);
+      // Update UI immediately (title, artwork, adaptive background glow) on every click
+      setTrackTransitionDir(options?.direction ?? 1);
+      currentTrackRef.current = track;
       setCurrentTrack(track);
-
-      // Background Smart Auto-DJ enrichment: ensure up to 15 unplayed 1+4 mixed tracks are queued
-      if (!isCustomPlaylist && smartQueue.length < 16) {
-        void fetchSmartAutoDjExpansion(track, userTasteRef.current, smartQueue, {
-          playedTrackIds: playedTrackIdsRef.current,
-          playedNormalizedTitles: playedNormalizedTitlesRef.current,
-        })
-          .then((expanded) => {
-            if (seq === playRequestSeq.current && expanded.length > 1) {
-              setQueue(expanded);
-              prefetchTracksInBackground(expanded.slice(1, 4));
-            }
-          })
-          .catch(() => {});
+      if (options?.transitionMode === 'auto_crossfade') {
+        soundclubEngine.prepareAutoCrossfade(track, token, resolvedEffect);
+      } else {
+        soundclubEngine.prepareUiForPendingTrack(track, token, resolvedEffect);
       }
 
-      try {
-        const resolved = await resolveTrackPlayable(track, controller.signal);
-        if (controller.signal.aborted || seq !== playRequestSeq.current) return;
-        setCurrentTrack(resolved);
-        await soundclubEngine.playTrack(resolved, resolvedEffect, engineSeq);
-      } catch (err) {
-        if (
-          controller.signal.aborted ||
-          seq !== playRequestSeq.current ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
-          return;
+      const executeResolveAndPlay = async () => {
+        if (controller.signal.aborted || token !== playbackTokenRef.current) return;
+
+        // Forward cached or live-fetched LRCLIB boundary times for Smart Intro-Skip & Early Outro detection
+        const cachedLyrics = getCachedLyrics(track.title, track.artist);
+        let lyricsReadyPromise: Promise<void> | null = null;
+        if (cachedLyrics && cachedLyrics.syncedLines.length > 0) {
+          soundclubEngine.setTrackLyricBounds(
+            track.id,
+            extractLyricBoundaryTimes(cachedLyrics),
+            token
+          );
+        } else {
+          lyricsReadyPromise = fetchTrackLyrics(
+            track.title,
+            track.artist,
+            controller.signal,
+            track.duration
+          )
+            .then((res) => {
+              if (!controller.signal.aborted && token === playbackTokenRef.current) {
+                soundclubEngine.setTrackLyricBounds(
+                  track.id,
+                  extractLyricBoundaryTimes(res),
+                  token
+                );
+              }
+            })
+            .catch(() => {});
         }
-        await soundclubEngine.playTrack(track, resolvedEffect, engineSeq);
+
+        try {
+          const resolved = await resolveTrackPlayable(track, controller.signal);
+          if (controller.signal.aborted || token !== playbackTokenRef.current) return;
+          if (lyricsReadyPromise) {
+            await Promise.race([
+              lyricsReadyPromise,
+              new Promise<void>((resolve) => window.setTimeout(resolve, 260)),
+            ]);
+            if (controller.signal.aborted || token !== playbackTokenRef.current) return;
+          }
+          currentTrackRef.current = resolved;
+          setCurrentTrack(resolved);
+          await soundclubEngine.playTrack(resolved, resolvedEffect, token);
+        } catch (err) {
+          if (
+            controller.signal.aborted ||
+            token !== playbackTokenRef.current ||
+            (err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            return;
+          }
+          await soundclubEngine.playTrack(track, resolvedEffect, token);
+        }
+      };
+
+      // 2. Smart Debounce (250ms) on rapid skip / spam tap
+      if (debounceMs > 0) {
+        skipDebounceTimerRef.current = window.setTimeout(() => {
+          skipDebounceTimerRef.current = null;
+          void executeResolveAndPlay();
+        }, debounceMs);
+      } else {
+        void executeResolveAndPlay();
       }
     },
     []
   );
 
-  // Smart Background Pre-Fetch: as soon as current track plays, quietly cache Next Track + top 3 visible tracks
+  const handlePlayTrack = useCallback(
+    async (
+      track: Track,
+      nextQueue?: Track[],
+      effectOverride?: SoundEffectMode,
+      isCustomPlaylist = false
+    ) => {
+      // Zero-cancel guard: if user taps the currently loaded/loading track, toggle play/pause cleanly
+      if (currentTrackRef.current?.id === track.id) {
+        if (skipDebounceTimerRef.current === null && soundclubEngine.isTrackLoading(track.id)) {
+          return;
+        }
+        if (soundclubEngine.hasActiveSourceForTrack(track.id)) {
+          if (effectOverride) {
+            soundclubEngine.setEffect(effectOverride);
+          }
+          soundclubEngine.togglePlayPause();
+          return;
+        }
+      }
+
+      const now = Date.now();
+      const isRapidTap = now - lastTrackDispatchAtRef.current < 250;
+      lastTrackDispatchAtRef.current = now;
+
+      queueContextIdRef.current += 1;
+      queueTopUpInFlightRef.current = false;
+      queueIsCustomPlaylistRef.current = Boolean(isCustomPlaylist);
+
+      if (isCustomPlaylist) {
+        const playlistQueue = deduplicateTracks(
+          nextQueue && nextQueue.length > 0 ? nextQueue : [track]
+        );
+        const startIdx = playlistQueue.findIndex((t) => t.id === track.id);
+        currentQueueIndexRef.current = startIdx >= 0 ? startIdx : 0;
+        syncQueue(playlistQueue);
+      } else {
+        const rawPool = [
+          ...(nextQueue && nextQueue.length > 0 ? nextQueue : []),
+          ...personalizedTracksRef.current,
+          ...viralTracksRef.current,
+          ...homeTracksRef.current,
+        ];
+        const smartQueue = buildSmartAutoDjQueue(track, rawPool, userTasteRef.current, {
+          isCustomPlaylist: false,
+          playedTrackIds: playedTrackIdsRef.current,
+          playedNormalizedTitles: playedNormalizedTitlesRef.current,
+          maxUpcoming: 15,
+        });
+        currentQueueIndexRef.current = 0;
+        syncQueue(smartQueue);
+
+        if (smartQueue.length - 1 < 3) {
+          topUpQueueTailInBackground(track, queueContextIdRef.current);
+        }
+      }
+
+      startLockedTrackPlayback(track, effectOverride, isRapidTap ? 250 : 0, {
+        transitionMode: 'manual',
+        direction: 1,
+      });
+    },
+    [startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
+  );
+
+  // Smart Background Pre-Fetch: only runs after active track finishes loading and is playing cleanly
   useEffect(() => {
     if (!currentTrack || !engineState.isPlaying || engineState.isLoading) return;
     const candidates: Track[] = [];
@@ -622,6 +829,15 @@ export default function App() {
 
     if (candidates.length > 0) {
       prefetchTracksInBackground(candidates);
+      const upcomingFirst = candidates[0];
+      if (upcomingFirst && !getCachedLyrics(upcomingFirst.title, upcomingFirst.artist)) {
+        void fetchTrackLyrics(
+          upcomingFirst.title,
+          upcomingFirst.artist,
+          undefined,
+          upcomingFirst.duration
+        ).catch(() => {});
+      }
     }
   }, [
     currentTrack,
@@ -634,7 +850,7 @@ export default function App() {
   ]);
 
   const handleTogglePlay = useCallback(() => {
-    if (soundclubEngine.isTrackLoading()) {
+    if (skipDebounceTimerRef.current !== null || soundclubEngine.isTrackLoading()) {
       return;
     }
     const activeTrack = currentTrackRef.current;
@@ -643,108 +859,121 @@ export default function App() {
       return;
     }
     if (activeTrack) {
-      void handlePlayTrack(activeTrack, queue, undefined, queueIsCustomPlaylistRef.current);
+      void handlePlayTrack(
+        activeTrack,
+        queueRef.current,
+        undefined,
+        queueIsCustomPlaylistRef.current
+      );
     }
-  }, [handlePlayTrack, queue]);
+  }, [handlePlayTrack]);
 
   const handleNextTrack = useCallback(
-    (_fromAutoEnded = false) => {
-      if (queue.length === 0) return;
-      if (!currentTrack) {
-        void handlePlayTrack(
-          queue[0],
-          queue,
-          queue[0].preferredEffect,
-          queueIsCustomPlaylistRef.current
-        );
-        return;
+    (fromAutoEnded = false) => {
+      const activeQueue = queueRef.current;
+      if (activeQueue.length === 0) return;
+
+      const step = resolveNextQueueStep({
+        queue: activeQueue,
+        currentTrack: currentTrackRef.current,
+        currentIndex: currentQueueIndexRef.current,
+        isCustomPlaylist: queueIsCustomPlaylistRef.current,
+        fallbackPool: [
+          ...personalizedTracksRef.current,
+          ...viralTracksRef.current,
+          ...homeTracksRef.current,
+        ],
+        playedTrackIds: playedTrackIdsRef.current,
+        playedNormalizedTitles: playedNormalizedTitlesRef.current,
+      });
+      if (!step) return;
+
+      if (step.appendedFallbackTracks && step.appendedFallbackTracks.length > 0) {
+        syncQueue([...activeQueue, ...step.appendedFallbackTracks]);
       }
 
-      if (queueIsCustomPlaylistRef.current) {
-        const idx = queue.findIndex((t) => t.id === currentTrack.id);
-        const nextIdx = idx >= 0 ? (idx + 1) % queue.length : 0;
-        const nextTrack = queue[nextIdx];
-        void handlePlayTrack(nextTrack, queue, nextTrack.preferredEffect, true);
-        return;
-      }
-
-      // Non-playlist playback (Search / Beranda): strictly exclude 100% of playedTrackIds & playedNormalizedTitles
-      const idx = queue.findIndex((t) => t.id === currentTrack.id);
-      const rotated = idx >= 0 ? [...queue.slice(idx + 1), ...queue.slice(0, idx)] : queue;
-      const unplayedInQueue = filterUnplayedTracks(
-        currentTrack,
-        rotated,
-        playedTrackIdsRef.current,
-        playedNormalizedTitlesRef.current
-      );
-      const fallbackPool = [
-        ...personalizedTracksRef.current,
-        ...viralTracksRef.current,
-        ...homeTracksRef.current,
-      ];
-      const unplayedInFallback = filterUnplayedTracks(
-        currentTrack,
-        fallbackPool,
-        playedTrackIdsRef.current,
-        playedNormalizedTitlesRef.current
-      );
-
-      let nextTrack = unplayedInQueue[0] || unplayedInFallback[0];
-      if (!nextTrack) {
-        // Entire session catalog played: reset older history (keep only current track) so Next stays fresh & never loops 2 tracks
-        playedTrackIdsRef.current = new Set([currentTrack.id]);
-        const curKey = normalizeTitleDedupeKey(currentTrack.title);
+      if (step.didWrapReset && currentTrackRef.current) {
+        playedTrackIdsRef.current = new Set([currentTrackRef.current.id]);
+        const curKey = normalizeTitleDedupeKey(currentTrackRef.current.title);
         playedNormalizedTitlesRef.current = curKey ? new Set([curKey]) : new Set();
-        const freshCandidates = filterUnplayedTracks(
-          currentTrack,
-          [...rotated, ...fallbackPool],
-          playedTrackIdsRef.current,
-          playedNormalizedTitlesRef.current
-        );
-        nextTrack = freshCandidates[0];
       }
 
-      if (!nextTrack) return;
-      void handlePlayTrack(nextTrack, queue, nextTrack.preferredEffect, false);
+      currentQueueIndexRef.current = step.nextIndex;
+      lastTrackDispatchAtRef.current = Date.now();
+      startLockedTrackPlayback(
+        step.nextTrack,
+        step.nextTrack.preferredEffect,
+        fromAutoEnded ? 0 : 250,
+        {
+          transitionMode: fromAutoEnded ? 'auto_crossfade' : 'manual',
+          direction: 1,
+        }
+      );
+
+      if (step.shouldTopUpTail) {
+        topUpQueueTailInBackground(step.nextTrack, queueContextIdRef.current);
+      }
     },
-    [currentTrack, handlePlayTrack, queue]
+    [startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
   );
 
   const handlePrevTrack = useCallback(() => {
-    if (queue.length === 0) return;
-    if (engineState.currentTime > 4) {
+    const activeQueue = queueRef.current;
+    if (activeQueue.length === 0) return;
+
+    if (
+      skipDebounceTimerRef.current === null &&
+      soundclubEngine.getLiveLyricsClock().time > 4 &&
+      currentTrackRef.current
+    ) {
       soundclubEngine.seekTo(0);
       return;
     }
+
+    const step = resolvePrevQueueStep({
+      queue: activeQueue,
+      currentTrack: currentTrackRef.current,
+      currentIndex: currentQueueIndexRef.current,
+    });
+
+    if (step && !step.wasAtStart) {
+      currentQueueIndexRef.current = step.prevIndex;
+      lastTrackDispatchAtRef.current = Date.now();
+      startLockedTrackPlayback(step.prevTrack, step.prevTrack.preferredEffect, 250, {
+        transitionMode: 'manual',
+        direction: -1,
+      });
+      return;
+    }
+
     const lastFromHistory = historyStackRef.current.pop();
     if (lastFromHistory) {
-      void handlePlayTrack(
+      const idxInQ = activeQueue.findIndex((t) => t.id === lastFromHistory.id);
+      if (idxInQ >= 0) {
+        currentQueueIndexRef.current = idxInQ;
+      }
+      lastTrackDispatchAtRef.current = Date.now();
+      startLockedTrackPlayback(
         lastFromHistory,
-        queue,
         lastFromHistory.preferredEffect,
-        queueIsCustomPlaylistRef.current
+        250,
+        {
+          transitionMode: 'manual',
+          direction: -1,
+        }
       );
       return;
     }
-    if (!currentTrack) {
-      void handlePlayTrack(
-        queue[0],
-        queue,
-        queue[0].preferredEffect,
-        queueIsCustomPlaylistRef.current
-      );
-      return;
+
+    if (step) {
+      currentQueueIndexRef.current = step.prevIndex;
+      lastTrackDispatchAtRef.current = Date.now();
+      startLockedTrackPlayback(step.prevTrack, step.prevTrack.preferredEffect, 250, {
+        transitionMode: 'manual',
+        direction: -1,
+      });
     }
-    const idx = queue.findIndex((t) => t.id === currentTrack.id);
-    const prevIdx = idx >= 0 ? (idx - 1 + queue.length) % queue.length : 0;
-    const prevTrack = queue[prevIdx];
-    void handlePlayTrack(
-      prevTrack,
-      queue,
-      prevTrack.preferredEffect,
-      queueIsCustomPlaylistRef.current
-    );
-  }, [currentTrack, engineState.currentTime, handlePlayTrack, queue]);
+  }, [startLockedTrackPlayback]);
 
   useEffect(() => {
     soundclubEngine.setOnEnded(() => handleNextTrack(true));
@@ -905,7 +1134,7 @@ export default function App() {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
+            transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
             className="pointer-events-none fixed inset-x-0 top-0 h-[380px] will-change-transform"
             style={{
               background: currentTrack
@@ -958,7 +1187,8 @@ export default function App() {
                     selectedMood={selectedMood}
                     onSelectMood={setSelectedMood}
                     tracks={homeTracks}
-                    viralHighlightTracks={viralHighlightTracks}
+                    youtubeTrendingTracks={youtubeTrendingTracks}
+                    crossPlatformHitTracks={crossPlatformHitTracks}
                     personalizedTracks={personalizedTracks}
                     personalizedSubtitle={personalizedSubtitle}
                     isPersonalizedLoading={isPersonalizedLoading}
@@ -997,6 +1227,7 @@ export default function App() {
                     onSearchSubmit={(q) => void handleSearchSubmit(q)}
                     onClearSearch={handleClearSearch}
                     results={searchResults}
+                    viralTracks={youtubeTrendingTracks}
                     isSearching={isSearching}
                     hasSearched={hasSearched}
                     history={searchHistory}
@@ -1107,6 +1338,7 @@ export default function App() {
           {fullPlayerOpen && currentTrack && (
             <FullPlayer
               track={currentTrack}
+              transitionDirection={trackTransitionDir}
               isPlaying={engineState.isPlaying}
               isLoading={engineState.isLoading}
               currentTime={engineState.currentTime}

@@ -19,7 +19,6 @@ const GENERIC_ARTISTS = new Set([
   'unknown artist',
   'youtube music',
   'various artists',
-  'audius artist',
   '',
 ]);
 

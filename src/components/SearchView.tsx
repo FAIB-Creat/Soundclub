@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { SEARCH_GENRE_CARDS, STARTER_TRACKS_BY_MOOD, type GenreCardItem } from '../data/starterTracks';
+import { SEARCH_GENRE_CARDS, type GenreCardItem } from '../data/starterTracks';
 import type { Track } from '../types/music';
 import { formatDuration } from '../utils/musicHelpers';
 import { TrackArtwork } from './TrackArtwork';
@@ -22,6 +22,7 @@ interface SearchViewProps {
   onSearchSubmit: (q: string) => void;
   onClearSearch: () => void;
   results: Track[];
+  viralTracks?: Track[];
   isSearching: boolean;
   hasSearched: boolean;
   history: string[];
@@ -44,6 +45,7 @@ export function SearchView({
   onSearchSubmit,
   onClearSearch,
   results,
+  viralTracks: incomingViralTracks = [],
   isSearching,
   hasSearched,
   history,
@@ -62,7 +64,7 @@ export function SearchView({
   const [focused, setFocused] = useState(false);
   const [activeGenreTitle, setActiveGenreTitle] = useState<string | null>(null);
 
-  const viralTracks = STARTER_TRACKS_BY_MOOD['Viral TikTok'].slice(0, 6);
+  const viralTracks = incomingViralTracks.slice(0, 6);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -170,7 +172,7 @@ export function SearchView({
             </p>
           </div>
           <div className="divide-y divide-white/6 bg-[#121216] rounded-2xl border border-white/6 overflow-hidden">
-            {results.map((track) => {
+            {results.map((track, idx) => {
               const isCurrent = currentTrack?.id === track.id;
               const isLiked = likedTrackIds.has(track.id);
               return (
@@ -210,6 +212,11 @@ export function SearchView({
                         <p className="text-sm font-medium text-[#F4F4F5] truncate">
                           {track.title}
                         </p>
+                        {idx === 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-medium tracking-wide bg-white/[0.08] text-[#E4E4E7] border border-white/15 shrink-0">
+                            Terpopuler
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-[#A1A1AA] truncate mt-0.5 tabular-nums">
                         {track.artist} · {formatDuration(track.duration)}
@@ -344,85 +351,87 @@ export function SearchView({
           </section>
 
           {/* Sedang Viral di TikTok */}
-          <section className="space-y-3" aria-label="Sedang Viral di TikTok">
-            <div className="flex items-center gap-2.5">
-              <ViralEmblem size={17} />
-              <h2 className="text-base font-bold text-[#F4F4F5] tracking-tight">
-                Sedang Viral di TikTok
-              </h2>
-            </div>
+          {viralTracks.length > 0 && (
+            <section className="space-y-3" aria-label="Sedang Viral di TikTok">
+              <div className="flex items-center gap-2.5">
+                <ViralEmblem size={17} />
+                <h2 className="text-base font-bold text-[#F4F4F5] tracking-tight">
+                  Sedang Viral di TikTok
+                </h2>
+              </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {viralTracks.map((track) => {
-                const isCurrent = currentTrack?.id === track.id;
-                return (
-                  <div
-                    key={track.id}
-                    className={`flex items-center gap-3 p-2.5 rounded-2xl border transition-colors ${
-                      isCurrent
-                        ? 'bg-white/[0.08] border-white/20'
-                        : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        isCurrent ? onOpenFullPlayer() : onPlayTrack(track, viralTracks)
-                      }
-                      className="flex items-center gap-3 flex-1 min-w-0 text-left"
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {viralTracks.map((track) => {
+                  const isCurrent = currentTrack?.id === track.id;
+                  return (
+                    <div
+                      key={track.id}
+                      className={`flex items-center gap-3 p-2.5 rounded-2xl border transition-colors ${
+                        isCurrent
+                          ? 'bg-white/[0.08] border-white/20'
+                          : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                      }`}
                     >
-                      <TrackArtwork
-                        src={track.artworkUrl}
-                        alt={track.title}
-                        className="w-13 h-13 rounded-xl shrink-0"
-                        iconSize={20}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {isCurrent && (
-                            <span
-                              className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                              aria-hidden="true"
-                            />
-                          )}
-                          <p className="text-sm font-semibold text-[#F4F4F5] truncate">
-                            {track.title}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isCurrent ? onOpenFullPlayer() : onPlayTrack(track, viralTracks)
+                        }
+                        className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                      >
+                        <TrackArtwork
+                          src={track.artworkUrl}
+                          alt={track.title}
+                          className="w-13 h-13 rounded-xl shrink-0"
+                          iconSize={20}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isCurrent && (
+                              <span
+                                className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <p className="text-sm font-semibold text-[#F4F4F5] truncate">
+                              {track.title}
+                            </p>
+                          </div>
+                          <p className="text-xs text-[#A1A1AA] truncate mt-0.5">
+                            {track.artist}
                           </p>
                         </div>
-                        <p className="text-xs text-[#A1A1AA] truncate mt-0.5">
-                          {track.artist}
-                        </p>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        isCurrent ? onTogglePlay() : onPlayTrack(track, viralTracks)
-                      }
-                      aria-label={
-                        isCurrent && isPlaying
-                          ? `Jeda ${track.title}`
-                          : `Putar cepat ${track.title}`
-                      }
-                      className="w-10 h-10 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shrink-0 hover:bg-white active:scale-95 transition-all shadow-sm"
-                    >
-                      {isCurrent && isLoading ? (
-                        <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
-                          <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '0ms' }} />
-                          <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '150ms' }} />
-                          <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '300ms' }} />
-                        </span>
-                      ) : isCurrent && isPlaying ? (
-                        <Pause size={15} />
-                      ) : (
-                        <Play size={15} className="ml-0.5" />
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isCurrent ? onTogglePlay() : onPlayTrack(track, viralTracks)
+                        }
+                        aria-label={
+                          isCurrent && isPlaying
+                            ? `Jeda ${track.title}`
+                            : `Putar cepat ${track.title}`
+                        }
+                        className="w-10 h-10 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shrink-0 hover:bg-white active:scale-95 transition-all shadow-sm"
+                      >
+                        {isCurrent && isLoading ? (
+                          <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
+                            <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '0ms' }} />
+                            <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '150ms' }} />
+                            <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '300ms' }} />
+                          </span>
+                        ) : isCurrent && isPlaying ? (
+                          <Pause size={15} />
+                        ) : (
+                          <Play size={15} className="ml-0.5" />
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
       )}
     </div>

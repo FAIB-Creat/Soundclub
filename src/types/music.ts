@@ -2,7 +2,7 @@ export type SoundEffectMode = 'original' | 'sped_up' | 'slowed_reverb' | 'bass_b
 
 export type MoodCategory = 'Viral TikTok' | 'Senang' | 'Bersantai' | 'Jedag-Jedug';
 
-export type TrackSource = 'curated' | 'itunes' | 'audius' | 'piped' | 'local';
+export type TrackSource = 'curated' | 'itunes' | 'piped' | 'local';
 
 export interface Track {
   id: string;
@@ -21,6 +21,7 @@ export interface Track {
   searchQuery?: string;
   pipedVideoId?: string;
   candidateVideoIds?: string[];
+  listeners?: number;
 }
 
 export interface PlaylistTrackItem {

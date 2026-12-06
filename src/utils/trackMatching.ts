@@ -51,7 +51,6 @@ const GENERIC_ARTIST_NAMES = new Set([
   'unknown artist',
   'youtube music',
   'various artists',
-  'audius artist',
   '',
 ]);
 
@@ -170,7 +169,7 @@ export function scoreStrictTrackMatch(
   }
 
   // 3. Strict Artist Validation: at least one expected artist group must match
-  // either in candidate artist or in candidate title (common on YouTube/Audius uploads).
+  // either in candidate artist or in candidate title (common on YouTube uploads).
   const artistGroups = extractArtistGroups(expectedArtist);
   const candArtistTokens = tokenizeWords(candArtist);
   const candArtistSet = new Set(candArtistTokens);
@@ -241,6 +240,72 @@ export function isStrictTrackMatch(
   return scoreStrictTrackMatch(expectedTitle, expectedArtist, candTitle, candArtist) >= 0;
 }
 
+export function isExcludedNonStudioStreamCandidate(
+  expectedTitle: string,
+  expectedArtist: string,
+  candTitle: string,
+  candUploader: string
+): boolean {
+  const expectedCombined = `${expectedTitle} ${expectedArtist}`.toLowerCase();
+  const candLower = candTitle.toLowerCase();
+  const uploaderLower = candUploader.toLowerCase();
+  const candCombined = `${candLower} ${uploaderLower}`;
+
+  const requestedVideo =
+    /\b(music video|official video|official music video|video klip|mv|short film|teaser)\b/i.test(
+      expectedCombined
+    ) || /\bm\s*\/\s*v\b/i.test(expectedCombined);
+  const requestedLive = /\blive\b/i.test(expectedCombined);
+  const requestedRemix = /\b(remix|dj|rmx)\b/i.test(expectedCombined);
+  const requestedCover = /\bcover\b/i.test(expectedCombined);
+
+  if (
+    !requestedVideo &&
+    (candLower.includes('official music video') ||
+      candLower.includes('music video') ||
+      candLower.includes('official video') ||
+      candLower.includes('video klip') ||
+      candLower.includes('short film') ||
+      /\bmv\b/i.test(candTitle) ||
+      /\bm\s*\/\s*v\b/i.test(candTitle) ||
+      /\bteaser\b/i.test(candCombined))
+  ) {
+    return true;
+  }
+  if (!requestedLive && /\blive\b/i.test(candCombined)) {
+    return true;
+  }
+  if (!requestedRemix && /\b(remix|rmx)\b/i.test(candCombined)) {
+    return true;
+  }
+  if (!requestedCover && /\bcover\b/i.test(candCombined)) {
+    return true;
+  }
+
+  return false;
+}
+
+export function buildStudioStreamSearchQueries(
+  title: string,
+  artist: string
+): string[] {
+  const cleanTitle = stripParentheticals(title) || title.trim();
+  const primaryArtist = artist
+    .split(/,|&|\/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b/i)[0]
+    .trim();
+
+  const queries: string[] = [];
+  if (primaryArtist && cleanTitle) {
+    queries.push(`${primaryArtist} - ${cleanTitle} Topic`);
+    queries.push(`${cleanTitle} ${primaryArtist} Official Audio`);
+    queries.push(`${cleanTitle} ${primaryArtist}`);
+  } else if (cleanTitle) {
+    queries.push(`${cleanTitle} Official Audio`);
+    queries.push(cleanTitle);
+  }
+  return Array.from(new Set(queries.map((q) => q.trim()).filter(Boolean)));
+}
+
 export function scoreAudioSourceAffinity(
   candTitle: string,
   candUploader: string,
@@ -249,20 +314,28 @@ export function scoreAudioSourceAffinity(
   const lowerTitle = candTitle.toLowerCase();
   const lowerUploader = candUploader.toLowerCase();
   const expectedRequestedVideo =
-    /\b(music video|official video|video klip|mv)\b/i.test(expectedTitle);
+    /\b(music video|official video|official music video|video klip|mv|short film|teaser)\b/i.test(
+      expectedTitle
+    ) || /\bm\s*\/\s*v\b/i.test(expectedTitle);
 
   let delta = 0;
 
-  if (
-    lowerUploader.includes('topic') ||
-    lowerTitle.includes('official audio') ||
+  if (/\s*-\s*topic\b/i.test(lowerUploader) || lowerUploader.endsWith('- topic')) {
+    delta += 65;
+  } else if (lowerUploader.includes('topic')) {
+    delta += 50;
+  }
+
+  if (lowerTitle.includes('official audio')) {
+    delta += 52;
+  } else if (
     lowerTitle.includes('official lyric') ||
     lowerTitle.includes('lyric video') ||
     lowerTitle.includes('lyrics') ||
     lowerTitle.includes('lirik') ||
     /\(audio\)|\[audio\]/i.test(candTitle)
   ) {
-    delta += 18;
+    delta += 22;
   }
 
   if (
@@ -271,10 +344,85 @@ export function scoreAudioSourceAffinity(
       lowerTitle.includes('music video') ||
       lowerTitle.includes('official video') ||
       lowerTitle.includes('video klip') ||
-      /\bmv\b/i.test(candTitle))
+      lowerTitle.includes('short film') ||
+      /\bmv\b/i.test(candTitle) ||
+      /\bm\s*\/\s*v\b/i.test(candTitle) ||
+      /\bteaser\b/i.test(lowerTitle))
   ) {
-    delta -= 16;
+    delta -= 120;
   }
 
   return delta;
 }
+
+export interface StudioCandidateInput {
+  vid: string;
+  title: string;
+  uploader: string;
+  rawDuration: number;
+}
+
+export interface RankedStudioCandidate {
+  videoId: string;
+  duration: number;
+  score: number;
+}
+
+export function selectStudioAudioCandidates(
+  rawItems: StudioCandidateInput[],
+  expectedTitle: string,
+  expectedArtist: string,
+  expectedDuration = 0
+): RankedStudioCandidate[] {
+  const studioPool: RankedStudioCandidate[] = [];
+
+  for (const item of rawItems) {
+    if (!item.vid || !item.title) continue;
+    if (item.rawDuration > 0 && item.rawDuration < 50) continue;
+
+    const baseScore = scoreStrictTrackMatch(
+      expectedTitle,
+      expectedArtist,
+      item.title,
+      item.uploader
+    );
+    if (baseScore < 0) continue;
+
+    if (
+      isExcludedNonStudioStreamCandidate(
+        expectedTitle,
+        expectedArtist,
+        item.title,
+        item.uploader
+      )
+    ) {
+      continue;
+    }
+
+    // Strict Studio Duration Matching: reject candidates whose duration differs > 3s from studio metadata
+    let durationBonus = 0;
+    if (expectedDuration > 20 && item.rawDuration > 0) {
+      const diff = Math.abs(item.rawDuration - expectedDuration);
+      if (diff > 3) {
+        continue;
+      }
+      durationBonus = diff <= 1 ? 45 : 35;
+    }
+
+    const affinity = scoreAudioSourceAffinity(
+      item.title,
+      item.uploader,
+      expectedTitle
+    );
+
+    studioPool.push({
+      videoId: item.vid,
+      duration: item.rawDuration >= 50 ? Math.round(item.rawDuration) : 0,
+      score: baseScore + affinity + durationBonus,
+    });
+  }
+
+  return studioPool.sort((a, b) => b.score - a.score);
+}
+
+

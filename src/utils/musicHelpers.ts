@@ -65,38 +65,13 @@ export function normalizeItunesTrack(item: Record<string, unknown>): Track | nul
   };
 }
 
-export function normalizeAudiusTrack(
-  item: Record<string, unknown>,
-  host: string
-): Track | null {
-  const id = typeof item.id === 'string' ? item.id : String(item.id || '');
-  const title = typeof item.title === 'string' ? item.title.trim() : '';
-  const userObj = (item.user && typeof item.user === 'object' ? item.user : {}) as Record<string, unknown>;
-  const artist = typeof userObj.name === 'string' ? userObj.name.trim() : 'Audius Artist';
-  const artworkObj = (item.artwork && typeof item.artwork === 'object' ? item.artwork : {}) as Record<string, unknown>;
-  const artworkUrl =
-    (typeof artworkObj['480x480'] === 'string' && artworkObj['480x480']) ||
-    (typeof artworkObj['150x150'] === 'string' && artworkObj['150x150']) ||
-    '';
-
-  if (!id || !title) return null;
-
-  const cleanHost = host.replace(/\/+$/, '');
-  return {
-    id: `audius_${id}`,
-    title,
-    artist,
-    artworkUrl,
-    streamUrl: `${cleanHost}/v1/tracks/${encodeURIComponent(id)}/stream?app_name=Soundclub`,
-    source: 'audius',
-    duration: typeof item.duration === 'number' ? Math.round(item.duration) : 180,
-  };
-}
-
 export function normalizePipedTrack(item: Record<string, unknown>): Track | null {
   const rawUrl = typeof item.url === 'string' ? item.url : '';
   const title = typeof item.title === 'string' ? item.title.trim() : '';
-  const artist = typeof item.uploaderName === 'string' ? item.uploaderName.trim() : 'YouTube Music';
+  const artist =
+    typeof item.uploaderName === 'string' && item.uploaderName.trim()
+      ? item.uploaderName.trim()
+      : 'Artis Tidak Diketahui';
   const rawThumbnail = typeof item.thumbnail === 'string' ? item.thumbnail : '';
 
   const match = rawUrl.match(/[?&]v=([^&]+)/) || rawUrl.match(/\/watch\/([^/?]+)/);

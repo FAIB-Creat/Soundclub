@@ -1,4 +1,4 @@
-import { SlidersHorizontal, User, Play, Pause, Headphones, Loader2, Disc3, Compass } from 'lucide-react';
+import { SlidersHorizontal, User, Play, Pause, Headphones, Loader2, Disc3, Compass, Globe2 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { MOOD_CATEGORIES } from '../data/starterTracks';
 import { HOME_ERA_OPTIONS, type HomeEraId } from '../services/musicCatalog';
@@ -16,7 +16,8 @@ interface HomeViewProps {
   selectedMood: MoodCategory;
   onSelectMood: (mood: MoodCategory) => void;
   tracks: Track[];
-  viralHighlightTracks: Track[];
+  youtubeTrendingTracks: Track[];
+  crossPlatformHitTracks: Track[];
   personalizedTracks: Track[];
   personalizedSubtitle: string;
   isPersonalizedLoading?: boolean;
@@ -42,7 +43,8 @@ export function HomeView({
   selectedMood,
   onSelectMood,
   tracks,
-  viralHighlightTracks,
+  youtubeTrendingTracks,
+  crossPlatformHitTracks,
   personalizedTracks,
   personalizedSubtitle,
   isPersonalizedLoading = false,
@@ -146,16 +148,32 @@ export function HomeView({
 
       {/* Main Content: Mobile 3x3 Speed Dial Grid, Desktop balanced 2-column layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        <section className="lg:col-span-7" aria-label="Pilihan Cepat 3x3">
+        <section className="lg:col-span-7 space-y-3" aria-label="Grid Utama 9 Kotak Cepat">
+          <div className="flex items-baseline justify-between gap-3">
+            <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
+              {selectedMood === 'Viral TikTok' ? 'Viral TikTok Hari Ini' : `Pilihan ${selectedMood}`}
+            </h2>
+            <span className="text-xs text-[#A1A1AA] whitespace-nowrap shrink-0">
+              {selectedMood === 'Viral TikTok'
+                ? 'Pilihan Teratas · Diperbarui Otomatis'
+                : '9 Kotak Cepat'}
+            </span>
+          </div>
+
           {isHomeLoading ? (
             <div className="aspect-square w-full max-w-sm mx-auto flex flex-col items-center justify-center bg-[#121216] border border-white/8 rounded-3xl space-y-3 p-6 text-center">
               <Loader2 size={32} className="animate-spin text-[#F4F4F5]" />
-              <p className="text-sm font-medium text-[#F4F4F5]">Memuat live chart viral terbaru...</p>
-              <p className="text-xs text-[#A1A1AA]">Mengambil tangga lagu populer &amp; viral Indonesia</p>
+              <p className="text-sm font-medium text-[#F4F4F5]">Memuat lagu pilihan Soundclub...</p>
+              <p className="text-xs text-[#A1A1AA]">Menyiapkan lagu terpopuler yang paling banyak diputar</p>
+            </div>
+          ) : speedDialTracks.length === 0 ? (
+            <div className="w-full rounded-3xl bg-[#121216] border border-white/8 p-6 text-center space-y-1.5">
+              <p className="text-sm font-medium text-[#F4F4F5]">Chart sedang diperbarui</p>
+              <p className="text-xs text-[#A1A1AA]">Coba muat ulang atau cari lagu langsung di tab Cari.</p>
             </div>
           ) : (
             <div className="grid grid-cols-3 gap-3 sm:gap-4" data-testid="speed-dial-grid">
-              {speedDialTracks.map((track) => {
+              {speedDialTracks.map((track, idx) => {
                 const isCurrent = currentTrack?.id === track.id;
                 return (
                   <div key={track.id} className="group min-w-0 w-full relative">
@@ -198,12 +216,9 @@ export function HomeView({
                         />
                       </div>
                       <div className="mt-2 flex items-center gap-1.5 min-w-0">
-                        {isCurrent && (
-                          <span
-                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                            aria-hidden="true"
-                          />
-                        )}
+                        <span className="text-[11px] font-mono tabular-nums text-[#71717A] shrink-0">
+                          {idx + 1}.
+                        </span>
                         <p
                           className={`text-xs sm:text-sm font-medium truncate leading-snug ${
                             isCurrent ? 'text-[#F4F4F5]' : 'text-[#E4E4E7]'
@@ -300,8 +315,8 @@ export function HomeView({
         </aside>
       </div>
 
-      {/* Section 1: Sedang Viral di TikTok (with Custom Glowing Gradient Emblem) */}
-      {viralHighlightTracks.length > 0 && (
+      {/* Section 1: Sedang Viral di TikTok */}
+      {youtubeTrendingTracks.length > 0 && (
         <section className="space-y-3.5" aria-label="Sedang Viral di TikTok">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -311,19 +326,19 @@ export function HomeView({
                   Sedang Viral di TikTok
                 </h2>
                 <p className="text-xs text-[#A1A1AA] truncate">
-                  Chart terkini &amp; sound paling ramai minggu ini
+                  Lagu paling viral di TikTok Indonesia &amp; Global saat ini
                 </p>
               </div>
             </div>
           </div>
 
           <div className="flex items-stretch gap-3 overflow-x-auto no-scrollbar pb-1 snap-x">
-            {viralHighlightTracks.slice(0, 10).map((track, idx) => {
+            {youtubeTrendingTracks.slice(0, 12).map((track, idx) => {
               const isCurrent = currentTrack?.id === track.id;
               return (
                 <div
-                  key={`viral_${track.id}`}
-                  className={`snap-start w-[238px] sm:w-[258px] shrink-0 rounded-2xl border p-2.5 flex items-center gap-3 transition-colors ${
+                  key={`yt_trending_${track.id}`}
+                  className={`snap-start w-[248px] sm:w-[268px] shrink-0 rounded-2xl border p-2.5 flex items-center gap-3 transition-colors ${
                     isCurrent
                       ? 'bg-white/[0.08] border-white/25'
                       : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
@@ -331,50 +346,37 @@ export function HomeView({
                 >
                   <button
                     type="button"
-                    onClick={() => handleCardMainTap(track, viralHighlightTracks)}
-                    className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                    onClick={() => handleCardMainTap(track, youtubeTrendingTracks)}
+                    className="flex items-center gap-3 flex-1 min-w-0 text-left min-h-[44px]"
                     aria-label={
                       isCurrent
                         ? `Buka pemutar penuh ${track.title}`
                         : `Putar ${track.title}`
                     }
                   >
-                    <div className="relative shrink-0">
-                      <TrackArtwork
-                        src={track.artworkUrl}
-                        alt={track.title}
-                        className="w-13 h-13 rounded-xl"
-                        iconSize={18}
-                      />
-                      <span className="absolute -top-1.5 -left-1.5 px-1.5 py-0.5 rounded-md bg-zinc-950/90 border border-white/15 text-[10px] font-mono tabular-nums text-[#F4F4F5]">
-                        #{idx + 1}
-                      </span>
-                    </div>
+                    <TrackArtwork
+                      src={track.artworkUrl}
+                      alt={track.title}
+                      className="w-13 h-13 rounded-xl shrink-0"
+                      iconSize={18}
+                    />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {isCurrent && (
-                          <span
-                            className="w-2 h-2 rounded-full bg-rose-500 shrink-0 shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                            aria-hidden="true"
-                          />
-                        )}
-                        <p className="text-sm font-semibold text-[#F4F4F5] truncate">
-                          {track.title}
-                        </p>
-                      </div>
-                      <p className="text-xs text-[#A1A1AA] truncate mt-0.5">
-                        {track.artist}
+                      <p className="text-sm font-semibold text-[#F4F4F5] truncate">
+                        {track.title}
+                      </p>
+                      <p className="text-xs text-[#A1A1AA] truncate mt-0.5 tabular-nums">
+                        #{idx + 1} · {track.artist} · {formatDuration(track.duration)}
                       </p>
                     </div>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => handleRightPlayButtonTap(track, viralHighlightTracks)}
+                    onClick={() => handleRightPlayButtonTap(track, youtubeTrendingTracks)}
                     aria-label={
                       isCurrent && isPlaying ? `Jeda ${track.title}` : `Putar ${track.title}`
                     }
-                    className="w-9 h-9 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shrink-0 hover:bg-white active:scale-95 transition-transform"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shrink-0 hover:bg-white active:scale-95 transition-transform"
                   >
                     {isCurrent && isLoading ? (
                       <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
@@ -383,9 +385,97 @@ export function HomeView({
                         <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '300ms' }} />
                       </span>
                     ) : isCurrent && isPlaying ? (
-                      <Pause size={14} />
+                      <Pause size={15} />
                     ) : (
-                      <Play size={14} className="ml-0.5" />
+                      <Play size={15} className="ml-0.5" />
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Section 2: Soundclub Top Hits */}
+      {crossPlatformHitTracks.length > 0 && (
+        <section className="space-y-3.5" aria-label="Soundclub Top Hits">
+          <div className="flex items-center gap-2.5">
+            <span
+              className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-white/[0.06] border border-white/10 text-white shrink-0"
+              aria-hidden="true"
+            >
+              <Globe2 size={16} />
+            </span>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-bold text-[#F4F4F5] tracking-tight truncate">
+                Soundclub Top Hits
+              </h2>
+              <p className="text-xs text-[#A1A1AA] truncate">
+                Lagu terpopuler yang paling banyak diputar saat ini
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {crossPlatformHitTracks.slice(0, 10).map((track, idx) => {
+              const isCurrent = currentTrack?.id === track.id;
+              return (
+                <div
+                  key={`cross_hit_${track.id}`}
+                  className={`flex items-center gap-3 p-2.5 rounded-2xl border transition-colors ${
+                    isCurrent
+                      ? 'bg-white/[0.08] border-white/25'
+                      : 'bg-[#121216] border-white/8 hover:bg-[#17171D]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleCardMainTap(track, crossPlatformHitTracks)}
+                    className="flex items-center gap-3 flex-1 min-w-0 text-left min-h-[44px]"
+                    aria-label={
+                      isCurrent
+                        ? `Buka pemutar penuh ${track.title}`
+                        : `Putar ${track.title}`
+                    }
+                  >
+                    <span className="w-5 text-xs font-mono tabular-nums text-[#71717A] text-center shrink-0">
+                      {idx + 1}
+                    </span>
+                    <TrackArtwork
+                      src={track.artworkUrl}
+                      alt={track.title}
+                      className="w-12 h-12 rounded-xl shrink-0"
+                      iconSize={18}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-[#F4F4F5] truncate">
+                        {track.title}
+                      </p>
+                      <p className="text-xs text-[#A1A1AA] truncate mt-0.5 tabular-nums">
+                        {track.artist} · {formatDuration(track.duration)}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRightPlayButtonTap(track, crossPlatformHitTracks)}
+                    aria-label={
+                      isCurrent && isPlaying ? `Jeda ${track.title}` : `Putar ${track.title}`
+                    }
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center shrink-0 hover:bg-white active:scale-95 transition-transform"
+                  >
+                    {isCurrent && isLoading ? (
+                      <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '0ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '150ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-[#0A0A0C] micro-wave-dot" style={{ animationDelay: '300ms' }} />
+                      </span>
+                    ) : isCurrent && isPlaying ? (
+                      <Pause size={15} />
+                    ) : (
+                      <Play size={15} className="ml-0.5" />
                     )}
                   </button>
                 </div>

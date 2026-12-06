@@ -16,7 +16,7 @@ export const CHANGELOG: ChangelogEntry[] = [
       "Tampilan monokrom Obsidian Matte dengan Dynamic Island interaktif.",
       "Mesin audio Web Audio API anti-crash dengan efek Original (Auto-Mastering), Sped Up (1.18x), dan Slowed + Reverb (0.85x).",
       "Deteksi headset/TWS otomatis untuk mengaktifkan 8D Spatial Audio.",
-      "Katalog lagu Indonesia & global dari iTunes, Audius, Piped, serta impor audio lokal MP3/WAV/M4A.",
+      "Katalog lagu Indonesia & global terkurasi Soundclub, serta impor audio lokal MP3/WAV/M4A.",
       "Playlist lokal otomatis tersimpan dengan efek suara pilihan per lagu & cadangan opsional Google."
     ]
   }

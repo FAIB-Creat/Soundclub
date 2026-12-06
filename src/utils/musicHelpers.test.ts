@@ -11,7 +11,6 @@ import {
   getEffectLabel,
   getPlaybackRateForEffect,
   isHeadsetDeviceLabel,
-  normalizeAudiusTrack,
   normalizeItunesTrack,
   normalizePipedTrack,
   parseDurationLabel,
@@ -57,24 +56,7 @@ test('normalizeItunesTrack produces HD artwork and full duration metadata withou
   assert.equal(track.duration, 242);
 });
 
-test('normalizeAudiusTrack and normalizePipedTrack normalize payloads', () => {
-  const audius = normalizeAudiusTrack(
-    {
-      id: 'abc99',
-      title: 'Midnight Bass Remix',
-      user: { name: 'DJ Jakarta' },
-      artwork: { '480x480': 'https://node.audius.co/art.jpg' },
-      duration: 195,
-    },
-    'https://discoveryprovider.audius.co/'
-  );
-  assert.ok(audius);
-  assert.equal(audius.id, 'audius_abc99');
-  assert.equal(
-    audius.streamUrl,
-    'https://discoveryprovider.audius.co/v1/tracks/abc99/stream?app_name=Soundclub'
-  );
-
+test('normalizePipedTrack normalizes video payloads cleanly', () => {
   const piped = normalizePipedTrack({
     url: '/watch?v=dQw4w9WgXcQ',
     title: 'Viral Indo Mix',
@@ -105,7 +87,7 @@ test('deduplicateTracks removes case-insensitive duplicates', () => {
       artist: 'Mahalini',
       artworkUrl: '',
       streamUrl: 'b',
-      source: 'audius',
+      source: 'piped',
       duration: 180,
     },
   ]);

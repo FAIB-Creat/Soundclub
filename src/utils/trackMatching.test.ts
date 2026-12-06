@@ -66,7 +66,7 @@ test('rejects unrelated fallback songs with partial title overlap or wrong artis
   );
 });
 
-test('accepts authentic original song matches across iTunes, Piped, and Audius', () => {
+test('accepts authentic original song matches across iTunes and Piped', () => {
   assert.equal(
     isStrictTrackMatch(
       'Garam & Madu',
