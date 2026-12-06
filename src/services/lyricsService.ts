@@ -120,6 +120,83 @@ function extractPrimaryArtist(artist: string): string {
     .trim();
 }
 
+export const MANDARIN_CJK_RE = /[\u4e00-\u9fff]/;
+export const ANY_CJK_METADATA_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
+export function hasCjkMetadata(title?: string, artist?: string): boolean {
+  const combined = `${title || ''} ${artist || ''}`.trim();
+  return combined.length > 0 && ANY_CJK_METADATA_RE.test(combined);
+}
+
+export function containsMandarinChars(text: string): boolean {
+  return Boolean(text) && MANDARIN_CJK_RE.test(text);
+}
+
+export function filterMandarinLyricLines(
+  lines: SyncedLyricLine[],
+  title?: string,
+  artist?: string
+): SyncedLyricLine[] {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  if (hasCjkMetadata(title, artist)) return lines;
+  return lines.filter((line) => {
+    if (MANDARIN_CJK_RE.test(line.text)) return false;
+    if (line.words && line.words.some((w) => MANDARIN_CJK_RE.test(w.text))) return false;
+    return true;
+  });
+}
+
+export function filterMandarinPlainLyrics(
+  plainLyrics: string,
+  title?: string,
+  artist?: string
+): string {
+  if (!plainLyrics) return '';
+  if (hasCjkMetadata(title, artist)) return plainLyrics.trim();
+  return plainLyrics
+    .split(/\r?\n/)
+    .filter((line) => !MANDARIN_CJK_RE.test(line))
+    .join('\n')
+    .trim();
+}
+
+export function sanitizeLyricsResultForLanguage(
+  result: LyricsResult,
+  title?: string,
+  artist?: string
+): LyricsResult {
+  const effectiveTitle = title ?? result.trackName;
+  const effectiveArtist = artist ?? result.artistName;
+  if (hasCjkMetadata(effectiveTitle, effectiveArtist)) {
+    return result;
+  }
+
+  const rawLines = Array.isArray(result.syncedLines) ? result.syncedLines : [];
+  const filteredLines = filterMandarinLyricLines(rawLines, effectiveTitle, effectiveArtist);
+  const filteredPlain = filterMandarinPlainLyrics(
+    result.plainLyrics || '',
+    effectiveTitle,
+    effectiveArtist
+  );
+  const removedAnyLines = filteredLines.length !== rawLines.length;
+
+  let nextWordTimeline = result.wordTimeline;
+  if (removedAnyLines || (nextWordTimeline && nextWordTimeline.some((w) => MANDARIN_CJK_RE.test(w.word)))) {
+    const rebuilt = buildServerWordTimeline(filteredLines, result.matchedDuration);
+    nextWordTimeline = rebuilt.wordTimeline;
+  }
+
+  return {
+    ...result,
+    syncedLines: filteredLines,
+    plainLyrics: filteredPlain,
+    ...(nextWordTimeline ? { wordTimeline: nextWordTimeline } : {}),
+    ...(filteredLines.length === 0 && !filteredPlain && !result.instrumental
+      ? { wordLevelSource: 'none' as LyricsWordSource }
+      : {}),
+  };
+}
+
 export function getLyricsCacheKey(title: string, artist: string): string {
   const cleanTitle = stripBracketsAndFeat(title) || title.trim();
   const cleanArtist = extractPrimaryArtist(artist) || artist.trim();
@@ -127,7 +204,8 @@ export function getLyricsCacheKey(title: string, artist: string): string {
 }
 
 export function getCachedLyrics(title: string, artist: string): LyricsResult | null {
-  return lyricsCache.get(getLyricsCacheKey(title, artist)) || null;
+  const hit = lyricsCache.get(getLyricsCacheKey(title, artist));
+  return hit ? sanitizeLyricsResultForLanguage(hit, title, artist) : null;
 }
 
 export function getCachedTranslation(title: string, artist: string): LyricsTranslationResult | null {
@@ -731,10 +809,23 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
-function toLyricsResult(record: LrclibRecord | null): LyricsResult | null {
+function toLyricsResult(
+  record: LrclibRecord | null,
+  title?: string,
+  artist?: string
+): LyricsResult | null {
   if (!record) return null;
-  const syncedLines = record.syncedLyrics ? parseLrcLyrics(record.syncedLyrics) : [];
-  const plainLyrics = (record.plainLyrics || '').trim();
+  const rawSyncedLines = record.syncedLyrics ? parseLrcLyrics(record.syncedLyrics) : [];
+  const syncedLines = filterMandarinLyricLines(
+    rawSyncedLines,
+    title ?? record.trackName,
+    artist ?? record.artistName
+  );
+  const plainLyrics = filterMandarinPlainLyrics(
+    record.plainLyrics || '',
+    title ?? record.trackName,
+    artist ?? record.artistName
+  );
   if (syncedLines.length === 0 && !plainLyrics && !record.instrumental) {
     return null;
   }
@@ -844,7 +935,7 @@ export async function fetchTrackLyrics(
       !cached.matchedDuration ||
       Math.abs(cached.matchedDuration - (expectedDuration as number)) <= 1.5)
   ) {
-    return cached;
+    return sanitizeLyricsResultForLanguage(cached, title, artist);
   }
 
   // 0. Server-side True Syllable-Level Lock (POST /api/lyrics-sync: KuGou KRC + NetEase YRC + LRCLIB Enhanced LRC)
@@ -875,24 +966,34 @@ export async function fetchTrackLyrics(
           Boolean(serverLyrics.plainLyrics) ||
           Boolean(serverLyrics.instrumental))
       ) {
-        const normalizedServer: LyricsResult = {
-          syncedLines: Array.isArray(serverLyrics.syncedLines) ? serverLyrics.syncedLines : [],
-          plainLyrics: (serverLyrics.plainLyrics || '').trim(),
-          trackName: serverLyrics.trackName || cleanTitle,
-          artistName: serverLyrics.artistName || cleanArtist,
-          instrumental: Boolean(serverLyrics.instrumental),
-          ...(typeof serverLyrics.matchedDuration === 'number' && serverLyrics.matchedDuration > 0
-            ? { matchedDuration: serverLyrics.matchedDuration }
-            : {}),
-          ...(Array.isArray(serverLyrics.wordTimeline)
-            ? { wordTimeline: serverLyrics.wordTimeline }
-            : {}),
-          ...(serverLyrics.wordLevelSource
-            ? { wordLevelSource: serverLyrics.wordLevelSource }
-            : {}),
-        };
-        setBoundedMap(lyricsCache, cacheKey, normalizedServer, MAX_LYRICS_CACHE);
-        return normalizedServer;
+        const normalizedServer = sanitizeLyricsResultForLanguage(
+          {
+            syncedLines: Array.isArray(serverLyrics.syncedLines) ? serverLyrics.syncedLines : [],
+            plainLyrics: (serverLyrics.plainLyrics || '').trim(),
+            trackName: serverLyrics.trackName || cleanTitle,
+            artistName: serverLyrics.artistName || cleanArtist,
+            instrumental: Boolean(serverLyrics.instrumental),
+            ...(typeof serverLyrics.matchedDuration === 'number' && serverLyrics.matchedDuration > 0
+              ? { matchedDuration: serverLyrics.matchedDuration }
+              : {}),
+            ...(Array.isArray(serverLyrics.wordTimeline)
+              ? { wordTimeline: serverLyrics.wordTimeline }
+              : {}),
+            ...(serverLyrics.wordLevelSource
+              ? { wordLevelSource: serverLyrics.wordLevelSource }
+              : {}),
+          },
+          title,
+          artist
+        );
+        if (
+          normalizedServer.syncedLines.length > 0 ||
+          normalizedServer.plainLyrics ||
+          normalizedServer.instrumental
+        ) {
+          setBoundedMap(lyricsCache, cacheKey, normalizedServer, MAX_LYRICS_CACHE);
+          return normalizedServer;
+        }
       }
     } catch {
       if (signal?.aborted) {
@@ -937,22 +1038,26 @@ export async function fetchTrackLyrics(
     cleanArtist,
     expectedDuration
   );
-  const parsedStructured = toLyricsResult(bestStructured);
+  const parsedStructured = toLyricsResult(bestStructured, title, artist);
   if (parsedStructured) {
     const timeline = buildServerWordTimeline(
       parsedStructured.syncedLines,
       parsedStructured.matchedDuration || expectedDuration
     );
-    const enriched: LyricsResult = {
-      ...parsedStructured,
-      syncedLines: timeline.syncedLines,
-      wordTimeline: timeline.wordTimeline,
-      wordLevelSource: timeline.hasEnhancedWords
-        ? 'enhanced_lrc'
-        : timeline.syncedLines.length > 0
-        ? 'line_sync'
-        : 'none',
-    };
+    const enriched = sanitizeLyricsResultForLanguage(
+      {
+        ...parsedStructured,
+        syncedLines: timeline.syncedLines,
+        wordTimeline: timeline.wordTimeline,
+        wordLevelSource: timeline.hasEnhancedWords
+          ? 'enhanced_lrc'
+          : timeline.syncedLines.length > 0
+          ? 'line_sync'
+          : 'none',
+      },
+      title,
+      artist
+    );
     setBoundedMap(lyricsCache, cacheKey, enriched, MAX_LYRICS_CACHE);
     return enriched;
   }
@@ -968,22 +1073,26 @@ export async function fetchTrackLyrics(
       signal
     );
     const best = list ? pickBestSearchMatch(list, cleanTitle, cleanArtist, expectedDuration) : null;
-    const parsed = toLyricsResult(best);
+    const parsed = toLyricsResult(best, title, artist);
     if (parsed) {
       const timeline = buildServerWordTimeline(
         parsed.syncedLines,
         parsed.matchedDuration || expectedDuration
       );
-      const enriched: LyricsResult = {
-        ...parsed,
-        syncedLines: timeline.syncedLines,
-        wordTimeline: timeline.wordTimeline,
-        wordLevelSource: timeline.hasEnhancedWords
-          ? 'enhanced_lrc'
-          : timeline.syncedLines.length > 0
-          ? 'line_sync'
-          : 'none',
-      };
+      const enriched = sanitizeLyricsResultForLanguage(
+        {
+          ...parsed,
+          syncedLines: timeline.syncedLines,
+          wordTimeline: timeline.wordTimeline,
+          wordLevelSource: timeline.hasEnhancedWords
+            ? 'enhanced_lrc'
+            : timeline.syncedLines.length > 0
+            ? 'line_sync'
+            : 'none',
+        },
+        title,
+        artist
+      );
       setBoundedMap(lyricsCache, cacheKey, enriched, MAX_LYRICS_CACHE);
       return enriched;
     }
@@ -1394,9 +1503,9 @@ export function evaluateLyricsTimeline(
     }
   }
 
-  // Never truncate a line before nextLineStartTime - 0.12s using a static duration guess
+  // Never truncate a line before nextLineStartTime - 0.10s using a static duration guess
   const naturalLineEnd = nextLine
-    ? Math.max(activeLine.time + 0.35, nextLine.time - 0.12)
+    ? Math.max(activeLine.time + 0.35, nextLine.time - 0.1)
     : totalDuration && totalDuration > activeLine.time
     ? Math.max(activeLine.time + 3.5, Math.min(totalDuration, activeLine.time + 12))
     : Math.max(activeLine.time + 4.0, lastExactWordEnd);

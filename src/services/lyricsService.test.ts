@@ -1,14 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   buildLineWordTimings,
   buildServerWordTimeline,
   computeExactEnhancedWordProgress,
+  filterMandarinLyricLines,
+  filterMandarinPlainLyrics,
+  hasCjkMetadata,
   parseKrcLyrics,
   parseLrcLyrics,
   parseYrcLyrics,
   pickBestSearchMatch,
   resolveLineWordSchedules,
+  sanitizeLyricsResultForLanguage,
 } from './lyricsService';
 import {
   createInitialAutoSyncAnchorState,
@@ -408,4 +414,86 @@ test('stepKaraokeWordTracker holds final word at 100% with warm sustain glow dur
   });
   assert.equal(releasedRes.isLastWordVocalHold, false);
 });
+
+test('CJK Mandarin guard blocks leaked Chinese lines on non-CJK songs and server NetEase excludes tv=1/tlyric', () => {
+  const mixedLines = parseLrcLyrics(
+    [
+      "[00:05.00]<00:05.00>Iqro' <00:05.50>bacalah",
+      '[00:08.00]<00:08.00>两人向他跪拜',
+      '[00:12.00]<00:12.00>Dengan <00:12.50>nama <00:13.00>Tuhanmu',
+    ].join('\n')
+  );
+
+  // Non-CJK song must drop all Mandarin lines while keeping original lines intact
+  assert.equal(hasCjkMetadata("Iqro'", 'Sabyan'), false);
+  const sanitized = sanitizeLyricsResultForLanguage(
+    {
+      syncedLines: mixedLines,
+      plainLyrics: "Iqro' bacalah\n两人向他跪拜\nDengan nama Tuhanmu",
+      wordTimeline: buildServerWordTimeline(mixedLines).wordTimeline,
+      wordLevelSource: 'enhanced_lrc',
+    },
+    "Iqro'",
+    'Sabyan'
+  );
+  assert.equal(sanitized.syncedLines.length, 2);
+  assert.equal(sanitized.syncedLines.some((l) => /[\u4e00-\u9fff]/.test(l.text)), false);
+  assert.equal(/[\u4e00-\u9fff]/.test(sanitized.plainLyrics), false);
+  assert.equal(sanitized.wordTimeline?.some((w) => /[\u4e00-\u9fff]/.test(w.word)), false);
+
+  // Genuine CJK track keeps its CJK lyrics
+  assert.equal(hasCjkMetadata('青花瓷', '周杰伦'), true);
+  const cjkKept = filterMandarinLyricLines(mixedLines, '青花瓷', '周杰伦');
+  assert.equal(cjkKept.length, 3);
+  assert.ok(filterMandarinPlainLyrics('两人向他跪拜', '青花瓷', '周杰伦').includes('两人向他跪拜'));
+
+  // Server must not request &tv=1 or read tlyric / ytlrc
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  assert.equal(serverSource.includes('&tv=1'), false);
+  assert.equal(serverSource.includes('lyricData?.tlyric'), false);
+  assert.equal(serverSource.includes('lyricData?.ytlrc'), false);
+});
+
+test('stepKaraokeWordTracker never stalls at 50% on final syllable during sustained singing', () => {
+  const parsed = parseLrcLyrics(
+    '[00:10.00]<00:10.00>Kau <00:10.45>yang <00:10.90>terindah <00:11.65>'
+  );
+  const meta = buildLineWordTimings(parsed[0].text, parsed[0].words);
+  const schedules = resolveLineWordSchedules(meta, 10.0, 4.0);
+  const state = createInitialKaraokeTrackerState();
+
+  // Simulate 60fps progression across the whole line while singer is sustaining notes
+  let lastRes = stepKaraokeWordTracker(state, {
+    lineIndex: 0,
+    wordMeta: meta,
+    schedules,
+    calibratedTime: 10.01,
+    dtSec: 0.016,
+    nowMs: 1000,
+    frozen: false,
+    vocal: makeVocal({ isVocalActive: true, energy: 0.3, sustainedIntensity: 0.8 }),
+    nextLineStartTime: 14.5,
+  });
+
+  for (let ms = 16; ms <= 1650; ms += 16) {
+    lastRes = stepKaraokeWordTracker(state, {
+      lineIndex: 0,
+      wordMeta: meta,
+      schedules,
+      calibratedTime: 10.01 + ms / 1000,
+      dtSec: 0.016,
+      nowMs: 1000 + ms,
+      frozen: false,
+      vocal: makeVocal({ isVocalActive: true, energy: 0.32, sustainedIntensity: 0.82 }),
+      nextLineStartTime: 14.5,
+    });
+  }
+
+  // At t = 11.66s (end of last word "terindah"), previous words and final word must reach 100% (never stuck at ~50%)
+  assert.equal(lastRes.wordProgresses[0], 1);
+  assert.equal(lastRes.wordProgresses[1], 1);
+  assert.equal(lastRes.wordProgresses[2], 1);
+  assert.equal(lastRes.isLastWordVocalHold, true);
+});
+
 

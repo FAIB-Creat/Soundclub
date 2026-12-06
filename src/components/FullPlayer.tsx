@@ -881,7 +881,11 @@ export function FullPlayer({
         : 0;
       const rawInterpolated = Math.max(0, anchorRawTime + deltaSec);
       const liveTime =
-        frozen || jumpDelta > 0.16 ? rawInterpolated : Math.max(lastLiveTime, rawInterpolated);
+        frozen || jumpDelta > 0.16
+          ? rawInterpolated
+          : rawInterpolated < lastLiveTime && lastLiveTime - rawInterpolated < 0.045
+          ? lastLiveTime
+          : rawInterpolated;
       lastLiveTime = liveTime;
 
       const audioDur =

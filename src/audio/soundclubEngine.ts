@@ -1686,7 +1686,7 @@ class SoundclubAudioEngine {
       energy >= this.vocalAmbientFloor * 0.95;
 
     const sustainedIntensity =
-      isVocalActive && !isVocalBurst && Math.abs(vocalDelta) < 0.025
+      isVocalActive && !isVocalBurst && Math.abs(vocalDelta) < 0.045
         ? Math.max(0, Math.min(1, (energy - this.vocalAmbientFloor) * 2.4))
         : 0;
 

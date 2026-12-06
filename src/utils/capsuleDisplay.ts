@@ -3,6 +3,7 @@ import type { CapsuleCornerPosition, CapsuleDisplayMode } from '../types/music';
 export const CAPSULE_MODE_STORAGE_KEY = 'sounway_capsule_mode';
 export const CAPSULE_CORNER_STORAGE_KEY = 'sounway_capsule_corner';
 export const CAPSULE_AUTO_SHRINK_MS = 4000;
+export const CAPSULE_EXPANDED_AUTO_COLLAPSE_MS = 5000;
 
 export type SystemCapsulePlatformKind =
   | 'ios_island'
@@ -239,13 +240,15 @@ export function resolveNearestCapsuleCorner(
 export function shouldDismissCapsuleOnSwipe(
   deltaY: number,
   velocityY: number,
-  currentCorner: CapsuleCornerPosition
+  currentCorner: CapsuleCornerPosition | 'top-center' = 'top-center'
 ): boolean {
-  // Upward swipe dismiss: either significant upward drag (-44px+) from top corners,
+  // Upward swipe dismiss: either significant upward drag (-38px+) from top/center-top,
   // or clear upward flick velocity anywhere
-  if (currentCorner.startsWith('top') && deltaY <= -42) return true;
+  if ((currentCorner === 'top-center' || currentCorner.startsWith('top')) && deltaY <= -38) {
+    return true;
+  }
   if (deltaY <= -76 && velocityY < -0.15) return true;
-  if (velocityY <= -0.55 && deltaY <= -24) return true;
+  if (velocityY <= -0.5 && deltaY <= -22) return true;
   return false;
 }
 

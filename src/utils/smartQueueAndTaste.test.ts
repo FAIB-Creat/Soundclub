@@ -1022,7 +1022,7 @@ test('pickBestSearchMatch prioritizes <=2s duration match with most syncedLyrics
   assert.equal(best.duration, 242);
 });
 
-test('evaluateLyricsTimeline extends naturalLineEnd to nextLineStartTime - 0.12 and holds active line while vocals sustain', () => {
+test('evaluateLyricsTimeline extends naturalLineEnd to nextLineStartTime - 0.10 and holds active line while vocals sustain', () => {
   const longSentenceBeforeSolo = [
     {
       time: 10.0,
@@ -1034,7 +1034,7 @@ test('evaluateLyricsTimeline extends naturalLineEnd to nextLineStartTime - 0.12 
     },
   ];
 
-  // naturalLineEnd extends right up to nextLineStartTime - 0.12 (15.88s), never cutting off early
+  // naturalLineEnd extends right up to nextLineStartTime - 0.10 (15.90s), never cutting off early
   const duringSinging = evaluateLyricsTimeline(longSentenceBeforeSolo, 12.2, 200, {
     hasLiveVocalData: true,
     isVocalActive: true,
@@ -1044,7 +1044,7 @@ test('evaluateLyricsTimeline extends naturalLineEnd to nextLineStartTime - 0.12 
     vocalOnsetLocked: true,
   });
   assert.equal(duringSinging.mode, 'line');
-  assert.equal(Number(duringSinging.naturalLineEnd.toFixed(2)), 15.88);
+  assert.equal(Number(duringSinging.naturalLineEnd.toFixed(2)), 15.9);
   assert.equal(duringSinging.nextLineStartTime, 16.0);
 
   // At 14.5s (past static 3.5s), while singer still holds vocal note, line remains active
@@ -2218,9 +2218,14 @@ test('Adaptive Capsule & Lock Screen detects iOS/Android native islands, resolve
   assert.equal(settingsSource.includes('Hanya Panel Notifikasi & Lock Screen'), true);
 
   assert.equal(islandSource.includes('CAPSULE_AUTO_SHRINK_MS'), true);
-  assert.equal(islandSource.includes('resolveNearestCapsuleCorner'), true);
+  assert.equal(islandSource.includes('CAPSULE_EXPANDED_AUTO_COLLAPSE_MS'), true);
+  assert.equal(islandSource.includes('left-1/2 -translate-x-1/2'), true);
+  assert.equal(islandSource.includes("transformOrigin: 'top center'"), true);
   assert.equal(islandSource.includes('shouldDismissCapsuleOnSwipe'), true);
   assert.equal(islandSource.includes('activeLyricText'), true);
+  assert.equal(islandSource.includes('syncedLines'), true);
+  assert.equal(islandSource.includes('Sped Up'), false);
+  assert.equal(islandSource.includes('<X '), false);
 
   assert.equal(appSource.includes('registerMediaSessionHandlers'), true);
   assert.equal(appSource.includes('syncMediaSessionMetadata'), true);

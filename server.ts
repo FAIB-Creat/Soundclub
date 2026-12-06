@@ -11,6 +11,8 @@ import {
 } from './src/utils/trackMatching';
 import {
   buildServerWordTimeline,
+  filterMandarinLyricLines,
+  filterMandarinPlainLyrics,
   parseKrcLyrics,
   parseLrcLyrics,
   parseYrcLyrics,
@@ -1908,11 +1910,16 @@ async function startServer() {
       });
       const decodedKrc = dlData?.content ? decodeKrcBase64Content(dlData.content) : '';
       if (!decodedKrc) continue;
-      const krcLines = parseKrcLyrics(decodedKrc);
+      const rawKrcLines = parseKrcLyrics(decodedKrc);
+      const krcLines = filterMandarinLyricLines(rawKrcLines, cleanTitle, cleanArtist);
       if (krcLines.length > 0 && krcLines.some((l) => Boolean(l.words && l.words.length > 0))) {
         return {
           syncedLines: krcLines,
-          plainLyrics: krcLines.map((l) => l.text).join('\n'),
+          plainLyrics: filterMandarinPlainLyrics(
+            krcLines.map((l) => l.text).join('\n'),
+            cleanTitle,
+            cleanArtist
+          ),
           matchedDuration: entry.candDurSec > 20 ? Math.round(entry.candDurSec) : undefined,
           trackName: cand.song || cleanTitle,
           artistName: cand.singer || cleanArtist,
@@ -1992,7 +1999,7 @@ async function startServer() {
       yrc?: { lyric?: string };
       lrc?: { lyric?: string };
     }>(
-      `https://music.163.com/api/song/lyric?id=${encodeURIComponent(String(best.song.id))}&lv=1&yv=1&tv=1`,
+      `https://music.163.com/api/song/lyric?id=${encodeURIComponent(String(best.song.id))}&lv=1&yv=1`,
       2800,
       {
         Referer: 'https://music.163.com/',
@@ -2000,13 +2007,22 @@ async function startServer() {
       }
     );
 
+    // Strictly use original-language lyric fields (yrc.lyric / lrc.lyric) and NEVER tlyric / ytlrc
     const yrcRaw = lyricData?.yrc?.lyric || '';
     if (yrcRaw) {
-      const yrcLines = parseYrcLyrics(yrcRaw);
+      const yrcLines = filterMandarinLyricLines(
+        parseYrcLyrics(yrcRaw),
+        cleanTitle,
+        cleanArtist
+      );
       if (yrcLines.length > 0 && yrcLines.some((l) => l.words && l.words.length > 0)) {
         return {
           syncedLines: yrcLines,
-          plainLyrics: yrcLines.map((l) => l.text).join('\n'),
+          plainLyrics: filterMandarinPlainLyrics(
+            yrcLines.map((l) => l.text).join('\n'),
+            cleanTitle,
+            cleanArtist
+          ),
           matchedDuration: best.songDurSec > 20 ? Math.round(best.songDurSec) : undefined,
           trackName: best.song.name || cleanTitle,
           artistName: best.songArtist || cleanArtist,
@@ -2017,12 +2033,20 @@ async function startServer() {
 
     const lrcRaw = lyricData?.lrc?.lyric || '';
     if (lrcRaw) {
-      const lrcLines = parseLrcLyrics(lrcRaw);
+      const lrcLines = filterMandarinLyricLines(
+        parseLrcLyrics(lrcRaw),
+        cleanTitle,
+        cleanArtist
+      );
       if (lrcLines.length > 0) {
         const lrcHasEnhanced = lrcLines.some((l) => Boolean(l.words && l.words.length > 0));
         return {
           syncedLines: lrcLines,
-          plainLyrics: lrcLines.map((l) => l.text).join('\n'),
+          plainLyrics: filterMandarinPlainLyrics(
+            lrcLines.map((l) => l.text).join('\n'),
+            cleanTitle,
+            cleanArtist
+          ),
           matchedDuration: best.songDurSec > 20 ? Math.round(best.songDurSec) : undefined,
           trackName: best.song.name || cleanTitle,
           artistName: best.songArtist || cleanArtist,
@@ -2126,7 +2150,14 @@ async function startServer() {
     const krcRes = krcSettled.status === 'fulfilled' ? krcSettled.value : null;
     const neteaseRes = yrcSettled.status === 'fulfilled' ? yrcSettled.value : null;
     const lrclibRecord = lrclibSettled.status === 'fulfilled' ? lrclibSettled.value : null;
-    const lrclibLines = lrclibRecord?.syncedLyrics ? parseLrcLyrics(lrclibRecord.syncedLyrics) : [];
+    const lrclibLines = lrclibRecord?.syncedLyrics
+      ? filterMandarinLyricLines(parseLrcLyrics(lrclibRecord.syncedLyrics), rawTitle, rawArtist)
+      : [];
+    const lrclibPlainClean = filterMandarinPlainLyrics(
+      lrclibRecord?.plainLyrics || '',
+      rawTitle,
+      rawArtist
+    );
     const lrclibHasEnhanced = lrclibLines.some((l) => Boolean(l.words && l.words.length > 0));
     const lrclibDurValid =
       officialDuration <= 20 ||
@@ -2144,8 +2175,12 @@ async function startServer() {
 
     // Source 1A: KuGou KRC real syllable timestamps
     if (krcRes && krcRes.syncedLines.length > 0) {
-      chosenLines = krcRes.syncedLines;
-      chosenPlain = (lrclibRecord?.plainLyrics || krcRes.plainLyrics).trim();
+      chosenLines = filterMandarinLyricLines(krcRes.syncedLines, rawTitle, rawArtist);
+      chosenPlain = filterMandarinPlainLyrics(
+        lrclibPlainClean || krcRes.plainLyrics,
+        rawTitle,
+        rawArtist
+      );
       chosenMatchedDur =
         krcRes.matchedDuration ??
         (typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
@@ -2157,8 +2192,12 @@ async function startServer() {
     }
     // Source 1B: NetEase YRC real syllable/word timestamps
     else if (neteaseRes && neteaseRes.source === 'yrc' && neteaseRes.syncedLines.length > 0) {
-      chosenLines = neteaseRes.syncedLines;
-      chosenPlain = (lrclibRecord?.plainLyrics || neteaseRes.plainLyrics).trim();
+      chosenLines = filterMandarinLyricLines(neteaseRes.syncedLines, rawTitle, rawArtist);
+      chosenPlain = filterMandarinPlainLyrics(
+        lrclibPlainClean || neteaseRes.plainLyrics,
+        rawTitle,
+        rawArtist
+      );
       chosenMatchedDur =
         neteaseRes.matchedDuration ??
         (typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
@@ -2171,7 +2210,7 @@ async function startServer() {
     // Source 2: LRCLIB Enhanced LRC (<mm:ss.xx>) within strict <= 1.5s duration tolerance
     else if (lrclibHasEnhanced && lrclibDurValid && lrclibLines.length > 0) {
       chosenLines = lrclibLines;
-      chosenPlain = (lrclibRecord?.plainLyrics || '').trim();
+      chosenPlain = lrclibPlainClean;
       chosenMatchedDur =
         typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
           ? lrclibRecord.duration
@@ -2183,7 +2222,7 @@ async function startServer() {
     // Fallback Mode: Line-Only LRC (strictly whole lines, ZERO guessed per-word timestamps)
     else if (lrclibLines.length > 0) {
       chosenLines = lrclibLines.map((l) => ({ time: l.time, text: l.text }));
-      chosenPlain = (lrclibRecord?.plainLyrics || '').trim();
+      chosenPlain = lrclibPlainClean;
       chosenMatchedDur =
         typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
           ? lrclibRecord.duration
@@ -2192,20 +2231,22 @@ async function startServer() {
       trackName = lrclibRecord?.trackName || cleanTitle;
       artistName = lrclibRecord?.artistName || cleanArtist;
     } else if (neteaseRes && neteaseRes.syncedLines.length > 0) {
-      chosenLines = neteaseRes.syncedLines.map((l) => ({ time: l.time, text: l.text }));
-      chosenPlain = neteaseRes.plainLyrics.trim();
+      chosenLines = filterMandarinLyricLines(neteaseRes.syncedLines, rawTitle, rawArtist).map(
+        (l) => ({ time: l.time, text: l.text })
+      );
+      chosenPlain = filterMandarinPlainLyrics(neteaseRes.plainLyrics, rawTitle, rawArtist);
       chosenMatchedDur = neteaseRes.matchedDuration;
       chosenSource = 'line_sync';
       trackName = neteaseRes.trackName || cleanTitle;
       artistName = neteaseRes.artistName || cleanArtist;
-    } else if (lrclibRecord?.plainLyrics) {
-      chosenPlain = lrclibRecord.plainLyrics.trim();
+    } else if (lrclibPlainClean) {
+      chosenPlain = lrclibPlainClean;
       chosenMatchedDur =
-        typeof lrclibRecord.duration === 'number' && lrclibRecord.duration > 20
+        typeof lrclibRecord?.duration === 'number' && lrclibRecord.duration > 20
           ? lrclibRecord.duration
           : undefined;
-      trackName = lrclibRecord.trackName || cleanTitle;
-      artistName = lrclibRecord.artistName || cleanArtist;
+      trackName = lrclibRecord?.trackName || cleanTitle;
+      artistName = lrclibRecord?.artistName || cleanArtist;
     }
 
     const timeline = buildServerWordTimeline(

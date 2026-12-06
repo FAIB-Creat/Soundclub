@@ -620,6 +620,9 @@ export default function App() {
   );
   const [capsuleDismissedTemp, setCapsuleDismissedTemp] = useState(false);
   const [activeTrackLyrics, setActiveTrackLyrics] = useState<SyncedLyricLine[]>([]);
+  const [activeMatchedLyricDuration, setActiveMatchedLyricDuration] = useState<number | undefined>(
+    undefined
+  );
   const pipWindowRef = useRef<Window | null>(null);
   const capsuleCapability = useMemo(() => detectSystemCapsuleCapability(), []);
   const documentPipSupported = useMemo(() => isDocumentPipSupported(), []);
@@ -1097,6 +1100,7 @@ export default function App() {
         // Forward cached or live-fetched word-level lyrics boundary times & lock stream duration to lyricTrackDuration
         const cachedLyrics = getCachedLyrics(track.title, track.artist);
         setActiveTrackLyrics(cachedLyrics?.syncedLines || []);
+        setActiveMatchedLyricDuration(cachedLyrics?.matchedDuration);
         let lockedLyricDuration =
           cachedLyrics?.matchedDuration && cachedLyrics.matchedDuration > 20
             ? cachedLyrics.matchedDuration
@@ -1119,6 +1123,7 @@ export default function App() {
             .then((res) => {
               if (!controller.signal.aborted && sessionId === playSessionIdRef.current) {
                 setActiveTrackLyrics(res.syncedLines || []);
+                setActiveMatchedLyricDuration(res.matchedDuration);
                 soundclubEngine.setTrackLyricBounds(
                   track.id,
                   extractLyricBoundaryTimes(res),
@@ -1553,7 +1558,8 @@ export default function App() {
   const activeCapsuleLyric = useMemo(() => {
     if (!currentTrack || activeTrackLyrics.length === 0) return '';
     const dur = engineState.duration > 0 ? engineState.duration : currentTrack.duration;
-    const state = evaluateLyricsTimeline(activeTrackLyrics, engineState.currentTime, dur);
+    const liveClockTime = soundclubEngine.getLiveLyricsClock().time;
+    const state = evaluateLyricsTimeline(activeTrackLyrics, liveClockTime, dur);
     if (state.mode === 'line' && state.activeIndex >= 0) {
       return activeTrackLyrics[state.activeIndex]?.text || '';
     }
@@ -1946,7 +1952,7 @@ export default function App() {
           isLoading={engineState.isLoading}
           variant="hero"
         />
-        {/* Top / Corner Adaptive Dynamic Island & Floating Capsule */}
+        {/* Center-Locked Top Dynamic Island with Live Lyrics */}
         {effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp && (
           <DynamicIsland
             currentTrack={currentTrack}
@@ -1956,15 +1962,13 @@ export default function App() {
             deviceStatus={engineState.deviceStatus}
             glowColor={activeGlowColor}
             activeLyricText={activeCapsuleLyric}
+            syncedLines={activeTrackLyrics}
+            matchedLyricDuration={activeMatchedLyricDuration}
+            trackDuration={engineState.duration}
             showActiveLyrics={effectiveCapsule.showActiveLyricsInCapsule}
-            cornerPosition={capsuleCorner}
-            onChangeCornerPosition={setCapsuleCorner}
             onDismissTemporary={handleDismissCapsuleTemporary}
-            documentPipSupported={documentPipSupported}
-            onOpenDocumentPip={() => void handleOpenDocumentPip()}
             onTogglePlay={handleTogglePlay}
             onNext={() => handleNextTrack(false)}
-            onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
             onToggleEightD={handleToggleEightD}
           />
         )}
@@ -1977,7 +1981,7 @@ export default function App() {
           <div
             className={`relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 ${
               effectiveCapsule.showFloatingCapsule && !capsuleDismissedTemp
-                ? 'pt-14'
+                ? 'pt-16'
                 : 'pt-4 sm:pt-6'
             } ${
               activeTab === 'beranda'

@@ -1,26 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import {
-  ChevronUp,
-  Disc3,
-  Headphones,
-  Lock,
-  Pause,
-  PictureInPicture2,
-  Play,
-  SkipForward,
-  X,
-} from 'lucide-react';
+import { ChevronUp, Disc3, Headphones, Lock, Pause, Play, SkipForward } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
-import type {
-  AudioDeviceStatus,
-  CapsuleCornerPosition,
-  SoundEffectMode,
-  Track,
-} from '../types/music';
+import {
+  createInitialAutoSyncAnchorState,
+  createInitialKaraokeTrackerState,
+  stepAutoVocalOnsetAlignment,
+  stepKaraokeWordTracker,
+} from '../services/karaokeSync';
+import {
+  buildLineWordTimings,
+  computeDurationDeltaOffset,
+  evaluateLyricsTimeline,
+  filterMandarinLyricLines,
+  filterMandarinPlainLyrics,
+  resolveLineWordSchedules,
+  type SyncedLyricLine,
+} from '../services/lyricsService';
+import type { AudioDeviceStatus, SoundEffectMode, Track } from '../types/music';
 import {
   CAPSULE_AUTO_SHRINK_MS,
-  resolveNearestCapsuleCorner,
+  CAPSULE_EXPANDED_AUTO_COLLAPSE_MS,
   shouldDismissCapsuleOnSwipe,
 } from '../utils/capsuleDisplay';
 import { TrackArtwork } from './TrackArtwork';
@@ -33,15 +33,13 @@ interface DynamicIslandProps {
   deviceStatus: AudioDeviceStatus;
   glowColor?: string;
   activeLyricText?: string;
+  syncedLines?: SyncedLyricLine[];
+  matchedLyricDuration?: number;
+  trackDuration?: number;
   showActiveLyrics?: boolean;
-  cornerPosition?: CapsuleCornerPosition;
-  onChangeCornerPosition?: (corner: CapsuleCornerPosition) => void;
   onDismissTemporary?: () => void;
-  documentPipSupported?: boolean;
-  onOpenDocumentPip?: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
-  onSelectEffect: (effect: SoundEffectMode) => void;
   onToggleEightD: () => void;
 }
 
@@ -50,23 +48,22 @@ function FluidSpectrumWaveform({
   isLoading,
   effect,
   glowColor,
-  compact = false,
+  barCount = 5,
 }: {
   isPlaying: boolean;
   isLoading: boolean;
   effect: SoundEffectMode;
   glowColor: string;
-  compact?: boolean;
+  barCount?: 3 | 5;
 }) {
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const heightsRef = useRef<number[]>([0.28, 0.42, 0.34, 0.46, 0.3]);
   const phaseRef = useRef(0);
-  const barCount = compact ? 3 : 5;
 
   useEffect(() => {
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (!isPlaying || isLoading || reducedMotion) {
-      const idle = compact ? [0.34, 0.62, 0.34] : [0.28, 0.46, 0.62, 0.46, 0.28];
+      const idle = barCount === 3 ? [0.34, 0.62, 0.34] : [0.28, 0.46, 0.68, 0.46, 0.28];
       idle.forEach((h, i) => {
         const el = barRefs.current[i];
         if (el) el.style.transform = `scaleY(${isPlaying ? h : 0.24})`;
@@ -98,15 +95,16 @@ function FluidSpectrumWaveform({
           const wave =
             Math.sin(t * 2.1 + i * 1.15) * 0.32 +
             Math.cos(t * 1.45 - i * 0.85) * 0.22;
-          const centerBias = compact
-            ? i === 1
+          const centerBias =
+            barCount === 3
+              ? i === 1
+                ? 0.58
+                : 0.4
+              : i === 2
               ? 0.58
-              : 0.4
-            : i === 2
-            ? 0.56
-            : i === 1 || i === 3
-            ? 0.48
-            : 0.36;
+              : i === 1 || i === 3
+              ? 0.48
+              : 0.36;
           target = Math.max(0.18, Math.min(1, centerBias + wave));
         }
         heightsRef.current[i] += (target - heightsRef.current[i]) * 0.24;
@@ -121,11 +119,11 @@ function FluidSpectrumWaveform({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, isLoading, effect, barCount, compact]);
+  }, [isPlaying, isLoading, effect, barCount]);
 
   return (
     <span
-      className="flex items-center gap-[2.5px] h-3.5 shrink-0 pl-0.5"
+      className="flex items-center gap-[2.5px] h-4 shrink-0 pl-0.5"
       aria-hidden="true"
     >
       {Array.from({ length: barCount }, (_, idx) => (
@@ -150,19 +148,6 @@ function FluidSpectrumWaveform({
   );
 }
 
-function getCornerPositionClasses(corner: CapsuleCornerPosition): string {
-  switch (corner) {
-    case 'top-left':
-      return 'top-2.5 left-3 justify-start';
-    case 'top-right':
-      return 'top-2.5 right-3 justify-end';
-    case 'bottom-left':
-      return 'bottom-[138px] left-3 justify-start';
-    case 'bottom-right':
-      return 'bottom-[138px] right-3 justify-end';
-  }
-}
-
 export function DynamicIsland({
   currentTrack,
   isPlaying,
@@ -171,26 +156,36 @@ export function DynamicIsland({
   deviceStatus,
   glowColor = '#E4E4E7',
   activeLyricText = '',
+  syncedLines = [],
+  matchedLyricDuration,
+  trackDuration = 0,
   showActiveLyrics = false,
-  cornerPosition = 'top-right',
-  onChangeCornerPosition,
   onDismissTemporary,
-  documentPipSupported = false,
-  onOpenDocumentPip,
   onTogglePlay,
   onNext,
-  onSelectEffect,
   onToggleEightD,
 }: DynamicIslandProps) {
   const [expanded, setExpanded] = useState(false);
   const [isCompact, setIsCompact] = useState(false);
   const [twsBannerActive, setTwsBannerActive] = useState(false);
-  const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dragOffsetY, setDragOffsetY] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [dismissPreview, setDismissPreview] = useState(false);
 
+  const [activeLineIdx, setActiveLineIdx] = useState(-1);
+  const [isLineGap, setIsLineGap] = useState(false);
+
   const shrinkTimerRef = useRef<number | null>(null);
-  const capsuleRef = useRef<HTMLDivElement | null>(null);
+  const expandedCollapseTimerRef = useRef<number | null>(null);
+  const activeWordSpansRef = useRef<Array<HTMLSpanElement | null>>([]);
+  const karaokeTrackerRef = useRef(createInitialKaraokeTrackerState());
+  const autoSyncAnchorRef = useRef(createInitialAutoSyncAnchorState());
+  const vocalOnsetLockedRef = useRef(false);
+  const smoothedVocalRef = useRef(0);
+  const activeLineIdxRef = useRef(-1);
+  const isLineGapRef = useRef(false);
+  const syncSweepRef = useRef<(() => void) | null>(null);
+
   const pointerStateRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -200,6 +195,7 @@ export function DynamicIsland({
     lastTime: number;
     vy: number;
     moved: boolean;
+    startedOnButton: boolean;
   }>({
     active: false,
     pointerId: -1,
@@ -209,7 +205,40 @@ export function DynamicIsland({
     lastTime: 0,
     vy: 0,
     moved: false,
+    startedOnButton: false,
   });
+
+  // Strict original-language lyrics filter (CJK guard blocks Mandarin leak on non-CJK songs)
+  const cleanSyncedLines = useMemo(
+    () => filterMandarinLyricLines(syncedLines, currentTrack?.title, currentTrack?.artist),
+    [syncedLines, currentTrack?.title, currentTrack?.artist]
+  );
+
+  const cleanFallbackLyric = useMemo(
+    () => filterMandarinPlainLyrics(activeLyricText, currentTrack?.title, currentTrack?.artist),
+    [activeLyricText, currentTrack?.title, currentTrack?.artist]
+  );
+
+  const wordMetaPerLine = useMemo(
+    () => cleanSyncedLines.map((line) => buildLineWordTimings(line.text, line.words)),
+    [cleanSyncedLines]
+  );
+
+  const clearExpandedCollapseTimer = useCallback(() => {
+    if (expandedCollapseTimerRef.current !== null) {
+      window.clearTimeout(expandedCollapseTimerRef.current);
+      expandedCollapseTimerRef.current = null;
+    }
+  }, []);
+
+  const resetExpandedAutoCollapseTimer = useCallback(() => {
+    clearExpandedCollapseTimer();
+    if (!expanded) return;
+    expandedCollapseTimerRef.current = window.setTimeout(() => {
+      expandedCollapseTimerRef.current = null;
+      setExpanded(false);
+    }, CAPSULE_EXPANDED_AUTO_COLLAPSE_MS);
+  }, [expanded, clearExpandedCollapseTimer]);
 
   const scheduleAutoShrink = useCallback(() => {
     if (shrinkTimerRef.current !== null) {
@@ -228,12 +257,20 @@ export function DynamicIsland({
     scheduleAutoShrink();
   }, [scheduleAutoShrink]);
 
-  // Wake back up whenever track changes, and re-arm 4s auto-shrink timer
+  // Reset lyrics trackers when track changes
   useEffect(() => {
+    karaokeTrackerRef.current = createInitialKaraokeTrackerState();
+    autoSyncAnchorRef.current = createInitialAutoSyncAnchorState();
+    vocalOnsetLockedRef.current = false;
+    smoothedVocalRef.current = 0;
+    activeLineIdxRef.current = -1;
+    isLineGapRef.current = false;
+    setActiveLineIdx(-1);
+    setIsLineGap(false);
     wakeAndResetShrinkTimer();
   }, [currentTrack?.id, wakeAndResetShrinkTimer]);
 
-  // Pause auto-shrink while expanded, re-arm when collapsed
+  // Manage collapsed auto-shrink (4s) & expanded untouched auto-collapse (5s)
   useEffect(() => {
     if (expanded) {
       setIsCompact(false);
@@ -241,18 +278,21 @@ export function DynamicIsland({
         window.clearTimeout(shrinkTimerRef.current);
         shrinkTimerRef.current = null;
       }
+      resetExpandedAutoCollapseTimer();
     } else {
+      clearExpandedCollapseTimer();
       scheduleAutoShrink();
     }
-  }, [expanded, scheduleAutoShrink]);
+  }, [expanded, scheduleAutoShrink, resetExpandedAutoCollapseTimer, clearExpandedCollapseTimer]);
 
   useEffect(() => {
     return () => {
       if (shrinkTimerRef.current !== null) {
         window.clearTimeout(shrinkTimerRef.current);
       }
+      clearExpandedCollapseTimer();
     };
-  }, []);
+  }, [clearExpandedCollapseTimer]);
 
   useEffect(() => {
     if (deviceStatus.twsConnected) {
@@ -268,8 +308,255 @@ export function DynamicIsland({
     }
   }, [deviceStatus.twsConnected, deviceStatus.deviceLabel, scheduleAutoShrink]);
 
+  // 60fps Hardware-Clock Calibrated & Vocal-Band Synced 2-Line Live Lyrics Stage inside Expanded Island
+  useEffect(() => {
+    if (!expanded || !currentTrack || cleanSyncedLines.length === 0) {
+      syncSweepRef.current = null;
+      return;
+    }
+
+    let rafId = 0;
+    let anchorRawTime = -1;
+    let anchorPerfAt = performance.now();
+    let lastFramePerfAt = anchorPerfAt;
+    let lastDirectRawTime = -1;
+    let lastLiveTime = 0;
+
+    const resetWordSpans = () => {
+      const spans = activeWordSpansRef.current;
+      for (let i = 0; i < spans.length; i++) {
+        const s = spans[i];
+        if (!s) continue;
+        s.style.setProperty('--p', '0%');
+        s.style.filter = '';
+      }
+    };
+
+    const runFrame = () => {
+      const audioEl = soundclubEngine.getActiveAudioElement();
+      const clock = soundclubEngine.getLiveLyricsClock();
+      const now = performance.now();
+      const frameDtSec = Math.max(0.001, Math.min(0.08, (now - lastFramePerfAt) / 1000));
+      lastFramePerfAt = now;
+
+      const frozen = !clock.isPlaying || clock.isBuffering;
+      const directRawTime = clock.time;
+      const jumpDelta =
+        lastDirectRawTime >= 0 ? Math.abs(directRawTime - lastDirectRawTime) : 1;
+
+      if (frozen || anchorRawTime < 0 || jumpDelta > 0.16) {
+        anchorRawTime = directRawTime;
+        anchorPerfAt = now;
+        lastLiveTime = directRawTime;
+      } else if (Math.abs(directRawTime - anchorRawTime) > 0.002) {
+        anchorRawTime = directRawTime;
+        anchorPerfAt = now;
+      }
+      lastDirectRawTime = directRawTime;
+
+      const deltaSec = !frozen
+        ? Math.min(0.06, Math.max(0, (now - anchorPerfAt) / 1000)) * clock.playbackRate
+        : 0;
+      const rawInterpolated = Math.max(0, anchorRawTime + deltaSec);
+      const liveTime =
+        frozen || jumpDelta > 0.16
+          ? rawInterpolated
+          : rawInterpolated < lastLiveTime && lastLiveTime - rawInterpolated < 0.045
+          ? lastLiveTime
+          : rawInterpolated;
+      lastLiveTime = liveTime;
+
+      const audioDur =
+        audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 20
+          ? audioEl.duration
+          : 0;
+      const measuredEngineDur = audioDur || (trackDuration > 20 ? trackDuration : 0);
+      const totalDur = measuredEngineDur || currentTrack.duration;
+      const durationOffset = computeDurationDeltaOffset(
+        measuredEngineDur,
+        matchedLyricDuration
+      );
+
+      const vocalMetrics = frozen
+        ? {
+            energy: 0,
+            peak: 0,
+            bassEnergy: 0,
+            vocalDelta: 0,
+            spectralFlux: 0,
+            ambientFloor: 0.06,
+            isVocalActive: false,
+            isVocalBurst: false,
+            sustainedIntensity: 0,
+            hasLiveAudioData: false,
+          }
+        : soundclubEngine.getVocalBandMetrics();
+
+      if (frozen) {
+        smoothedVocalRef.current = 0;
+      } else {
+        const targetVocal = Math.max(vocalMetrics.energy, vocalMetrics.peak * 0.65);
+        const coeff = targetVocal > smoothedVocalRef.current ? 0.44 : 0.18;
+        smoothedVocalRef.current += (targetVocal - smoothedVocalRef.current) * coeff;
+      }
+
+      const firstWordStartSec =
+        cleanSyncedLines[0]?.words?.[0]?.startTime ?? cleanSyncedLines[0].time;
+      if (autoSyncAnchorRef.current.trackKey !== currentTrack.id) {
+        autoSyncAnchorRef.current = createInitialAutoSyncAnchorState(
+          currentTrack.id,
+          firstWordStartSec
+        );
+      }
+
+      const anchorStatus = stepAutoVocalOnsetAlignment(autoSyncAnchorRef.current, {
+        audioTimeSec: liveTime,
+        firstWordStartSec,
+        vocal: vocalMetrics,
+        frozen,
+      });
+
+      const effectiveAutoOffset =
+        anchorStatus.locked && autoSyncAnchorRef.current.measuredVocalStartSec !== null
+          ? anchorStatus.autoSyncOffset
+          : durationOffset;
+      const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
+
+      if (calibratedTime < Math.max(0.35, cleanSyncedLines[0].time - 0.25)) {
+        vocalOnsetLockedRef.current = false;
+      } else if (
+        !vocalMetrics.hasLiveAudioData ||
+        (vocalMetrics.isVocalActive &&
+          calibratedTime >= Math.max(0, cleanSyncedLines[0].time - 0.8)) ||
+        calibratedTime >= cleanSyncedLines[0].time + 0.45
+      ) {
+        vocalOnsetLockedRef.current = true;
+      }
+
+      const sustainThreshold = Math.max(0.055, vocalMetrics.ambientFloor * 1.12);
+      const isVocalHoldingNote =
+        !frozen &&
+        vocalMetrics.hasLiveAudioData &&
+        (vocalMetrics.isVocalActive ||
+          vocalMetrics.energy > sustainThreshold ||
+          vocalMetrics.sustainedIntensity > 0.06);
+
+      const timeline = evaluateLyricsTimeline(cleanSyncedLines, calibratedTime, totalDur, {
+        hasLiveVocalData: vocalMetrics.hasLiveAudioData,
+        isVocalActive: vocalMetrics.isVocalActive,
+        isVocalSustaining: isVocalHoldingNote,
+        vocalEnergy: vocalMetrics.energy,
+        sustainThreshold,
+        vocalOnsetLocked: vocalOnsetLockedRef.current,
+        inInterlude: isLineGapRef.current,
+      });
+
+      if (timeline.activeIndex !== activeLineIdxRef.current) {
+        activeLineIdxRef.current = timeline.activeIndex;
+        setActiveLineIdx(timeline.activeIndex);
+        resetWordSpans();
+      }
+
+      const nextIsGap = timeline.mode !== 'line';
+      if (nextIsGap !== isLineGapRef.current) {
+        isLineGapRef.current = nextIsGap;
+        setIsLineGap(nextIsGap);
+      }
+
+      const meta =
+        timeline.activeIndex >= 0 ? wordMetaPerLine[timeline.activeIndex] : undefined;
+      if (meta && meta.words.length > 0 && timeline.mode === 'line') {
+        const activeLine = cleanSyncedLines[timeline.activeIndex];
+        const schedules = resolveLineWordSchedules(meta, activeLine.time, timeline.singDuration);
+        const stepRes = stepKaraokeWordTracker(karaokeTrackerRef.current, {
+          lineIndex: timeline.activeIndex,
+          wordMeta: meta,
+          schedules,
+          calibratedTime,
+          dtSec: frameDtSec,
+          nowMs: now,
+          frozen,
+          vocal: vocalMetrics,
+          nextLineStartTime: timeline.nextLineStartTime,
+        });
+
+        const spans = activeWordSpansRef.current;
+        const env = frozen ? 0 : smoothedVocalRef.current;
+        const wordCount = stepRes.wordProgresses.length;
+        for (let wPos = 0; wPos < wordCount; wPos++) {
+          const span = spans[wPos];
+          if (!span) continue;
+          const isLastWordHold = wPos === wordCount - 1 && stepRes.isLastWordVocalHold;
+          const wordProg = isLastWordHold ? 1 : stepRes.wordProgresses[wPos];
+          const pct = (Math.max(0, Math.min(1, wordProg)) * 100).toFixed(2);
+          span.style.setProperty('--p', `${pct}%`);
+
+          const isBeingSung = isLastWordHold || (wordProg > 0.01 && wordProg < 0.99);
+          if (isBeingSung) {
+            const glowAlpha = Math.min(
+              0.96,
+              (isLastWordHold ? 0.52 : 0.36) + env * 0.58 + stepRes.sustainGlow * 0.24
+            ).toFixed(2);
+            const glowColorStr =
+              isLastWordHold || stepRes.isSustainingVocal
+                ? `rgba(255,240,198,${glowAlpha})`
+                : `rgba(255,255,255,${glowAlpha})`;
+            const glowRadius = Math.round(
+              (isLastWordHold ? 7 : 4) + env * 10 + stepRes.sustainGlow * 6
+            );
+            span.style.filter = `brightness(${(
+              (isLastWordHold ? 1.12 : 1.06) +
+              env * 0.22 +
+              stepRes.sustainGlow * 0.14
+            ).toFixed(2)}) drop-shadow(0 0 ${glowRadius}px ${glowColorStr})`;
+          } else {
+            span.style.filter = '';
+          }
+        }
+      } else if (timeline.mode !== 'line') {
+        const spans = activeWordSpansRef.current;
+        for (let i = 0; i < spans.length; i++) {
+          if (spans[i]) spans[i]!.style.filter = '';
+        }
+      }
+    };
+
+    syncSweepRef.current = runFrame;
+    const tick = () => {
+      runFrame();
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      syncSweepRef.current = null;
+      cancelAnimationFrame(rafId);
+    };
+  }, [
+    expanded,
+    currentTrack,
+    cleanSyncedLines,
+    wordMetaPerLine,
+    matchedLyricDuration,
+    trackDuration,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    syncSweepRef.current?.();
+  }, [expanded, activeLineIdx, isLineGap, cleanSyncedLines]);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (expanded) return;
+    const targetEl = e.target as HTMLElement | null;
+    const startedOnButton = Boolean(targetEl?.closest('button'));
+
+    if (expanded) {
+      resetExpandedAutoCollapseTimer();
+    }
+
+    if (startedOnButton && expanded) {
+      return;
+    }
+
     const now = performance.now();
     pointerStateRef.current = {
       active: true,
@@ -280,8 +567,10 @@ export function DynamicIsland({
       lastTime: now,
       vy: 0,
       moved: false,
+      startedOnButton,
     };
-    if (shrinkTimerRef.current !== null) {
+
+    if (!expanded && shrinkTimerRef.current !== null) {
       window.clearTimeout(shrinkTimerRef.current);
       shrinkTimerRef.current = null;
     }
@@ -296,8 +585,8 @@ export function DynamicIsland({
     const st = pointerStateRef.current;
     if (!st.active || st.pointerId !== e.pointerId) return;
 
-    const dx = e.clientX - st.startX;
     const dy = e.clientY - st.startY;
+    const dx = e.clientX - st.startX;
     const now = performance.now();
     const dt = Math.max(8, now - st.lastTime);
     st.vy = (e.clientY - st.lastY) / dt;
@@ -310,12 +599,17 @@ export function DynamicIsland({
     }
 
     if (st.moved) {
-      setDragOffset({ x: dx, y: dy });
-      setDismissPreview(shouldDismissCapsuleOnSwipe(dy, st.vy, cornerPosition));
+      // Center-locked: only track upward/slight vertical swipe, never drift sideways
+      const clampedDy = Math.max(-72, Math.min(18, dy));
+      setDragOffsetY(clampedDy);
+      setDismissPreview(shouldDismissCapsuleOnSwipe(dy, st.vy, 'top-center'));
     }
   };
 
-  const finishPointerInteraction = (e: React.PointerEvent<HTMLDivElement>, cancelled = false) => {
+  const finishPointerInteraction = (
+    e: React.PointerEvent<HTMLDivElement>,
+    cancelled = false
+  ) => {
     const st = pointerStateRef.current;
     if (!st.active || st.pointerId !== e.pointerId) return;
     st.active = false;
@@ -328,119 +622,133 @@ export function DynamicIsland({
       // ignore
     }
 
-    const dx = e.clientX - st.startX;
     const dy = e.clientY - st.startY;
     const wasMoved = st.moved;
     const vy = st.vy;
 
     setIsDragging(false);
-    setDragOffset({ x: 0, y: 0 });
+    setDragOffsetY(0);
     setDismissPreview(false);
 
     if (cancelled) {
-      scheduleAutoShrink();
+      if (expanded) resetExpandedAutoCollapseTimer();
+      else scheduleAutoShrink();
       return;
     }
 
     if (!wasMoved) {
-      if (isCompact) {
-        wakeAndResetShrinkTimer();
-      } else {
+      if (!expanded) {
+        setIsCompact(false);
         setExpanded(true);
+      } else {
+        resetExpandedAutoCollapseTimer();
       }
       return;
     }
 
-    if (onDismissTemporary && shouldDismissCapsuleOnSwipe(dy, vy, cornerPosition)) {
-      onDismissTemporary();
+    if (shouldDismissCapsuleOnSwipe(dy, vy, 'top-center')) {
+      if (expanded) {
+        setExpanded(false);
+      } else if (onDismissTemporary) {
+        onDismissTemporary();
+      }
       return;
     }
 
-    if (onChangeCornerPosition && capsuleRef.current && typeof window !== 'undefined') {
-      const rect = capsuleRef.current.getBoundingClientRect();
-      const centerX = rect.left + rect.width * 0.5;
-      const centerY = rect.top + rect.height * 0.5;
-      const nextCorner = resolveNearestCapsuleCorner(
-        centerX,
-        centerY,
-        window.innerWidth,
-        window.innerHeight
-      );
-      onChangeCornerPosition(nextCorner);
+    if (expanded) {
+      resetExpandedAutoCollapseTimer();
+    } else {
+      wakeAndResetShrinkTimer();
     }
-    wakeAndResetShrinkTimer();
   };
 
-  const hasLiveLyricLine =
-    Boolean(showActiveLyrics) && Boolean(activeLyricText.trim()) && Boolean(currentTrack) && !twsBannerActive;
+  const primaryLineIndex =
+    activeLineIdx >= 0
+      ? isLineGap
+        ? Math.min(cleanSyncedLines.length - 1, activeLineIdx + 1)
+        : activeLineIdx
+      : 0;
+  const secondaryLineIndex =
+    cleanSyncedLines.length > primaryLineIndex + 1 ? primaryLineIndex + 1 : -1;
 
-  const containerPositionClasses = expanded
-    ? 'top-2.5 left-0 right-0 justify-center px-3'
-    : getCornerPositionClasses(cornerPosition);
+  const primaryLine =
+    cleanSyncedLines.length > 0 ? cleanSyncedLines[primaryLineIndex] : undefined;
+  const secondaryLine =
+    secondaryLineIndex >= 0 ? cleanSyncedLines[secondaryLineIndex] : undefined;
+  const primaryMeta =
+    cleanSyncedLines.length > 0 ? wordMetaPerLine[primaryLineIndex] : undefined;
+
+  const hasLiveLyricPreview =
+    Boolean(showActiveLyrics) &&
+    Boolean(cleanFallbackLyric.trim()) &&
+    Boolean(currentTrack) &&
+    !twsBannerActive;
+
+  const activeDeviceSummary = deviceStatus.twsConnected
+    ? `${deviceStatus.deviceLabel || 'TWS Terhubung'} · 8D Ready`
+    : 'Speaker Perangkat';
 
   return (
     <>
-      {/* Transparent tap-outside backdrop when Dynamic Island is expanded */}
+      {/* Tap outside expanded Dynamic Island to collapse back smoothly */}
       {expanded && (
         <button
           type="button"
-          aria-label="Ketuk area luar untuk menutup kapsul"
+          aria-label="Ketuk area luar untuk menutup Dynamic Island"
           onClick={() => setExpanded(false)}
-          className="fixed inset-0 z-[45] bg-black/25 cursor-default"
+          className="fixed inset-0 z-[45] bg-black/30 cursor-default"
         />
       )}
 
-      <div
-        className={`fixed z-50 flex pointer-events-none transition-all duration-200 ${containerPositionClasses}`}
-      >
+      {/* Center-Locked Top Dynamic Island Container */}
+      <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 flex justify-center w-[calc(100vw-24px)] max-w-[392px] pointer-events-none">
         <motion.div
-          ref={capsuleRef}
           layout={!isDragging}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={(e) => finishPointerInteraction(e, false)}
           onPointerCancel={(e) => finishPointerInteraction(e, true)}
-          transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
           style={{
+            transformOrigin: 'top center',
+            backgroundColor: 'rgba(12, 12, 15, 0.92)',
             transform: isDragging
-              ? `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0) scale(${
-                  dismissPreview ? 0.92 : 1.03
-                })`
+              ? `translate3d(0px, ${dragOffsetY}px, 0) scale(${dismissPreview ? 0.94 : 1.01})`
               : undefined,
-            opacity: dismissPreview ? 0.45 : 1,
-            touchAction: expanded ? 'auto' : 'none',
+            opacity: dismissPreview ? 0.55 : 1,
+            touchAction: 'none',
+            borderColor: currentTrack ? `${glowColor}38` : 'rgba(255, 255, 255, 0.14)',
             boxShadow: currentTrack
-              ? `0 12px 36px -6px ${glowColor}48, 0 14px 36px rgba(0, 0, 0, 0.82)`
-              : '0 12px 32px rgba(0, 0, 0, 0.78)',
+              ? `inset 0 1px 0 rgba(255,255,255,0.12), inset 0 0 0 1px ${glowColor}26, 0 14px 40px -8px ${glowColor}50, 0 18px 44px rgba(0, 0, 0, 0.85)`
+              : 'inset 0 1px 0 rgba(255,255,255,0.1), 0 14px 36px rgba(0, 0, 0, 0.82)',
           }}
-          className={`pointer-events-auto bg-zinc-950/88 backdrop-blur-2xl border border-white/15 overflow-hidden select-none will-change-transform ${
+          className={`pointer-events-auto backdrop-blur-2xl border overflow-hidden select-none will-change-transform ${
             isDragging ? '' : 'transition-[box-shadow,opacity,border-color] duration-300'
           } ${
             expanded
-              ? 'w-full max-w-[380px] rounded-[28px] p-4'
+              ? 'w-full rounded-[28px] p-4'
               : isCompact
-              ? 'rounded-full px-2.5 py-1.5 cursor-grab active:cursor-grabbing'
-              : hasLiveLyricLine
-              ? 'rounded-2xl px-3.5 py-2 max-w-[270px] sm:max-w-[310px] cursor-grab active:cursor-grabbing'
-              : twsBannerActive
-              ? 'rounded-full px-4 py-2 cursor-grab active:cursor-grabbing'
-              : 'rounded-full px-3.5 py-2 cursor-grab active:cursor-grabbing'
+              ? 'w-fit max-w-full rounded-full px-3 py-1.5 cursor-pointer'
+              : hasLiveLyricPreview
+              ? 'w-fit max-w-[310px] sm:max-w-[348px] rounded-[22px] px-3.5 py-2 cursor-pointer'
+              : 'w-fit max-w-[290px] sm:max-w-[320px] rounded-full px-3.5 py-2 cursor-pointer'
           }`}
         >
           {!expanded ? (
             isCompact ? (
-              /* Auto-shrunk compact micro pill after 4s idle */
+              /* Auto-shrunk centered compact pill after 4s idle */
               <div
                 role="button"
                 tabIndex={0}
-                aria-label="Perluas kapsul mini Sounway"
+                aria-label="Perluas Dynamic Island Sounway"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    wakeAndResetShrinkTimer();
+                    setIsCompact(false);
+                    setExpanded(true);
                   }
                 }}
-                className="flex items-center gap-2 min-h-[22px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
+                className="flex items-center justify-center gap-2 min-h-[22px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
               >
                 {currentTrack ? (
                   <span
@@ -460,29 +768,33 @@ export function DynamicIsland({
                   <Disc3 size={14} className="text-[#A1A1AA] shrink-0" aria-hidden="true" />
                 )}
 
-                {currentTrack && (
+                {!currentTrack ? (
+                  <span className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap">
+                    Sounway
+                  </span>
+                ) : (
                   <FluidSpectrumWaveform
                     isPlaying={isPlaying}
                     isLoading={isLoading}
                     effect={effect}
                     glowColor={glowColor}
-                    compact
+                    barCount={3}
                   />
                 )}
               </div>
             ) : (
-              /* Normal floating mini pill (with optional live active lyric line) */
+              /* Centered Compact Pill with optional live lyric preview */
               <div
                 role="button"
                 tabIndex={0}
-                aria-label="Buka kontrol cepat kapsul Sounway"
+                aria-label="Buka panggung lirik live Dynamic Island Sounway"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     setExpanded(true);
                   }
                 }}
-                className="flex items-center gap-2.5 text-left min-h-[26px] max-w-full min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
+                className="flex items-center justify-center gap-2.5 text-left min-h-[24px] max-w-full min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
               >
                 {dismissPreview ? (
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#F4F4F5] whitespace-nowrap px-1">
@@ -494,7 +806,7 @@ export function DynamicIsland({
                     <Headphones size={13} className="shrink-0" aria-hidden="true" />
                     <span className="truncate">
                       {deviceStatus.deviceLabel}
-                      {deviceStatus.eightDActive ? ' • 8D Audio' : ' Terhubung'}
+                      {deviceStatus.eightDActive ? ' · 8D Ready' : ' Terhubung · 8D Ready'}
                     </span>
                   </span>
                 ) : (
@@ -518,12 +830,12 @@ export function DynamicIsland({
                     )}
 
                     <div className="min-w-0 flex-1">
-                      <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[168px] sm:max-w-[210px]">
+                      <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[180px] sm:max-w-[220px]">
                         {currentTrack ? currentTrack.title : 'Sounway'}
                       </p>
-                      {hasLiveLyricLine && (
-                        <p className="text-[11px] text-[#D4D4D8] truncate max-w-[195px] sm:max-w-[230px] leading-tight mt-0.5">
-                          {activeLyricText}
+                      {hasLiveLyricPreview && (
+                        <p className="text-[11px] text-[#D4D4D8] truncate max-w-[215px] sm:max-w-[245px] leading-tight mt-0.5">
+                          {cleanFallbackLyric}
                         </p>
                       )}
                     </div>
@@ -550,6 +862,7 @@ export function DynamicIsland({
                           isLoading={isLoading}
                           effect={effect}
                           glowColor={glowColor}
+                          barCount={5}
                         />
                       )
                     )}
@@ -558,11 +871,13 @@ export function DynamicIsland({
               </div>
             )
           ) : (
-            <div className="space-y-3.5">
-              <div className="flex items-center justify-between gap-2.5 min-w-0">
+            /* Expanded Live Lyrics Dynamic Island (No X button, No effect buttons) */
+            <div className="space-y-3">
+              {/* Top Header: Left = Circular Artwork + Title & Artist | Right = 5-bar Live Spectral Waveform */}
+              <div className="flex items-center justify-between gap-3 min-w-0">
                 <div className="flex items-center gap-2.5 flex-1 min-w-0">
                   <div
-                    className={`w-10 h-10 rounded-full overflow-hidden shrink-0 ring-1 ring-white/20 ${
+                    className={`w-10 h-10 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 ${
                       currentTrack ? 'animate-slow-spin' : ''
                     }`}
                     style={{
@@ -578,139 +893,91 @@ export function DynamicIsland({
                     />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-[#F4F4F5] truncate">
+                    <p className="text-sm font-semibold text-[#F4F4F5] truncate leading-tight">
                       {currentTrack ? currentTrack.title : 'Sounway'}
                     </p>
-                    <p className="text-xs text-[#A1A1AA] truncate">
+                    <p className="text-xs text-[#A1A1AA] truncate mt-0.5 leading-tight">
                       {currentTrack
                         ? currentTrack.artist
                         : deviceStatus.twsConnected
-                        ? `${deviceStatus.deviceLabel} Terhubung`
+                        ? `${deviceStatus.deviceLabel} · 8D Ready`
                         : 'Pilih lagu untuk mulai memutar'}
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  {documentPipSupported && onOpenDocumentPip && currentTrack && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onOpenDocumentPip();
-                        setExpanded(false);
-                      }}
-                      aria-label="Buka Jendela Mini Picture-in-Picture"
-                      title="Jendela Mini di luar aplikasi"
-                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-full text-[#D4D4D8] hover:text-[#F4F4F5] hover:bg-white/10 transition-colors"
-                    >
-                      <PictureInPicture2 size={15} />
-                    </button>
-                  )}
-                  {onDismissTemporary && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setExpanded(false);
-                        onDismissTemporary();
-                      }}
-                      aria-label="Sembunyikan kapsul sementara"
-                      title="Sembunyikan sementara"
-                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-full text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-white/10 transition-colors"
-                    >
-                      <ChevronUp size={16} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setExpanded(false)}
-                    aria-label="Perkecil kapsul"
-                    className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-full text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-white/10 transition-colors"
-                  >
-                    <X size={16} />
-                  </button>
+
+                {/* Right Header: 5-bar Live Spectral Waveform Visualizer */}
+                <div className="flex items-center shrink-0 pl-1">
+                  <FluidSpectrumWaveform
+                    isPlaying={isPlaying && Boolean(currentTrack)}
+                    isLoading={isLoading}
+                    effect={effect}
+                    glowColor={glowColor}
+                    barCount={5}
+                  />
                 </div>
               </div>
 
-              {hasLiveLyricLine && (
-                <p className="text-xs text-[#E4E4E7] leading-snug bg-white/[0.04] border border-white/8 rounded-xl px-3 py-2 line-clamp-2">
-                  {activeLyricText}
-                </p>
-              )}
-
-              <div className="flex items-center justify-between gap-2 text-xs text-[#F4F4F5] bg-white/[0.06] border border-white/10 rounded-xl px-3 py-1.5">
-                <div className="flex items-center gap-2 min-w-0">
+              {/* Middle Row: Active Audio Device Status + Minimalist Play/Pause & Next Controls */}
+              <div className="flex items-center justify-between gap-2 bg-white/[0.05] border border-white/10 rounded-2xl px-3 py-2">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
                   <Headphones
                     size={13}
                     className={
-                      deviceStatus.twsConnected ? 'text-[#F4F4F5] shrink-0' : 'text-[#D4D4D8] shrink-0'
+                      deviceStatus.twsConnected
+                        ? 'text-[#F4F4F5] shrink-0'
+                        : 'text-[#A1A1AA] shrink-0'
                     }
                     aria-hidden="true"
                   />
-                  <span className="truncate">{deviceStatus.deviceLabel}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={onToggleEightD}
-                  aria-pressed={deviceStatus.twsConnected && deviceStatus.eightDActive}
-                  aria-label={
-                    !deviceStatus.twsConnected
-                      ? '8D Audio terkunci, hubungkan TWS atau headset terlebih dahulu'
-                      : deviceStatus.eightDActive
-                      ? 'Matikan 8D Audio'
-                      : 'Nyalakan 8D Audio'
-                  }
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all shrink-0 inline-flex items-center gap-1 ${
-                    !deviceStatus.twsConnected
-                      ? 'opacity-50 bg-white/10 text-[#A1A1AA]'
-                      : deviceStatus.eightDActive
-                      ? 'bg-[#F4F4F5] text-[#0A0A0C]'
-                      : 'bg-white/10 text-[#D4D4D8] hover:bg-white/15'
-                  }`}
-                >
-                  {!deviceStatus.twsConnected ? (
-                    <>
-                      <Lock size={10} aria-hidden="true" />
-                      <span>8D · Pakai TWS</span>
-                    </>
-                  ) : deviceStatus.eightDActive ? (
-                    '8D ON'
-                  ) : (
-                    '8D OFF'
-                  )}
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1 flex-1 overflow-x-auto no-scrollbar">
-                  {(
-                    [
-                      { id: 'original', label: 'Original' },
-                      { id: 'sped_up', label: 'Sped Up' },
-                      { id: 'slowed_reverb', label: 'Slowed' },
-                      { id: 'bass_boost', label: 'Bass' },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => onSelectEffect(item.id)}
-                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                        effect === item.id
-                          ? 'bg-[#F4F4F5] text-[#0A0A0C]'
-                          : 'bg-white/8 text-[#A1A1AA] hover:text-[#F4F4F5]'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
+                  <span className="text-[11px] font-medium text-[#E4E4E7] truncate">
+                    {activeDeviceSummary}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetExpandedAutoCollapseTimer();
+                      onToggleEightD();
+                    }}
+                    aria-pressed={deviceStatus.twsConnected && deviceStatus.eightDActive}
+                    aria-label={
+                      !deviceStatus.twsConnected
+                        ? '8D Audio terkunci, hubungkan TWS atau headset terlebih dahulu'
+                        : deviceStatus.eightDActive
+                        ? 'Matikan 8D Audio'
+                        : 'Nyalakan 8D Audio'
+                    }
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold transition-all shrink-0 inline-flex items-center gap-1 ${
+                      !deviceStatus.twsConnected
+                        ? 'opacity-50 bg-white/10 text-[#A1A1AA]'
+                        : deviceStatus.eightDActive
+                        ? 'bg-[#F4F4F5] text-[#0A0A0C]'
+                        : 'bg-white/10 text-[#D4D4D8] hover:bg-white/15'
+                    }`}
+                  >
+                    {!deviceStatus.twsConnected ? (
+                      <>
+                        <Lock size={9} aria-hidden="true" />
+                        <span>8D · Pakai TWS</span>
+                      </>
+                    ) : deviceStatus.eightDActive ? (
+                      '8D ON'
+                    ) : (
+                      '8D Ready'
+                    )}
+                  </button>
                 </div>
 
                 {currentTrack && (
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={onTogglePlay}
+                      onClick={() => {
+                        resetExpandedAutoCollapseTimer();
+                        onTogglePlay();
+                      }}
                       aria-label={isPlaying ? 'Jeda lagu' : 'Putar lagu'}
-                      className="w-9 h-9 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center active:scale-95 transition-transform"
+                      className="w-8 h-8 rounded-full bg-[#F4F4F5] text-[#0A0A0C] flex items-center justify-center active:scale-95 transition-transform"
                     >
                       {isLoading ? (
                         <span className="flex items-center justify-center gap-0.5" aria-hidden="true">
@@ -728,19 +995,108 @@ export function DynamicIsland({
                           />
                         </span>
                       ) : isPlaying ? (
-                        <Pause size={16} />
+                        <Pause size={14} />
                       ) : (
-                        <Play size={16} className="ml-0.5" />
+                        <Play size={14} className="ml-0.5" />
                       )}
                     </button>
                     <button
                       type="button"
-                      onClick={onNext}
+                      onClick={() => {
+                        resetExpandedAutoCollapseTimer();
+                        onNext();
+                      }}
                       aria-label="Lagu berikutnya"
-                      className="w-9 h-9 rounded-full bg-white/10 text-[#F4F4F5] flex items-center justify-center active:scale-95 transition-transform"
+                      className="w-8 h-8 rounded-full bg-white/10 text-[#F4F4F5] flex items-center justify-center hover:bg-white/16 active:scale-95 transition-all"
                     >
-                      <SkipForward size={16} />
+                      <SkipForward size={14} />
                     </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Bottom Stage: Real-Time 2-Line Active Lyrics (60fps Word-by-Word Highlighting, CJK-Guarded) */}
+              <div
+                aria-live="polite"
+                className="rounded-2xl bg-white/[0.04] border border-white/[0.08] px-3.5 py-2.5 min-h-[60px] flex flex-col justify-center gap-1"
+              >
+                {currentTrack && primaryLine ? (
+                  <>
+                    <div
+                      className={`text-[13.5px] font-semibold leading-snug transition-all duration-300 ${
+                        isLineGap ? 'text-white/55 scale-[0.99]' : 'text-white scale-100'
+                      }`}
+                    >
+                      {primaryMeta && primaryMeta.words.length > 0 ? (
+                        (() => {
+                          let wSlot = 0;
+                          return (
+                            <span>
+                              {primaryMeta.tokens.map((tok, tIdx) => {
+                                if (tok.trim().length === 0) {
+                                  return <span key={tIdx}>{tok}</span>;
+                                }
+                                const wIdx = wSlot++;
+                                return (
+                                  <span
+                                    key={`${primaryLineIndex}_${tIdx}`}
+                                    ref={(el) => {
+                                      activeWordSpansRef.current[wIdx] = el;
+                                    }}
+                                    className="inline-block will-change-transform"
+                                    style={{
+                                      ['--p' as string]: isLineGap ? '0%' : '0%',
+                                      transition: 'filter 240ms ease-out',
+                                      backgroundImage:
+                                        'linear-gradient(90deg, #ffffff calc(var(--p, 0%) * 1.12 - 12%), rgba(255,255,255,0.36) calc(var(--p, 0%) * 1.12))',
+                                      WebkitBackgroundClip: 'text',
+                                      backgroundClip: 'text',
+                                      color: 'transparent',
+                                      WebkitTextFillColor: 'transparent',
+                                    }}
+                                  >
+                                    {tok}
+                                  </span>
+                                );
+                              })}
+                            </span>
+                          );
+                        })()
+                      ) : (
+                        <span className={isLineGap ? 'text-white/55' : 'text-white'}>
+                          {primaryLine.text}
+                        </span>
+                      )}
+                    </div>
+
+                    {secondaryLine ? (
+                      <p className="text-xs text-white/45 leading-snug truncate">
+                        {secondaryLine.text}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-white/35 leading-snug truncate">
+                        {isLineGap ? '♪ Menunggu bait berikutnya...' : '♪ Live Lyrics'}
+                      </p>
+                    )}
+                  </>
+                ) : currentTrack && cleanFallbackLyric ? (
+                  <>
+                    <p className="text-[13.5px] font-semibold text-white leading-snug line-clamp-2">
+                      {cleanFallbackLyric}
+                    </p>
+                  </>
+                ) : (
+                  <div className="flex flex-col justify-center gap-0.5">
+                    <p className="text-xs font-medium text-white/75 leading-snug">
+                      {currentTrack
+                        ? isLoading
+                          ? 'Menyiapkan lirik lagu...'
+                          : 'Lirik real-time belum tersedia untuk lagu ini'
+                        : 'Ketuk lagu untuk menampilkan lirik live'}
+                    </p>
+                    <p className="text-[11px] text-white/40 leading-snug">
+                      Geser ke atas atau ketuk luar untuk memperkecil
+                    </p>
                   </div>
                 )}
               </div>
