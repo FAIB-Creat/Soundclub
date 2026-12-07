@@ -122,7 +122,7 @@ interface SoundwayBackgroundPluginInterface {
 const MusicPlayback = registerPlugin<MusicPlaybackPluginInterface>('MusicPlayback');
 const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground');
 
-const NATIVE_FAILOVER_WATCHDOG_MS = 2500;
+const NATIVE_FAILOVER_WATCHDOG_MS = 1800;
 const HTML5_LOAD_TIMEOUT_MS = 4500;
 const HTML5_STALL_WATCHDOG_MS = 2800;
 const USER_TOGGLE_GUARD_MS = 450;
@@ -354,6 +354,25 @@ export function unlockNativeFailoverHtmlAudio(): void {
     }
   } catch {
     // ignore WebView unlock edge errors
+  }
+}
+
+/**
+ * Synchronously halts any currently playing native or failover HTML5 track and resets
+ * bridge failover state before switching to a new track (< 1ms).
+ */
+export function stopNativePlaybackImmediateForSwitch(): void {
+  bridgeSessionSeq += 1;
+  clearFailoverWatchdog();
+  clearHtmlLoadTimeout();
+  clearHtmlStallWatchdog();
+  stopFallbackHtmlAudio();
+  activeEngine = 'native';
+  nativeConfirmedPlaying = false;
+  sessionPositionSec = 0;
+  unlockNativeFailoverHtmlAudio();
+  if (isNativeAndroidPlatform()) {
+    void MusicPlayback.pause().catch(() => {});
   }
 }
 
@@ -669,7 +688,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       ) {
         return;
       }
-      // Native MediaPlayer stalled/muted for 2500ms -> immediately failover same URL to unlocked HTMLAudioElement
+      // Native MediaPlayer stalled/muted for 1800ms -> immediately failover same URL to unlocked HTMLAudioElement
       recordCandidateDiagnostic(
         idx,
         targetUrl,

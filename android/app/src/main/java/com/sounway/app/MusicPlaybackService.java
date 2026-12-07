@@ -204,9 +204,13 @@ public class MusicPlaybackService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
 
+    private static final long PREPARE_TIMEOUT_MS = 6000L;
+
     private MediaPlayer nativePlayer;
     private boolean nativePlayerPrepared = false;
     private volatile boolean takeoverActive = false;
+    @Nullable
+    private Runnable prepareTimeoutRunnable;
 
     private String currentTitle = "Soundway";
     private String currentArtist = "Pemutar Musik";
@@ -1060,8 +1064,16 @@ public class MusicPlaybackService extends Service {
         return dp(getIslandHeightDp());
     }
 
+    private void cancelPrepareTimeout() {
+        if (prepareTimeoutRunnable != null) {
+            mainHandler.removeCallbacks(prepareTimeoutRunnable);
+            prepareTimeoutRunnable = null;
+        }
+    }
+
     private void startNativeTakeoverPlayer(String streamUrl, long startPositionMs) {
         if (!isValidStreamUrl(streamUrl)) return;
+        cancelPrepareTimeout();
         takeoverActive = true;
         playbackWanted = true;
         isPlaying = false;
@@ -1140,6 +1152,7 @@ public class MusicPlaybackService extends Service {
 
             mp.setOnPreparedListener(player -> {
                 if (player != nativePlayer) return;
+                cancelPrepareTimeout();
                 nativePlayerPrepared = true;
                 isLoading = false;
                 int dur = player.getDuration();
@@ -1210,6 +1223,7 @@ public class MusicPlaybackService extends Service {
 
             mp.setOnErrorListener((player, what, extra) -> {
                 if (player != nativePlayer) return true;
+                cancelPrepareTimeout();
                 nativePlayerPrepared = false;
                 stopPositionTicker();
                 releaseLocks();
@@ -1225,7 +1239,28 @@ public class MusicPlaybackService extends Service {
             });
 
             mp.prepareAsync();
+
+            final MediaPlayer expectedMp = mp;
+            final long expectedStartMs = startPositionMs;
+            prepareTimeoutRunnable = () -> {
+                prepareTimeoutRunnable = null;
+                if (!takeoverActive || nativePlayer != expectedMp || nativePlayerPrepared) {
+                    return;
+                }
+                stopPositionTicker();
+                releaseLocks();
+                releaseNativePlayerOnly();
+                if (!tryNextBackupStream(expectedStartMs)) {
+                    isPlaying = false;
+                    isLoading = false;
+                    updateMediaSessionAndNotification();
+                    updateOutsideAppOverlay();
+                    emitStateToBridge("ERROR", "MediaPlayer prepare timeout (6000ms)");
+                }
+            };
+            mainHandler.postDelayed(prepareTimeoutRunnable, PREPARE_TIMEOUT_MS);
         } catch (Exception ex) {
+            cancelPrepareTimeout();
             nativePlayerPrepared = false;
             releaseLocks();
             if (!tryNextBackupStream(startPositionMs)) {
@@ -1277,6 +1312,7 @@ public class MusicPlaybackService extends Service {
     }
 
     private void pauseNativeTakeoverPlayback() {
+        cancelPrepareTimeout();
         playbackWanted = false;
         isPlaying = false;
         isLoading = false;
@@ -1299,6 +1335,7 @@ public class MusicPlaybackService extends Service {
     }
 
     private void stopNativeTakeoverPlayer() {
+        cancelPrepareTimeout();
         takeoverActive = false;
         isPlaying = false;
         isLoading = false;
@@ -2579,6 +2616,7 @@ public class MusicPlaybackService extends Service {
     @Override
     public void onDestroy() {
         activeInstance = null;
+        cancelPrepareTimeout();
         unregisterScreenStateReceiver();
         stopNativeTakeoverPlayer();
         removeOutsideAppOverlay();

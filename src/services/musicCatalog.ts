@@ -69,10 +69,10 @@ const INVIDIOUS_INSTANCES = [
   'https://yewtu.be',
 ];
 
-const PARALLEL_RACE_TIMEOUT_MS = 2500;
+const PARALLEL_RACE_TIMEOUT_MS = 3800;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 3 * 60 * 60 * 1000;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v1';
+const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_clean';
 
 interface CachedStreamEntry {
   streamUrl: string;
@@ -106,9 +106,32 @@ function persistStreamCacheToStorage(): void {
   }
 }
 
+export function purgeLegacyStreamCaches(): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (
+        (k.startsWith('soundway_stream_cache') && k !== STREAM_CACHE_STORAGE_KEY) ||
+        k.startsWith('soundclub_stream_cache')
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+
 function hydrateStreamCacheFromStorage(): void {
   if (streamCacheHydrated) return;
   streamCacheHydrated = true;
+  purgeLegacyStreamCaches();
   if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
   try {
     const raw = localStorage.getItem(STREAM_CACHE_STORAGE_KEY);
@@ -2056,11 +2079,13 @@ const PRESERVED_USER_STORAGE_KEYS = new Set([
   'soundway_night_comfort',
   'soundway_auto_skip',
   'soundway_home_tracks_cache_v1',
+  STREAM_CACHE_STORAGE_KEY,
   VIRAL_DATA_VERSION_STORAGE_KEY,
   LATIN_CATALOG_VERSION_KEY,
 ]);
 
 export function purgeStaleSearchCatalogCaches(): boolean {
+  purgeLegacyStreamCaches();
   if (typeof localStorage === 'undefined') return false;
   try {
     const marker = localStorage.getItem(LATIN_CATALOG_VERSION_KEY);
@@ -3810,39 +3835,45 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       : undefined
   );
 
-  // 2. Client-side Multi-Source Parallel Race (YouTube IOS HLS, Bilibili, SoundCloud, JioSaavn, NetEase, Audius, Invidious/Piped)
+  // 2. Client-side Multi-Source First-Winner Parallel Race (YouTube IOS HLS/TV, Bilibili, Invidious Pool, Piped, JioSaavn)
   let resolvedStreamHeaders: Record<string, string> | undefined;
   let resolvedStreamHeadersByUrl: Record<string, Record<string, string>> | undefined;
   let resolvedSkipSegments: Array<{ start: number; end: number }> | undefined;
-  let multiSourceClientPromise: ReturnType<typeof resolveAudioStreamMultiSource> | null = null;
+
   if (collectedUrls.length === 0 && !isWebServerOrigin()) {
-    if (officialDuration <= 20) {
+    if (officialDuration <= 20 && track.duration <= 45) {
       officialDuration = await resolveOfficialStudioDurationClient(track);
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     }
     const targetDuration =
       officialDuration > 20
         ? officialDuration
+        : track.duration > 45
+        ? Math.round(track.duration)
         : track.source !== 'piped' && track.duration > 20
         ? Math.round(track.duration)
         : 0;
     if (officialDuration > 20) {
       resolvedDuration = officialDuration;
     }
-    multiSourceClientPromise = resolveAudioStreamMultiSource(
-      `${track.title} ${track.artist}`.trim(),
-      collectedVideoIds[0] || (track.source === 'piped' ? track.pipedVideoId : undefined),
-      {
-        expectedTitle: track.title,
-        expectedDurationSec: targetDuration,
-      }
-    ).catch(() => null);
 
-    const runClientSearchTier = async (queries: string[], maxDiffSec: number): Promise<string[]> => {
+    interface ClientRaceWinner {
+      urls: string[];
+      duration: number;
+      headers?: Record<string, string>;
+      headersByUrl?: Record<string, Record<string, string>>;
+      skipSegments?: Array<{ start: number; end: number }>;
+    }
+
+    const runClientSearchTier = async (
+      queries: string[],
+      maxDiffSec: number,
+      tierSig?: AbortSignal
+    ): Promise<string[]> => {
       const settled = await Promise.allSettled(
-        queries.filter(Boolean).slice(0, 2).map((q) => searchPiped(q, 8, signal))
+        queries.filter(Boolean).slice(0, 2).map((q) => searchPiped(q, 8, tierSig))
       );
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (tierSig?.aborted || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const pooled = deduplicateTracks(
         settled.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
       );
@@ -3869,14 +3900,15 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
 
     const verifyClientCandidateStreams = async (
       vids: string[],
-      tightToleranceSec: number
-    ): Promise<{ urls: string[]; duration: number } | null> => {
+      tightToleranceSec: number,
+      verifySig?: AbortSignal
+    ): Promise<ClientRaceWinner | null> => {
       const batch = vids.slice(0, 3);
       if (batch.length === 0) return null;
-      let bestWithin4s: { urls: string[]; duration: number } | null = null;
+      let bestWithin4s: ClientRaceWinner | null = null;
       const batchCtrl = new AbortController();
       const onOuterAbort = () => batchCtrl.abort();
-      signal?.addEventListener('abort', onOuterAbort, { once: true });
+      verifySig?.addEventListener('abort', onOuterAbort, { once: true });
       try {
         return await Promise.any(
           batch.map(async (vid) => {
@@ -3918,24 +3950,23 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         return bestWithin4s;
       } finally {
-        signal?.removeEventListener('abort', onOuterAbort);
+        verifySig?.removeEventListener('abort', onOuterAbort);
         batchCtrl.abort();
       }
     };
 
-    const resolveJioSaavnStreamClient = async (): Promise<{
-      urls: string[];
-      duration: number;
-    } | null> => {
+    const resolveJioSaavnStreamClient = async (
+      raceSig?: AbortSignal
+    ): Promise<ClientRaceWinner | null> => {
       const cleanQuery = [track.artist, track.title].filter(Boolean).join(' ').trim() || query;
-      if (!cleanQuery || signal?.aborted) return null;
+      if (!cleanQuery || raceSig?.aborted || signal?.aborted) return null;
       const saavnEndpoints = [
         `https://saavn.dev/api/search/songs?query=${encodeURIComponent(cleanQuery)}&limit=5`,
         `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(cleanQuery)}&limit=5`,
       ];
       try {
         return await raceParallelEndpoints(
-          saavnEndpoints.map((endpoint) => async (raceSig) => {
+          saavnEndpoints.map((endpoint) => async (epSig) => {
             const res = await fetchJsonWithTimeout<{
               data?: {
                 results?: Array<{
@@ -3946,7 +3977,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
                   downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
                 }>;
               };
-            }>(endpoint, PARALLEL_RACE_TIMEOUT_MS, raceSig);
+            }>(endpoint, PARALLEL_RACE_TIMEOUT_MS, epSig);
             if (!res.ok || !res.data) throw new Error('JioSaavn unavailable');
             const list = Array.isArray(res.data.data?.results) ? res.data.data.results : [];
             for (const item of list) {
@@ -3991,106 +4022,82 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
             throw new Error('No JioSaavn stream match');
           }),
           PARALLEL_RACE_TIMEOUT_MS,
-          signal
+          raceSig
         );
       } catch (err) {
-        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        if (signal?.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
         return null;
       }
     };
 
-    const jioSaavnClientPromise = resolveJioSaavnStreamClient();
+    const raceCtrl = new AbortController();
+    const onOuterAbort = () => raceCtrl.abort();
+    signal?.addEventListener('abort', onOuterAbort, { once: true });
+    const raceTimer = setTimeout(() => raceCtrl.abort(), PARALLEL_RACE_TIMEOUT_MS);
 
-    const resolveAudiusStreamClient = async (): Promise<{
-      urls: string[];
-      duration: number;
-    } | null> => {
-      try {
-        const cleanQuery = `${track.title} ${track.artist}`.trim();
-        const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(cleanQuery)}&app_name=Soundway`;
-        const res = await fetchJsonWithTimeout<{
-          data?: Array<{
-            id?: string;
-            title?: string;
-            duration?: number;
-            user?: { name?: string };
-          }>;
-        }>(url, PARALLEL_RACE_TIMEOUT_MS, signal);
-        if (!res.ok || !res.data?.data?.length) return null;
-        for (const item of res.data.data.slice(0, 5)) {
-          if (!item.id) continue;
-          const dur = Number(item.duration) || 0;
-          if (dur < 75 || dur > 480) continue;
-          if (!isValidStudioMatch(item.title || '', dur, track.title, targetDuration)) {
-            continue;
-          }
-          if (officialDuration > 20 && !isStrictVerifiedStreamDuration(dur, officialDuration, HARD_MAX_DURATION_DIFF_SEC)) {
-            continue;
-          }
-          const normItemTitle = (item.title || '').toLowerCase();
-          const normTrackTitle = track.title.toLowerCase().split('(')[0].trim();
-          if (normItemTitle.includes(normTrackTitle) || normTrackTitle.includes(normItemTitle)) {
-            return {
-              urls: [`https://api.audius.co/v1/tracks/${item.id}/stream?app_name=Soundway`],
-              duration: dur || officialDuration || track.duration,
-            };
-          }
-        }
-        return null;
-      } catch (err) {
-        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-          throw new DOMException('Aborted', 'AbortError');
-        }
-        return null;
-      }
-    };
-
-    const audiusClientPromise = resolveAudiusStreamClient();
-
-    // Tier 1: parallel 2.5s tight match on Piped/Invidious search+stream raced directly against JioSaavn & Audius
     let tierIds: string[] = collectedVideoIds.length > 0 ? [...collectedVideoIds] : [];
-    const tier1PipedTask = (async (): Promise<{ urls: string[]; duration: number }> => {
+    const tier1PipedTask = (async (): Promise<ClientRaceWinner> => {
       if (tierIds.length === 0) {
-        tierIds = await runClientSearchTier([studioQueries[0] || query, studioQueries[1] || ''], 1.5);
+        tierIds = await runClientSearchTier(
+          [studioQueries[0] || query, studioQueries[1] || ''],
+          1.5,
+          raceCtrl.signal
+        );
       }
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (raceCtrl.signal.aborted || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       if (tierIds.length === 0) throw new Error('No tier1 video candidates');
-      const res = await verifyClientCandidateStreams(tierIds, 1.5);
+      const res = await verifyClientCandidateStreams(tierIds, 1.5, raceCtrl.signal);
       if (!res || res.urls.length === 0) throw new Error('No tier1 Piped/Invidious stream');
       return res;
     })();
 
-    let chosenMeta: { urls: string[]; duration: number } | null = null;
+    const multiSourceTask = (async (): Promise<ClientRaceWinner> => {
+      const res = await resolveAudioStreamMultiSource(
+        `${track.title} ${track.artist}`.trim(),
+        collectedVideoIds[0] || (track.source === 'piped' ? track.pipedVideoId : undefined),
+        {
+          expectedTitle: track.title,
+          expectedDurationSec: targetDuration,
+          signal: raceCtrl.signal,
+        }
+      );
+      const primary = res?.primaryUrl || res?.url || '';
+      if (!primary || isPreviewAudioUrl(primary)) {
+        throw new Error('No full-track multiSource stream');
+      }
+      const rawList =
+        res?.candidateUrls && res.candidateUrls.length > 0
+          ? res.candidateUrls
+          : [primary, ...(res?.backupUrls || [])];
+      const cleanUrls = rawList.filter((u) => Boolean(u) && !isPreviewAudioUrl(u));
+      if (cleanUrls.length === 0) throw new Error('Empty multiSource URLs');
+      return {
+        urls: cleanUrls,
+        duration: res?.durationSec || officialDuration || track.duration,
+        ...(res?.headers ? { headers: res.headers } : {}),
+        ...(res?.headersByUrl ? { headersByUrl: res.headersByUrl } : {}),
+        ...(res?.skipSegments?.length ? { skipSegments: res.skipSegments } : {}),
+      };
+    })();
+
+    const jioSaavnTask = (async (): Promise<ClientRaceWinner> => {
+      const res = await resolveJioSaavnStreamClient(raceCtrl.signal);
+      if (!res || res.urls.length === 0) throw new Error('No JioSaavn stream');
+      return res;
+    })();
+
+    let chosenMeta: ClientRaceWinner | null = null;
     try {
-      chosenMeta = await Promise.any([
-        multiSourceClientPromise.then((res) => {
-          const primary = res?.primaryUrl || res?.url || '';
-          if (!primary || isPreviewAudioUrl(primary)) {
-            throw new Error('No full-track multiSource stream');
-          }
-          const rawList =
-            res?.candidateUrls && res.candidateUrls.length > 0
-              ? res.candidateUrls
-              : [primary, ...(res?.backupUrls || [])];
-          return {
-            urls: rawList.filter((u) => Boolean(u) && !isPreviewAudioUrl(u)),
-            duration: res?.durationSec || officialDuration || track.duration,
-          };
-        }),
-        tier1PipedTask,
-        jioSaavnClientPromise.then((res) => {
-          if (!res || res.urls.length === 0) throw new Error('No JioSaavn stream');
-          return res;
-        }),
-        audiusClientPromise.then((res) => {
-          if (!res || res.urls.length === 0) throw new Error('No Audius stream');
-          return res;
-        }),
-      ]);
+      // First-winner wins immediately — cancel all slower losers on resolve
+      chosenMeta = await Promise.any([multiSourceTask, tier1PipedTask, jioSaavnTask]);
     } catch {
       chosenMeta = null;
+    } finally {
+      clearTimeout(raceTimer);
+      signal?.removeEventListener('abort', onOuterAbort);
+      raceCtrl.abort();
     }
 
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -4099,13 +4106,14 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     if (!chosenMeta && !signal?.aborted) {
       const tier2Ids = await runClientSearchTier(
         [studioQueries[2] || studioQueries[0] || '', studioQueries[3] || ''],
-        HARD_MAX_DURATION_DIFF_SEC
+        HARD_MAX_DURATION_DIFF_SEC,
+        signal
       );
       for (const vid of tier2Ids) {
         if (!collectedVideoIds.includes(vid)) collectedVideoIds.push(vid);
       }
       if (tier2Ids.length > 0) {
-        chosenMeta = await verifyClientCandidateStreams(tier2Ids, HARD_MAX_DURATION_DIFF_SEC);
+        chosenMeta = await verifyClientCandidateStreams(tier2Ids, HARD_MAX_DURATION_DIFF_SEC, signal);
       }
     } else {
       for (const vid of tierIds) {
@@ -4113,55 +4121,25 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       }
     }
 
-    const mergedClientUrls: string[] = [];
-    const appendCandidateUrl = (u?: string) => {
-      if (u && !isPreviewAudioUrl(u) && !mergedClientUrls.includes(u)) mergedClientUrls.push(u);
-    };
-
-    const multiResolved = multiSourceClientPromise
-      ? await multiSourceClientPromise.catch(() => null)
-      : null;
-
-    const multiCandidates = multiResolved
-      ? (multiResolved.candidateUrls && multiResolved.candidateUrls.length > 0
-          ? multiResolved.candidateUrls
-          : [multiResolved.primaryUrl || multiResolved.url, ...(multiResolved.backupUrls || [])])
-      : [];
-
-    if (multiResolved?.headersByUrl) {
-      resolvedStreamHeadersByUrl = { ...multiResolved.headersByUrl };
-    }
-    if (multiResolved?.skipSegments?.length) {
-      resolvedSkipSegments = multiResolved.skipSegments;
-    }
-
-    if (multiCandidates.length > 0) {
-      for (const u of multiCandidates) {
-        appendCandidateUrl(u);
-      }
-      if (multiResolved?.durationSec && multiResolved.durationSec >= 75) {
-        resolvedDuration = multiResolved.durationSec;
-      }
-    }
     if (chosenMeta && chosenMeta.urls.length > 0) {
       for (const u of chosenMeta.urls) {
-        appendCandidateUrl(u);
+        if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) {
+          collectedUrls.push(u);
+        }
       }
-      if (!resolvedDuration && chosenMeta.duration >= 75) {
+      if (chosenMeta.duration >= 75) {
         resolvedDuration = chosenMeta.duration;
       }
-    }
-
-    for (const u of mergedClientUrls) {
-      if (!isPreviewAudioUrl(u) && !collectedUrls.includes(u)) collectedUrls.push(u);
-    }
-    if (collectedUrls.length > 0) {
-      resolvedStreamHeaders =
-        resolvedStreamHeadersByUrl?.[collectedUrls[0]] ||
-        (multiResolved?.headers &&
-        (multiResolved.primaryUrl || multiResolved.url) === collectedUrls[0]
-          ? multiResolved.headers
-          : undefined);
+      if (chosenMeta.headersByUrl) {
+        resolvedStreamHeadersByUrl = { ...chosenMeta.headersByUrl };
+      }
+      if (chosenMeta.skipSegments?.length) {
+        resolvedSkipSegments = chosenMeta.skipSegments;
+      }
+      if (collectedUrls.length > 0) {
+        resolvedStreamHeaders =
+          resolvedStreamHeadersByUrl?.[collectedUrls[0]] || chosenMeta.headers;
+      }
     }
   }
 
@@ -4180,6 +4158,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         {
           expectedTitle: track.title,
           expectedDurationSec: targetDurForFallback,
+          signal,
         }
       );
       const fallbackPrimary = fallbackResolved?.primaryUrl || fallbackResolved?.url || '';
@@ -4208,24 +4187,6 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       }
     } catch {
       // ignore
-    }
-  } else if (multiSourceClientPromise && collectedUrls.length > 0) {
-    const multiWinner = await multiSourceClientPromise.catch(() => null);
-    if (multiWinner?.headersByUrl) {
-      resolvedStreamHeadersByUrl = {
-        ...(resolvedStreamHeadersByUrl || {}),
-        ...multiWinner.headersByUrl,
-      };
-    }
-    if (multiWinner?.skipSegments?.length && !resolvedSkipSegments?.length) {
-      resolvedSkipSegments = multiWinner.skipSegments;
-    }
-    if (!resolvedStreamHeaders) {
-      resolvedStreamHeaders =
-        resolvedStreamHeadersByUrl?.[collectedUrls[0]] ||
-        (multiWinner?.headers && multiWinner.url === collectedUrls[0]
-          ? multiWinner.headers
-          : undefined);
     }
   }
 
@@ -4537,6 +4498,19 @@ export async function resolveTrackPlayable(
       }
     );
   });
+}
+
+export async function prewarmNextTrackMetadataOnly(
+  track: Track | null | undefined,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!track || track.source === 'local' || signal?.aborted) return;
+  if (getValidCachedStreamEntry(track)) return;
+  try {
+    await resolveTrackPlayable(track, signal);
+  } catch {
+    // ignore prewarm cancellation or transient network failure
+  }
 }
 
 export function prefetchTracksInBackground(_tracks: Track[]): void {

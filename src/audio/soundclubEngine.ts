@@ -18,6 +18,7 @@ import {
   seekNativeStream,
   setNativePlaybackSpeed,
   setNativeVolume,
+  stopNativePlaybackImmediateForSwitch,
   unlockNativeFailoverHtmlAudio,
   type NativePlaybackStateEvent,
 } from '../services/nativePlaybackBridge';
@@ -670,7 +671,8 @@ class SoundclubAudioEngine {
       if (idleSlot && !idleSlot.el.getAttribute('src')) {
         try {
           idleSlot.activeToken = -1;
-          idleSlot.el.muted = true;
+          idleSlot.el.muted = false;
+          idleSlot.el.volume = this.getMasterVolumeScale();
           idleSlot.el.src =
             'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
           idleSlot.el.play().catch(() => {});
@@ -2889,6 +2891,9 @@ class SoundclubAudioEngine {
     this.clearStallWatchdog();
     this.stopBackgroundKeepAlive();
     this.stopNativeProgressTicker();
+    if (isNativeAndroidPlatform()) {
+      stopNativePlaybackImmediateForSwitch();
+    }
     this.nativeAudioActive = false;
     this.nativeActiveUrl = '';
     this.nativeLastTickPerfMs = 0;
@@ -2924,6 +2929,9 @@ class SoundclubAudioEngine {
     this.ytActiveToken = -1;
     this.clearStallWatchdog();
     this.stopNativeProgressTicker();
+    if (isNativeAndroidPlatform()) {
+      stopNativePlaybackImmediateForSwitch();
+    }
     this.nativeAudioActive = false;
     this.nativeActiveUrl = '';
     this.nativeLastTickPerfMs = 0;
@@ -2942,44 +2950,15 @@ class SoundclubAudioEngine {
     this.clearYouTubeTimers();
     this.stopYouTubePlayer();
 
-    let fadingChannelId: ChannelId | null = null;
     for (const channelId of ['A', 'B', 'PLAIN'] as const) {
       const slot = this.channels[channelId];
       if (!slot) continue;
-      // Lock token immediately so stale events from previous audio never fire
+      // Stop previous HTML5 audio synchronously on manual switch for instant <300ms feel
       slot.activeToken = -1;
-
-      const hasAudioPlaying =
-        Boolean(slot.el.getAttribute('src')) && !slot.el.paused && slot.currentGain > 0.01;
-      if (hasAudioPlaying) {
-        fadingChannelId = channelId;
-        if (slot.cleanupTimer === null) {
-          const fromGain = slot.gainNode ? slot.gainNode.gain.value : slot.el.volume;
-          this.animateChannelGain(
-            slot,
-            fromGain,
-            0,
-            MANUAL_MICRO_FADEOUT_MS,
-            () => {
-              if (slot.activeToken === -1) {
-                this.stopAndResetSlot(slot);
-              }
-            },
-            'linear'
-          );
-        }
-      } else {
-        this.stopAndResetSlot(slot);
-      }
+      this.stopAndResetSlot(slot);
     }
 
-    if (fadingChannelId) {
-      this.activeChannelId = fadingChannelId === 'A' ? 'B' : 'A';
-      const incomingSlot = this.channels[this.activeChannelId];
-      if (incomingSlot && incomingSlot.cleanupTimer === null) {
-        this.stopAndResetSlot(incomingSlot);
-      }
-    } else if (this.activeChannelId === 'PLAIN') {
+    if (this.activeChannelId === 'PLAIN') {
       this.activeChannelId = 'A';
     }
     this.forcePlainUrl = null;

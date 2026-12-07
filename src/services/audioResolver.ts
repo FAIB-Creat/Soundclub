@@ -5,7 +5,6 @@ export type ResolvedAudioSource =
   | 'soundcloud'
   | 'youtube_innertube'
   | 'bilibili'
-  | 'audius'
   | 'invidious'
   | 'netease'
   | 'piped';
@@ -30,15 +29,17 @@ export interface ResolvedAudioStream {
 export interface ResolveAudioOptions {
   expectedTitle?: string;
   expectedDurationSec?: number | null;
+  signal?: AbortSignal;
 }
 
-const STEP_B_TIMEOUT_MS = 5000;
-const STEP_B_COLLECT_GRACE_MS = 250;
-const YOUTUBE_SEARCH_TIMEOUT_MS = 2400;
-const YOUTUBE_PLAYER_TIMEOUT_MS = 3000;
-const PATH_STEP_TIMEOUT_MS = 3000;
-const RANGE_VERIFY_TIMEOUT_MS = 2000;
-const SPONSORBLOCK_TIMEOUT_MS = 1400;
+const STEP_B_TIMEOUT_MS = 3800;
+const YOUTUBE_SEARCH_TIMEOUT_MS = 2200;
+const YOUTUBE_PLAYER_TIMEOUT_MS = 2600;
+const PATH_STEP_TIMEOUT_MS = 2600;
+const RANGE_VERIFY_TIMEOUT_MS = 1400;
+const SPONSORBLOCK_TIMEOUT_MS = 900;
+const INVIDIOUS_HEALTH_CACHE_KEY = 'soundway_invidious_health_pool_v1';
+const INVIDIOUS_HEALTH_TTL_MS = 6 * 60 * 60 * 1000;
 const MIN_FULL_TRACK_DURATION_MS = 75_000;
 const MIN_FULL_TRACK_DURATION_SEC = 75;
 const MAX_FULL_TRACK_DURATION_SEC = 480;
@@ -66,6 +67,9 @@ const INVIDIOUS_PROXIED_INSTANCES = [
   'https://yewtu.be',
   'https://invidious.privacyredirect.com',
 ];
+
+let memInvidiousPool: { instances: string[]; expiresAt: number } | null = null;
+let invidiousPoolInFlight: Promise<string[]> | null = null;
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
@@ -142,25 +146,42 @@ function filterBrowserSafeHeaders(headers: Record<string, string>): Record<strin
   return safe;
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs = STEP_B_TIMEOUT_MS): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = STEP_B_TIMEOUT_MS,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
   return new Promise<T>((resolve, reject) => {
     let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       reject(new Error(`Timeout after ${timeoutMs}ms`));
     }, timeoutMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (val) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         resolve(val);
       },
       (err) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         reject(err);
       }
     );
@@ -175,8 +196,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs = STEP_B_TIMEOUT_MS): Pro
 async function httpGetJson<T>(
   url: string,
   timeoutMs = PATH_STEP_TIMEOUT_MS,
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  signal?: AbortSignal
 ): Promise<T | null> {
+  if (signal?.aborted) return null;
   if (isNativeCapacitor() && typeof CapacitorHttp?.get === 'function') {
     try {
       const res = await withTimeout(
@@ -190,7 +213,8 @@ async function httpGetJson<T>(
           connectTimeout: timeoutMs,
           readTimeout: timeoutMs,
         }),
-        timeoutMs
+        timeoutMs,
+        signal
       );
       if (res && res.status >= 200 && res.status < 300 && res.data !== undefined && res.data !== null) {
         if (typeof res.data === 'string') {
@@ -204,13 +228,16 @@ async function httpGetJson<T>(
         }
       }
     } catch {
+      if (signal?.aborted) return null;
       // Automatic fallback to fetch() below
     }
   }
 
-  if (typeof fetch !== 'function') return null;
+  if (typeof fetch !== 'function' || signal?.aborted) return null;
 
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const onOuterAbort = () => ctrl?.abort();
+  signal?.addEventListener('abort', onOuterAbort, { once: true });
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
     const reqHeaders = filterBrowserSafeHeaders({
@@ -228,6 +255,7 @@ async function httpGetJson<T>(
   } catch {
     return null;
   } finally {
+    signal?.removeEventListener('abort', onOuterAbort);
     if (timer) clearTimeout(timer);
   }
 }
@@ -239,8 +267,10 @@ async function httpGetJson<T>(
 async function httpGetText(
   url: string,
   timeoutMs = PATH_STEP_TIMEOUT_MS,
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  signal?: AbortSignal
 ): Promise<string | null> {
+  if (signal?.aborted) return null;
   if (isNativeCapacitor() && typeof CapacitorHttp?.get === 'function') {
     try {
       const res = await withTimeout(
@@ -255,19 +285,23 @@ async function httpGetText(
           readTimeout: timeoutMs,
           responseType: 'text',
         }),
-        timeoutMs
+        timeoutMs,
+        signal
       );
       if (res && res.status >= 200 && res.status < 300 && typeof res.data === 'string') {
         return res.data;
       }
     } catch {
+      if (signal?.aborted) return null;
       // Automatic fallback to fetch() below
     }
   }
 
-  if (typeof fetch !== 'function') return null;
+  if (typeof fetch !== 'function' || signal?.aborted) return null;
 
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const onOuterAbort = () => ctrl?.abort();
+  signal?.addEventListener('abort', onOuterAbort, { once: true });
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
     const reqHeaders = filterBrowserSafeHeaders({
@@ -285,6 +319,7 @@ async function httpGetText(
   } catch {
     return null;
   } finally {
+    signal?.removeEventListener('abort', onOuterAbort);
     if (timer) clearTimeout(timer);
   }
 }
@@ -297,8 +332,10 @@ async function httpPostJson<T>(
   url: string,
   body: Record<string, unknown>,
   headers: Record<string, string>,
-  timeoutMs = PATH_STEP_TIMEOUT_MS
+  timeoutMs = PATH_STEP_TIMEOUT_MS,
+  signal?: AbortSignal
 ): Promise<T | null> {
+  if (signal?.aborted) return null;
   if (isNativeCapacitor() && typeof CapacitorHttp?.post === 'function') {
     try {
       const res = await withTimeout(
@@ -313,7 +350,8 @@ async function httpPostJson<T>(
           connectTimeout: timeoutMs,
           readTimeout: timeoutMs,
         }),
-        timeoutMs
+        timeoutMs,
+        signal
       );
       if (res && res.status >= 200 && res.status < 300 && res.data !== undefined && res.data !== null) {
         if (typeof res.data === 'string') {
@@ -327,13 +365,16 @@ async function httpPostJson<T>(
         }
       }
     } catch {
+      if (signal?.aborted) return null;
       // Automatic fallback to fetch() below
     }
   }
 
-  if (typeof fetch !== 'function') return null;
+  if (typeof fetch !== 'function' || signal?.aborted) return null;
 
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const onOuterAbort = () => ctrl?.abort();
+  signal?.addEventListener('abort', onOuterAbort, { once: true });
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
     const reqHeaders = filterBrowserSafeHeaders({
@@ -352,6 +393,7 @@ async function httpPostJson<T>(
   } catch {
     return null;
   } finally {
+    signal?.removeEventListener('abort', onOuterAbort);
     if (timer) clearTimeout(timer);
   }
 }
@@ -625,9 +667,93 @@ export async function fetchSponsorBlockSegments(videoId?: string): Promise<SkipS
   }
 }
 
+function readCachedInvidiousPool(): string[] | null {
+  if (memInvidiousPool && memInvidiousPool.expiresAt > Date.now() && memInvidiousPool.instances.length > 0) {
+    return memInvidiousPool.instances;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(INVIDIOUS_HEALTH_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { instances?: string[]; expiresAt?: number };
+        if (
+          Array.isArray(parsed?.instances) &&
+          parsed.instances.length > 0 &&
+          typeof parsed.expiresAt === 'number' &&
+          parsed.expiresAt > Date.now()
+        ) {
+          memInvidiousPool = { instances: parsed.instances, expiresAt: parsed.expiresAt };
+          return parsed.instances;
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+async function getHealthyInvidiousInstances(signal?: AbortSignal): Promise<string[]> {
+  const cached = readCachedInvidiousPool();
+  if (cached) return cached;
+
+  if (!invidiousPoolInFlight) {
+    invidiousPoolInFlight = (async () => {
+      try {
+        const raw = await httpGetJson<
+          Array<
+            [
+              string,
+              {
+                api?: boolean;
+                type?: string;
+                uri?: string;
+                monitor?: { uptime?: number; dailyRatios?: Array<{ ratio?: string }> };
+              }
+            ]
+          >
+        >('https://api.invidious.io/instances.json?sort_by=health', 2000, {}, signal);
+
+        if (Array.isArray(raw)) {
+          const picked: string[] = [];
+          for (const entry of raw) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [domain, meta] = entry;
+            if (!meta || meta.api !== true || meta.type !== 'https') continue;
+            const candidate = (meta.uri || `https://${domain}`).replace(/\/+$/, '');
+            if (candidate.startsWith('https://') && !picked.includes(candidate)) {
+              picked.push(candidate);
+            }
+            if (picked.length >= 4) break;
+          }
+          if (picked.length > 0) {
+            const payload = { instances: picked, expiresAt: Date.now() + INVIDIOUS_HEALTH_TTL_MS };
+            memInvidiousPool = payload;
+            try {
+              if (typeof localStorage !== 'undefined') {
+                localStorage.setItem(INVIDIOUS_HEALTH_CACHE_KEY, JSON.stringify(payload));
+              }
+            } catch {
+              // ignore quota errors
+            }
+            return picked;
+          }
+        }
+      } catch {
+        // fallback to static healthy instances
+      } finally {
+        invidiousPoolInFlight = null;
+      }
+      return INVIDIOUS_PROXIED_INSTANCES;
+    })();
+  }
+
+  return await invidiousPoolInFlight;
+}
+
 /**
- * Full-Track Source 1:
- * Invidious Proxied Full-Track (`local=true` bypasses YouTube IP/poToken block).
+ * Full-Track Source:
+ * Live Health-Checked Invidious Pool (`local=true` itag=18 / itag=140).
  */
 async function resolveFromSingleInvidiousProxied(
   instance: string,
@@ -647,7 +773,9 @@ async function resolveFromSingleInvidiousProxied(
         Array<{ videoId?: string; title?: string; lengthSeconds?: number }>
       >(
         `${instance}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
-        PATH_STEP_TIMEOUT_MS
+        PATH_STEP_TIMEOUT_MS,
+        {},
+        opts?.signal
       );
       const list = Array.isArray(results) ? results : [];
       const requestedTitle = opts?.expectedTitle || query;
@@ -656,7 +784,7 @@ async function resolveFromSingleInvidiousProxied(
           item?.videoId &&
           /^[a-zA-Z0-9_-]{11}$/.test(item.videoId) &&
           typeof item.lengthSeconds === 'number' &&
-          item.lengthSeconds >= MIN_FULL_TRACK_DURATION_SEC &&
+          item.lengthSeconds > MIN_FULL_TRACK_DURATION_SEC &&
           item.lengthSeconds <= MAX_FULL_TRACK_DURATION_SEC &&
           isValidStudioMatch(
             item.title || '',
@@ -675,24 +803,28 @@ async function resolveFromSingleInvidiousProxied(
       throw new Error(`No studio Invidious hit on ${instance}`);
     }
 
-    const proxied140 = `${instance}/latest_version?id=${encodeURIComponent(
-      targetVideoId
-    )}&itag=140&local=true`;
     const proxied18 = `${instance}/latest_version?id=${encodeURIComponent(
       targetVideoId
     )}&itag=18&local=true`;
+    const proxied140 = `${instance}/latest_version?id=${encodeURIComponent(
+      targetVideoId
+    )}&itag=140&local=true`;
 
+    const skipPromise = fetchSponsorBlockSegments(targetVideoId).catch(() => []);
     if (isNodeRuntime()) {
-      const ok = await verifyStreamReachable(proxied140, { 'User-Agent': WEB_USER_AGENT });
+      const ok = await verifyStreamReachable(proxied18, { 'User-Agent': WEB_USER_AGENT });
       if (!ok) {
         throw new Error(`Invidious local=true stream unreachable on ${instance}`);
       }
     }
 
-    const skipSegments = await fetchSponsorBlockSegments(targetVideoId);
+    const skipSegments = await Promise.race([
+      skipPromise,
+      new Promise<SkipSegment[]>((resolve) => setTimeout(() => resolve([]), 250)),
+    ]);
 
     return buildResolvedStream(
-      [proxied140, proxied18],
+      [proxied18, proxied140],
       'invidious',
       lengthSec >= MIN_FULL_TRACK_DURATION_SEC ? lengthSec : undefined,
       { 'User-Agent': WEB_USER_AGENT },
@@ -710,93 +842,20 @@ async function resolveFromInvidiousProxiedPool(
   opts?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream | null> {
   try {
+    const instances = await Promise.race([
+      getHealthyInvidiousInstances(opts?.signal),
+      new Promise<string[]>((resolve) =>
+        setTimeout(() => resolve(INVIDIOUS_PROXIED_INSTANCES), 900)
+      ),
+    ]);
     return await Promise.any(
-      INVIDIOUS_PROXIED_INSTANCES.map((instance) =>
+      instances.slice(0, 4).map((instance) =>
         resolveFromSingleInvidiousProxied(instance, query, preferredVideoId, opts)
       )
     );
   } catch {
     return null;
   }
-}
-
-/**
- * Full-Track Source 2:
- * Audius Open Streaming API (75s..480s studio tracks).
- */
-async function resolveFromAudiusApi(
-  query: string,
-  opts?: ResolveAudioOptions
-): Promise<ResolvedAudioStream | null> {
-  const queryTokens = normalizeQueryTokens(query);
-  const requestedTitle = opts?.expectedTitle || query;
-  const endpoints = [
-    `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(
-      query
-    )}&limit=5`,
-    `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(
-      query
-    )}&limit=5&app_name=Soundway`,
-  ];
-
-  for (const endpoint of endpoints) {
-    try {
-      const json = await httpGetJson<{
-        data?: Array<{
-          id?: string;
-          title?: string;
-          duration?: number;
-          user?: { name?: string };
-        }>;
-      }>(endpoint, PATH_STEP_TIMEOUT_MS);
-
-      const items = Array.isArray(json?.data) ? json.data : [];
-      const scored = items
-        .filter(
-          (item) =>
-            Boolean(item?.id) &&
-            typeof item.duration === 'number' &&
-            isValidStudioMatch(
-              item.title || '',
-              item.duration,
-              requestedTitle,
-              opts?.expectedDurationSec
-            )
-        )
-        .map((item) => {
-          const meta = `${item.title || ''} ${item.user?.name || ''}`.toLowerCase();
-          let matchedTokens = 0;
-          for (const tok of queryTokens) {
-            if (meta.includes(tok)) matchedTokens += 1;
-          }
-          return {
-            id: String(item.id),
-            durationSec: Math.round(Number(item.duration)),
-            matchedTokens,
-            score: matchedTokens * 10,
-          };
-        })
-        .filter((entry) => (queryTokens.length > 0 ? entry.matchedTokens >= 1 : true))
-        .sort((a, b) => b.score - a.score);
-
-      if (scored.length > 0) {
-        const best = scored[0];
-        const primary = `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(
-          best.id
-        )}/stream`;
-        const secondary = `https://api.audius.co/v1/tracks/${encodeURIComponent(
-          best.id
-        )}/stream?app_name=Soundway`;
-        return buildResolvedStream([primary, secondary], 'audius', best.durationSec, {
-          'User-Agent': WEB_USER_AGENT,
-        });
-      }
-    } catch {
-      // isolated try/catch per host
-    }
-  }
-
-  return null;
 }
 
 /**
@@ -1064,7 +1123,8 @@ async function queryInnerTubePlayerClient(
         racyCheckOk: true,
       },
       apiHeaders,
-      YOUTUBE_PLAYER_TIMEOUT_MS
+      YOUTUBE_PLAYER_TIMEOUT_MS,
+      opts?.signal
     ),
     fetchSponsorBlockSegments(videoId),
   ]);
@@ -1078,12 +1138,17 @@ async function queryInnerTubePlayerClient(
     throw new Error(`InnerTube ${clientMode} returned no studio HLS/itag=18 stream`);
   }
 
-  const verifiedUrls: string[] = [];
-  for (const candidateUrl of extracted.urls.slice(0, 4)) {
-    const ok = await verifyStreamReachable(candidateUrl, streamHeaders);
-    if (ok && !verifiedUrls.includes(candidateUrl)) {
-      verifiedUrls.push(candidateUrl);
+  let verifiedUrls: string[] = [];
+  if (isNodeRuntime()) {
+    for (const candidateUrl of extracted.urls.slice(0, 3)) {
+      const ok = await verifyStreamReachable(candidateUrl, streamHeaders);
+      if (ok && !verifiedUrls.includes(candidateUrl)) {
+        verifiedUrls.push(candidateUrl);
+        break;
+      }
     }
+  } else {
+    verifiedUrls = extracted.urls.slice(0, 4);
   }
 
   if (verifiedUrls.length === 0) {
@@ -1106,12 +1171,17 @@ async function resolveVideoIdViaIosAndTv(
   opts?: ResolveAudioOptions,
   queryFallback = ''
 ): Promise<ResolvedAudioStream> {
-  const effectiveVisitorData =
-    visitorData || (await fetchEmbedVisitorData(videoId).catch(() => undefined));
+  // Fire IOS and TVHTML5_SIMPLY_EMBEDDED_PLAYER immediately in parallel without blocking on embed visitorData fetch
   return await Promise.any([
-    queryInnerTubePlayerClient(videoId, 'IOS', effectiveVisitorData, opts, queryFallback),
-    queryInnerTubePlayerClient(videoId, 'TVHTML5', effectiveVisitorData, opts, queryFallback),
-    queryInnerTubePlayerClient(videoId, 'TVHTML5_EMBEDDED', effectiveVisitorData, opts, queryFallback),
+    queryInnerTubePlayerClient(videoId, 'IOS', visitorData, opts, queryFallback),
+    (async () => {
+      const vd =
+        visitorData || (await fetchEmbedVisitorData(videoId).catch(() => undefined));
+      return await Promise.any([
+        queryInnerTubePlayerClient(videoId, 'TVHTML5_EMBEDDED', vd, opts, queryFallback),
+        queryInnerTubePlayerClient(videoId, 'TVHTML5', vd, opts, queryFallback),
+      ]);
+    })(),
   ]);
 }
 
@@ -1140,7 +1210,8 @@ async function searchYouTubeInnerTubeVideoIds(
         'X-YouTube-Client-Version': '19.29.1',
         'Content-Type': 'application/json',
       },
-      YOUTUBE_SEARCH_TIMEOUT_MS
+      YOUTUBE_SEARCH_TIMEOUT_MS,
+      opts?.signal
     );
 
     if (iosSearchPayload) {
@@ -1163,6 +1234,8 @@ async function searchYouTubeInnerTubeVideoIds(
   } catch {
     // Fall back to WEB search below
   }
+
+  if (opts?.signal?.aborted) return { videoIds: [] };
 
   try {
     const webSearchPayload = await httpPostJson<{
@@ -1187,7 +1260,8 @@ async function searchYouTubeInnerTubeVideoIds(
         Referer: 'https://www.youtube.com/',
         'Content-Type': 'application/json',
       },
-      YOUTUBE_SEARCH_TIMEOUT_MS
+      YOUTUBE_SEARCH_TIMEOUT_MS,
+      opts?.signal
     );
 
     if (!webSearchPayload) return { videoIds: [] };
@@ -1273,7 +1347,7 @@ async function resolveFromJioSaavnApi(
               downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
             }>;
           };
-        }>(ep, PATH_STEP_TIMEOUT_MS);
+        }>(ep, PATH_STEP_TIMEOUT_MS, {}, opts?.signal);
         const list = Array.isArray(json?.data?.results) ? json.data.results : [];
         if (list.length === 0) throw new Error('Empty JioSaavn results');
         return list;
@@ -1378,7 +1452,7 @@ async function resolveFromBilibiliAudio(
           duration?: string | number;
         }>;
       };
-    }>(searchUrl, PATH_STEP_TIMEOUT_MS, biliApiHeaders);
+    }>(searchUrl, PATH_STEP_TIMEOUT_MS, biliApiHeaders, opts?.signal);
 
     const list = Array.isArray(searchRes?.data?.result) ? searchRes.data.result : [];
     const queryTokens = normalizeQueryTokens(query);
@@ -1423,7 +1497,8 @@ async function resolveFromBilibiliAudio(
       }>(
         `https://api.bilibili.com/x/player/pagelist?bvid=${encodeURIComponent(item.bvid)}`,
         PATH_STEP_TIMEOUT_MS,
-        biliStreamHeaders
+        biliStreamHeaders,
+        opts?.signal
       );
 
       const cid = pageRes?.data?.[0]?.cid;
@@ -1459,7 +1534,8 @@ async function resolveFromBilibiliAudio(
           item.bvid
         )}&cid=${encodeURIComponent(String(cid))}&fnval=16`,
         PATH_STEP_TIMEOUT_MS,
-        biliStreamHeaders
+        biliStreamHeaders,
+        opts?.signal
       );
 
       const audioList = Array.isArray(playRes?.data?.dash?.audio)
@@ -1599,7 +1675,8 @@ async function resolveFromSoundCloud(
         query
       )}&client_id=${encodeURIComponent(clientId)}&limit=5`,
       PATH_STEP_TIMEOUT_MS,
-      scHeaders
+      scHeaders,
+      opts?.signal
     );
 
     const items = Array.isArray(searchRes?.collection) ? searchRes.collection : [];
@@ -1706,7 +1783,7 @@ async function resolveFromNetEaseMusic(
           artists?: Array<{ name?: string }>;
         }>;
       };
-    }>(searchUrl, PATH_STEP_TIMEOUT_MS, neteaseHeaders);
+    }>(searchUrl, PATH_STEP_TIMEOUT_MS, neteaseHeaders, opts?.signal);
 
     const songs = Array.isArray(searchData?.result?.songs) ? searchData.result.songs : [];
     const queryTokens = normalizeQueryTokens(query);
@@ -1781,7 +1858,12 @@ async function resolveFromSinglePipedInstance(
     if (!targetVideoId) {
       const searchData = await httpGetJson<{
         items?: Array<{ url?: string; title?: string; duration?: number }>;
-      }>(`${baseUrl}/search?q=${encodeURIComponent(query)}&filter=music_songs`, PATH_STEP_TIMEOUT_MS);
+      }>(
+        `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=music_songs`,
+        PATH_STEP_TIMEOUT_MS,
+        {},
+        opts?.signal
+      );
       const items = Array.isArray(searchData?.items) ? searchData.items : [];
       const candidate = items.find(
         (item) =>
@@ -1801,11 +1883,19 @@ async function resolveFromSinglePipedInstance(
       throw new Error(`No studio Piped hit on ${baseUrl}`);
     }
 
-    const streamData = await httpGetJson<{
-      title?: string;
-      duration?: number;
-      audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-    }>(`${baseUrl}/streams/${encodeURIComponent(targetVideoId)}`, PATH_STEP_TIMEOUT_MS);
+    const [streamData, skipSegments] = await Promise.all([
+      httpGetJson<{
+        title?: string;
+        duration?: number;
+        audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+      }>(
+        `${baseUrl}/streams/${encodeURIComponent(targetVideoId)}`,
+        PATH_STEP_TIMEOUT_MS,
+        {},
+        opts?.signal
+      ),
+      fetchSponsorBlockSegments(targetVideoId),
+    ]);
 
     const durationSec = Number(streamData?.duration || 0);
     if (
@@ -1832,12 +1922,12 @@ async function resolveFromSinglePipedInstance(
 
     const headers = { 'User-Agent': WEB_USER_AGENT };
     const urls = audioStreams.map((s) => s.url as string).slice(0, 3);
-    const verified = await verifyStreamReachable(urls[0], headers);
-    if (!verified) {
-      throw new Error(`Piped stream unreachable on ${baseUrl}`);
+    if (isNodeRuntime()) {
+      const verified = await verifyStreamReachable(urls[0], headers);
+      if (!verified) {
+        throw new Error(`Piped stream unreachable on ${baseUrl}`);
+      }
     }
-
-    const skipSegments = await fetchSponsorBlockSegments(targetVideoId);
 
     return buildResolvedStream(
       urls,
@@ -1874,21 +1964,19 @@ const SOURCE_PRIORITY: Record<ResolvedAudioSource, number> = {
   soundcloud: 3,
   bilibili: 4,
   netease: 5,
-  audius: 6,
-  invidious: 7,
-  piped: 8,
+  invidious: 6,
+  piped: 7,
 };
 
 /**
- * Full-Track Multi-Source Audio Resolver (NO 30s previews; strict >=75s studio filter; 5000ms Promise.any race):
- *   1) YouTube IOS Client (`hlsManifestUrl` .m3u8 + unthrottled itag=18 MP4 + TVHTML5 fallback)
+ * Full-Track Multi-Source Audio Resolver (NO 30s previews, NO audius.co; strict >=75s studio filter; 3800ms first-winner Promise.any race):
+ *   1) YouTube InnerTube IOS (`hlsManifestUrl` .m3u8 + itag=18) & `TVHTML5_SIMPLY_EMBEDDED_PLAYER`
  *   2) Bilibili Full-Track DASH Audio (`fnval=16`)
- *   3) SoundCloud Public v2 API (`progressive` MP3 or `hls` .m3u8)
+ *   3) Live Health-Checked Invidious Pool (`api.invidious.io` top 4, `local=true` itag=18)
  *   4) JioSaavn Decrypted API
- *   5) Invidious Proxied Full-Track (`local=true`)
+ *   5) SoundCloud Public v2 API (`progressive` MP3 or `hls` .m3u8)
  *   6) NetEase Cloud Music Full-Track API
- *   7) Audius Open Streaming
- *   8) Piped Open Pool
+ *   7) Piped Open Pool
  */
 export async function resolveAudioStreamMultiSource(
   query: string,
@@ -1897,9 +1985,8 @@ export async function resolveAudioStreamMultiSource(
 ): Promise<ResolvedAudioStream | null> {
   try {
     const trimmed = (query || '').trim();
-    if (!trimmed) return null;
+    if (!trimmed || options?.signal?.aborted) return null;
 
-    const stepBWinners: ResolvedAudioStream[] = [];
     const runFullTrackSource = async (
       fn: () => Promise<ResolvedAudioStream | null>,
       label: string
@@ -1912,7 +1999,6 @@ export async function resolveAudioStreamMultiSource(
           !isPreviewAudioHostOrUrl(res.primaryUrl) &&
           (!res.durationSec || res.durationSec >= MIN_FULL_TRACK_DURATION_SEC)
         ) {
-          stepBWinners.push(res);
           return res;
         }
         throw new Error(`${label} returned no >=75s full-track stream`);
@@ -1927,25 +2013,32 @@ export async function resolveAudioStreamMultiSource(
         'youtube_ios'
       ),
       runFullTrackSource(() => resolveFromBilibiliAudio(trimmed, options), 'bilibili'),
-      runFullTrackSource(() => resolveFromSoundCloud(trimmed, options), 'soundcloud'),
-      runFullTrackSource(() => resolveFromJioSaavnApi(trimmed, options), 'jiosaavn'),
       runFullTrackSource(
         () => resolveFromInvidiousProxiedPool(trimmed, preferredVideoId, options),
         'invidious_local'
       ),
+      runFullTrackSource(() => resolveFromJioSaavnApi(trimmed, options), 'jiosaavn'),
+      runFullTrackSource(() => resolveFromSoundCloud(trimmed, options), 'soundcloud'),
       runFullTrackSource(() => resolveFromNetEaseMusic(trimmed, options), 'netease'),
-      runFullTrackSource(() => resolveFromAudiusApi(trimmed, options), 'audius'),
       runFullTrackSource(() => resolveFromPipedPool(trimmed, preferredVideoId, options), 'piped'),
     ];
 
+    let firstWinner: ResolvedAudioStream | null = null;
     try {
-      await withTimeout(Promise.any(fullTrackTasks), STEP_B_TIMEOUT_MS);
-      await new Promise<void>((resolve) => setTimeout(resolve, STEP_B_COLLECT_GRACE_MS));
+      firstWinner = await withTimeout(
+        Promise.any(fullTrackTasks),
+        STEP_B_TIMEOUT_MS,
+        options?.signal
+      );
     } catch {
-      // All full-track sources timed out or failed within 5000ms
+      firstWinner = null;
     }
 
-    const orderedFull = [...stepBWinners].sort(
+    if (!firstWinner || options?.signal?.aborted) {
+      return null;
+    }
+
+    const orderedFull = [firstWinner].sort(
       (a, b) => (SOURCE_PRIORITY[a.source] ?? 99) - (SOURCE_PRIORITY[b.source] ?? 99)
     );
 

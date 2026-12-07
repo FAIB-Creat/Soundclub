@@ -20,6 +20,8 @@ import {
   isCleanQualityTrack,
   LATIN_CATALOG_VERSION_KEY,
   normalizeTitleDedupeKey,
+  prewarmNextTrackMetadataOnly,
+  purgeLegacyStreamCaches,
   purgeStaleSearchCatalogCaches,
   resolveFreshBackupStreams,
   resolveNextQueueStep,
@@ -382,6 +384,7 @@ export default function App() {
   useEffect(() => {
     try {
       purgeStaleSearchCatalogCaches();
+      purgeLegacyStreamCaches();
 
       for (const [legacyKey, nextKey] of LEGACY_USER_KEY_MIGRATIONS) {
         if (localStorage.getItem(nextKey) === null) {
@@ -411,7 +414,7 @@ export default function App() {
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
         HOME_VIRAL_CACHE_KEY,
-        'soundway_stream_cache_v1',
+        'soundway_stream_cache_v466_clean',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -1429,7 +1432,7 @@ export default function App() {
         ready: false,
       };
 
-      // Update UI immediately (title, artwork, adaptive background glow) on every click
+      // Update UI, MediaSession, and Dynamic Island optimistically in <1ms on every tap
       setTrackTransitionDir(options?.direction ?? 1);
       currentTrackRef.current = track;
       setCurrentTrack(track);
@@ -1438,6 +1441,21 @@ export default function App() {
         soundclubEngine.prepareAutoCrossfade(track, sessionId, resolvedEffect);
       } else {
         soundclubEngine.prepareUiForPendingTrack(track, sessionId, resolvedEffect);
+      }
+      const optimisticDur = track.officialDuration || track.duration || 210;
+      syncMediaSessionMetadata(track, false);
+      syncMediaSessionPosition(optimisticDur, 0, 1);
+      if (isNativeAndroidPlatform()) {
+        syncNativePlaybackState(track, {
+          isPlaying: false,
+          streamUrl: '',
+          positionSec: 0,
+          durationSec: optimisticDur,
+          lyricLine: '',
+          nextLyricLine: '',
+          deviceLabel: engineDeviceLabelRef.current,
+          force: true,
+        });
       }
 
       const executeResolveAndPlay = async () => {
@@ -1528,15 +1546,7 @@ export default function App() {
             return;
           }
 
-          if (!lockedLyricDuration && lyricsReadyPromise) {
-            const fastDur = await Promise.race([
-              lyricsReadyPromise,
-              new Promise<number>((resolve) => window.setTimeout(() => resolve(0), 380)),
-            ]);
-            if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
-            if (fastDur > 45) lockedLyricDuration = fastDur;
-          }
-
+          // Start stream resolution immediately without waiting for LRCLIB lyrics
           const effectiveOfficialDur =
             track.officialDuration && track.officialDuration > 45
               ? track.officialDuration
@@ -1639,13 +1649,14 @@ export default function App() {
         }
       }
 
-      // Immediate synchronous audio unlock inside user click gesture BEFORE async fetch(...)
+      // Immediate synchronous audio abort, stop & HTMLAudio unlock inside user gesture BEFORE any work/await
+      playAbortControllerRef.current?.abort();
       userIntentPlayRef.current = true;
       shouldAutoPlayRef.current = true;
       soundclubEngine.unlockAudioForUserGesture();
 
       const now = Date.now();
-      const isRapidTap = now - lastTrackDispatchAtRef.current < 180;
+      const isRapidTap = now - lastTrackDispatchAtRef.current < 150;
       lastTrackDispatchAtRef.current = now;
 
       queueContextIdRef.current += 1;
@@ -1697,7 +1708,7 @@ export default function App() {
         maybePromptOverlayPermission(false);
       }
 
-      startLockedTrackPlayback(track, effectOverride, isRapidTap ? 180 : 0, {
+      startLockedTrackPlayback(track, effectOverride, isRapidTap ? 120 : 0, {
         transitionMode: 'manual',
         direction: 1,
       });
@@ -1712,77 +1723,71 @@ export default function App() {
     ]
   );
 
-  // Smart Background Pre-Fetch: immediately warm the next 2 tracks in queue + lyrics in parallel
+  // Zero-Wait Next-Track URL Pre-Warm (Battery-Safe, JSON-Only):
+  // Once active track is actively playing, wait 1500ms then resolve ONLY the single next track's URL + lyrics via requestIdleCallback.
   useEffect(() => {
-    if (!currentTrack) return;
-    const candidates: Track[] = [];
-    const upcomingPool = queueIsCustomPlaylistRef.current
-      ? queue
-      : filterUnplayedTracks(
-          currentTrack,
-          queue,
-          playedTrackIdsRef.current,
-          playedNormalizedTitlesRef.current
-        );
+    if (!currentTrack || !engineState.isPlaying) return;
 
-    if (upcomingPool.length > 0) {
-      const idx = queue.findIndex((t) => t.id === currentTrack.id);
-      const upcomingOrdered =
-        idx >= 0 ? [...queue.slice(idx + 1), ...upcomingPool] : [...upcomingPool];
-      for (const rawItem of upcomingOrdered) {
-        if (!rawItem || rawItem.id === currentTrack.id) continue;
-        if (candidates.some((c) => c.id === rawItem.id)) continue;
-        if (
-          !queueIsCustomPlaylistRef.current &&
-          filterUnplayedTracks(
-            currentTrack,
-            [rawItem],
-            playedTrackIdsRef.current,
-            playedNormalizedTitlesRef.current
-          ).length === 0
-        ) {
-          continue;
+    const idx = queue.findIndex((t) => t.id === currentTrack.id);
+    let nextTrack: Track | null = null;
+    if (idx >= 0) {
+      for (let offset = 1; offset <= queue.length; offset += 1) {
+        const cand = queue[(idx + offset) % queue.length];
+        if (cand && cand.id !== currentTrack.id) {
+          nextTrack = cand;
+          break;
         }
-        candidates.push(rawItem);
-        if (candidates.length >= 2) break;
       }
+    } else if (queue.length > 0) {
+      nextTrack = queue.find((t) => t.id !== currentTrack.id) || null;
     }
+    if (!nextTrack) return;
 
-    const screenList =
-      activeTab === 'cari' && searchResults.length > 0
-        ? searchResults
-        : activeTab === 'beranda'
-        ? homeTracks
-        : queue;
+    const targetNext = nextTrack;
+    const controller = new AbortController();
+    let idleHandle: number | null = null;
+    let fallbackTimer: number | null = null;
 
-    for (const item of screenList.slice(0, 4)) {
-      if (
-        item.id !== currentTrack.id &&
-        !candidates.some((c) => c.id === item.id)
-      ) {
-        candidates.push(item);
+    const startTimer = window.setTimeout(() => {
+      if (controller.signal.aborted) return;
+      const runPrewarm = () => {
+        if (controller.signal.aborted) return;
+        void prewarmNextTrackMetadataOnly(targetNext, controller.signal);
+        if (!getCachedLyrics(targetNext.title, targetNext.artist)) {
+          void fetchTrackLyrics(
+            targetNext.title,
+            targetNext.artist,
+            controller.signal,
+            targetNext.officialDuration || targetNext.duration
+          ).catch(() => {});
+        }
+      };
+
+      const win = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      };
+      if (typeof win.requestIdleCallback === 'function') {
+        idleHandle = win.requestIdleCallback(runPrewarm, { timeout: 2500 });
+      } else {
+        fallbackTimer = window.setTimeout(runPrewarm, 0);
       }
-      if (candidates.length >= 4) break;
-    }
+    }, 1500);
 
-    if (candidates.length > 0 && currentTrack) {
-      const upcoming = candidates[0];
-      if (upcoming && !getCachedLyrics(upcoming.title, upcoming.artist)) {
-        void fetchTrackLyrics(
-          upcoming.title,
-          upcoming.artist,
-          undefined,
-          upcoming.duration
-        ).catch(() => {});
+    return () => {
+      controller.abort();
+      window.clearTimeout(startTimer);
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
       }
-    }
-  }, [
-    currentTrack,
-    queue,
-    activeTab,
-    homeTracks,
-    searchResults,
-  ]);
+      if (idleHandle !== null) {
+        const win = window as Window & {
+          cancelIdleCallback?: (id: number) => void;
+        };
+        win.cancelIdleCallback?.(idleHandle);
+      }
+    };
+  }, [currentTrack, engineState.isPlaying, queue]);
 
   const handleTogglePlay = useCallback(() => {
     if (skipDebounceTimerRef.current !== null || soundclubEngine.isTrackLoading()) {
@@ -1852,6 +1857,7 @@ export default function App() {
   const handleNextTrack = useCallback(
     (fromAutoEnded = false) => {
       if (!fromAutoEnded) {
+        playAbortControllerRef.current?.abort();
         userIntentPlayRef.current = true;
         shouldAutoPlayRef.current = true;
         soundclubEngine.unlockAudioForUserGesture();
@@ -1922,13 +1928,13 @@ export default function App() {
       }
 
       const now = Date.now();
-      const isRapidSkip = !fromAutoEnded && now - lastTrackDispatchAtRef.current < 180;
+      const isRapidSkip = !fromAutoEnded && now - lastTrackDispatchAtRef.current < 150;
       currentQueueIndexRef.current = step.nextIndex;
       lastTrackDispatchAtRef.current = now;
       startLockedTrackPlayback(
         step.nextTrack,
         step.nextTrack.preferredEffect,
-        isRapidSkip ? 180 : 0,
+        isRapidSkip ? 120 : 0,
         {
           transitionMode: fromAutoEnded ? 'auto_crossfade' : 'manual',
           direction: 1,
@@ -1959,9 +1965,10 @@ export default function App() {
       return;
     }
 
+    playAbortControllerRef.current?.abort();
     const now = Date.now();
-    const isRapidSkip = now - lastTrackDispatchAtRef.current < 180;
-    const debounceMs = isRapidSkip ? 180 : 0;
+    const isRapidSkip = now - lastTrackDispatchAtRef.current < 150;
+    const debounceMs = isRapidSkip ? 120 : 0;
 
     const step = resolvePrevQueueStep({
       queue: activeQueue,
