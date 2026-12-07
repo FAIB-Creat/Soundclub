@@ -20,6 +20,7 @@ public class SoundwayBootReceiver extends BroadcastReceiver {
     public static final String KEY_LAST_STREAM_URL = "last_stream_url";
     public static final String KEY_LAST_DURATION_MS = "last_duration_ms";
     public static final String KEY_ISLAND_ENABLED = "island_enabled";
+    public static final String KEY_CAPSULE_MODE = "capsule_mode";
 
     @Override
     public void onReceive(Context context, Intent intent) {

@@ -9,6 +9,7 @@ import {
   isNativeAndroidPlatform,
   pauseNativeStream,
   playNativeStream,
+  publishPlaybackProgress,
   registerNativePlaybackStateListener,
   resumeNativeStream,
   seekNativeStream,
@@ -670,6 +671,7 @@ class SoundclubAudioEngine {
   }
 
   private emitProgress(): void {
+    publishPlaybackProgress(this.state.currentTime, this.state.duration);
     if (this.progressListeners.size === 0) return;
     const progress: EngineProgressSnapshot = {
       currentTime: this.state.currentTime,
@@ -3530,7 +3532,10 @@ class SoundclubAudioEngine {
         this.state.duration = durSec;
         this.emit();
         break;
-      case 'PLAYING':
+      case 'PLAYING': {
+        const wasPlaying = this.state.isPlaying;
+        const wasLoading = this.state.isLoading;
+        const prevDur = this.state.duration;
         this.state.isLoading = false;
         this.state.isPlaying = true;
         this.state.currentTime = posSec;
@@ -3538,8 +3543,13 @@ class SoundclubAudioEngine {
         this.nativeLastTickPerfMs =
           typeof performance !== 'undefined' ? performance.now() : Date.now();
         this.startNativeProgressTicker();
-        this.emit();
+        if (!wasPlaying || wasLoading || Math.abs(durSec - prevDur) >= 0.5) {
+          this.emit();
+        } else {
+          this.emitProgress();
+        }
         break;
+      }
       case 'PAUSED':
         this.stopNativeProgressTicker();
         this.nativeLastTickPerfMs = 0;

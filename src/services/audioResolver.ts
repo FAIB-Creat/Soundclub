@@ -8,20 +8,36 @@ export interface ResolvedAudioStream {
   headers?: Record<string, string>;
 }
 
-const AUDIO_PATH_TIMEOUT_MS = 3000;
+const AUDIO_PATH_TIMEOUT_MS = 3200;
+const RANGE_VERIFY_TIMEOUT_MS = 2400;
+const MIN_FULL_TRACK_DURATION_MS = 60_000;
+const MIN_FULL_TRACK_DURATION_SEC = 60;
 
-const INNERTUBE_ANDROID_CONTEXT = {
+const INNERTUBE_IOS_CONTEXT = {
   client: {
-    clientName: 'ANDROID',
-    clientVersion: '19.09.37',
-    androidSdkVersion: 30,
+    clientName: 'IOS',
+    clientVersion: '19.29.1',
+    deviceMake: 'Apple',
+    deviceModel: 'iPhone16,2',
     hl: 'id',
     gl: 'ID',
   },
 };
 
-const ANDROID_USER_AGENT =
-  'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip';
+const INNERTUBE_TV_EMBED_CONTEXT = {
+  client: {
+    clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    clientVersion: '2.0',
+    hl: 'id',
+    gl: 'ID',
+  },
+  thirdParty: {
+    embedUrl: 'https://www.youtube.com/',
+  },
+};
+
+const IOS_USER_AGENT =
+  'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)';
 
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
@@ -139,6 +155,36 @@ async function httpPostJson<T>(
   }
 }
 
+async function verifyStreamReachable(
+  url: string,
+  userAgent: string = WEB_USER_AGENT
+): Promise<boolean> {
+  if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) {
+    return false;
+  }
+  if (!Capacitor.isNativePlatform()) {
+    return true;
+  }
+  try {
+    const res = await withTimeout(
+      CapacitorHttp.get({
+        url,
+        headers: {
+          Range: 'bytes=0-1024',
+          'User-Agent': userAgent,
+          Referer: 'https://www.youtube.com/',
+        },
+        connectTimeout: RANGE_VERIFY_TIMEOUT_MS,
+        readTimeout: RANGE_VERIFY_TIMEOUT_MS,
+      }),
+      RANGE_VERIFY_TIMEOUT_MS
+    );
+    return res.status === 200 || res.status === 206;
+  } catch {
+    return false;
+  }
+}
+
 function collectInnerTubeVideoIds(node: unknown, out: string[] = [], limit = 4): string[] {
   if (!node || typeof node !== 'object' || out.length >= limit) return out;
   if (Array.isArray(node)) {
@@ -172,11 +218,15 @@ interface InnerTubeFormat {
   url?: string;
   mimeType?: string;
   bitrate?: number;
+  approxDurationMs?: string | number;
   signatureCipher?: string;
   cipher?: string;
 }
 
 interface InnerTubePlayerResponse {
+  playabilityStatus?: {
+    status?: string;
+  };
   videoDetails?: {
     lengthSeconds?: string;
     videoId?: string;
@@ -192,19 +242,38 @@ function extractDirectAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null):
   durationSec?: number;
 } | null {
   if (!data?.streamingData) return null;
+  if (
+    data.playabilityStatus?.status &&
+    data.playabilityStatus.status !== 'OK'
+  ) {
+    return null;
+  }
+
+  const videoDurSec = Number(data.videoDetails?.lengthSeconds);
+  const hasVideoDur = Number.isFinite(videoDurSec) && videoDurSec > 0;
+  if (hasVideoDur && videoDurSec <= MIN_FULL_TRACK_DURATION_SEC) {
+    return null;
+  }
+
   const adaptive = Array.isArray(data.streamingData.adaptiveFormats)
     ? data.streamingData.adaptiveFormats
     : [];
-  const progressive = Array.isArray(data.streamingData.formats)
-    ? data.streamingData.formats
-    : [];
+
+  const isFullTrackFormat = (fmt: InnerTubeFormat): boolean => {
+    const approxMs = Number(fmt.approxDurationMs);
+    if (Number.isFinite(approxMs) && approxMs > 0) {
+      return approxMs > MIN_FULL_TRACK_DURATION_MS;
+    }
+    return hasVideoDur ? videoDurSec > MIN_FULL_TRACK_DURATION_SEC : false;
+  };
 
   const audioCandidates = adaptive
     .filter((f) => {
       if (!f || typeof f.url !== 'string' || !f.url.startsWith('http')) return false;
       if (f.signatureCipher || f.cipher) return false;
       const mime = (f.mimeType || '').toLowerCase();
-      return mime.startsWith('audio/mp4') || mime.startsWith('audio/webm');
+      if (!mime.startsWith('audio/')) return false;
+      return isFullTrackFormat(f);
     })
     .sort((a, b) => {
       const rank = (fmt: InnerTubeFormat): number => {
@@ -227,74 +296,118 @@ function extractDirectAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null):
     }
   }
 
-  // Fallback to muxed progressive MP4 (itag 18) only if no adaptive audio format had direct URL
-  if (urls.length === 0) {
-    for (const f of progressive) {
-      if (
-        f &&
-        typeof f.url === 'string' &&
-        f.url.startsWith('http') &&
-        !f.signatureCipher &&
-        !f.cipher &&
-        !urls.includes(f.url)
-      ) {
-        urls.push(f.url);
-      }
-    }
-  }
-
   if (urls.length === 0) return null;
-  const rawLen = Number(data.videoDetails?.lengthSeconds);
-  const durationSec = Number.isFinite(rawLen) && rawLen > 0 ? Math.round(rawLen) : undefined;
+  const approxFromFirst = Number(audioCandidates[0]?.approxDurationMs);
+  const durationSec = hasVideoDur
+    ? Math.round(videoDurSec)
+    : Number.isFinite(approxFromFirst) && approxFromFirst > MIN_FULL_TRACK_DURATION_MS
+    ? Math.round(approxFromFirst / 1000)
+    : undefined;
   return { urls, durationSec };
 }
 
+interface InnerTubeClientSpec {
+  name: string;
+  context: Record<string, unknown>;
+  headers: Record<string, string>;
+  streamUserAgent: string;
+}
+
+const FULL_TRACK_INNERTUBE_CLIENTS: InnerTubeClientSpec[] = [
+  {
+    name: 'IOS',
+    context: INNERTUBE_IOS_CONTEXT,
+    headers: {
+      'User-Agent': IOS_USER_AGENT,
+      'X-YouTube-Client-Name': '5',
+      'X-YouTube-Client-Version': '19.29.1',
+    },
+    streamUserAgent: IOS_USER_AGENT,
+  },
+  {
+    name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    context: INNERTUBE_TV_EMBED_CONTEXT,
+    headers: {
+      'User-Agent': WEB_USER_AGENT,
+      'X-YouTube-Client-Name': '85',
+      'X-YouTube-Client-Version': '2.0',
+    },
+    streamUserAgent: WEB_USER_AGENT,
+  },
+];
+
+async function queryInnerTubePlayerWithClient(
+  videoId: string,
+  spec: InnerTubeClientSpec
+): Promise<ResolvedAudioStream> {
+  const playerData = await httpPostJson<InnerTubePlayerResponse>(
+    'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    {
+      context: spec.context,
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+    },
+    spec.headers,
+    AUDIO_PATH_TIMEOUT_MS
+  );
+  const extracted = extractDirectAudioUrlsFromPlayer(playerData);
+  if (!extracted || extracted.urls.length === 0) {
+    throw new Error(`InnerTube ${spec.name} returned no >60s audio url`);
+  }
+
+  const verifiedUrls: string[] = [];
+  for (const candidateUrl of extracted.urls.slice(0, 3)) {
+    const ok = await verifyStreamReachable(candidateUrl, spec.streamUserAgent);
+    if (ok) {
+      verifiedUrls.push(candidateUrl);
+      if (verifiedUrls.length >= 2) break;
+    }
+  }
+
+  if (verifiedUrls.length === 0) {
+    throw new Error(`InnerTube ${spec.name} audio url failed Range 0-1024 probe`);
+  }
+
+  return {
+    url: verifiedUrls[0],
+    backupUrls: [
+      ...verifiedUrls.slice(1),
+      ...extracted.urls.filter((u) => !verifiedUrls.includes(u)),
+    ],
+    source: 'youtube_innertube',
+    durationSec: extracted.durationSec,
+    headers: {
+      'User-Agent': spec.streamUserAgent,
+      Referer: 'https://www.youtube.com/',
+    },
+  };
+}
+
 /**
- * Jalur 1 (Utama Full-Track): YouTube InnerTube ANDROID Client.
- * Menggunakan CapacitorHttp.post agar bebas CORS WebView Android & menghasilkan
- * stream adaptiveFormats audio/mp4 (itag 140) / audio/webm (itag 251) berdurasi penuh.
+ * Jalur Utama Full-Track (3-5 menit):
+ * Query YouTube InnerTube /youtubei/v1/player secara paralel dengan klien bebas poToken:
+ *  1) IOS (19.29.1, Apple iPhone16,2)
+ *  2) TVHTML5_SIMPLY_EMBEDDED_PLAYER (2.0)
+ * Memvalidasi approxDurationMs > 60000 dan probe Range: bytes=0-1024 (200/206).
  */
-async function resolveFromYouTubeInnerTubeAndroid(
+async function resolveFromYouTubeInnerTubeFullTrack(
   query: string,
   preferredVideoId?: string
 ): Promise<ResolvedAudioStream> {
-  const innertubeHeaders = {
-    'User-Agent': ANDROID_USER_AGENT,
-    'X-YouTube-Client-Name': '3',
-    'X-YouTube-Client-Version': '19.09.37',
-  };
-
-  const fetchPlayerForVideoId = async (videoId: string): Promise<ResolvedAudioStream> => {
-    const playerData = await httpPostJson<InnerTubePlayerResponse>(
-      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-      {
-        context: INNERTUBE_ANDROID_CONTEXT,
-        videoId,
-        contentCheckOk: true,
-        racyCheckOk: true,
-      },
-      innertubeHeaders,
-      AUDIO_PATH_TIMEOUT_MS
+  const fetchAnyClientForVideoId = async (videoId: string): Promise<ResolvedAudioStream> => {
+    return await Promise.any(
+      FULL_TRACK_INNERTUBE_CLIENTS.map((spec) => queryInnerTubePlayerWithClient(videoId, spec))
     );
-    const extracted = extractDirectAudioUrlsFromPlayer(playerData);
-    if (!extracted || extracted.urls.length === 0) {
-      throw new Error('InnerTube player returned no direct audio url');
-    }
-    return {
-      url: extracted.urls[0],
-      backupUrls: extracted.urls.slice(1),
-      source: 'youtube_innertube',
-      durationSec: extracted.durationSec,
-    };
   };
 
   return await withTimeout(
     (async () => {
       if (preferredVideoId && preferredVideoId.trim().length >= 6) {
         try {
-          return await fetchPlayerForVideoId(preferredVideoId.trim());
+          return await fetchAnyClientForVideoId(preferredVideoId.trim());
         } catch {
-          // continue to search query
+          // continue to InnerTube search query
         }
       }
 
@@ -305,11 +418,15 @@ async function resolveFromYouTubeInnerTubeAndroid(
       const searchData = await httpPostJson<Record<string, unknown>>(
         'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
         {
-          context: INNERTUBE_ANDROID_CONTEXT,
+          context: INNERTUBE_IOS_CONTEXT,
           query: searchQuery,
         },
-        innertubeHeaders,
-        1800
+        {
+          'User-Agent': IOS_USER_AGENT,
+          'X-YouTube-Client-Name': '5',
+          'X-YouTube-Client-Version': '19.29.1',
+        },
+        2000
       );
 
       const videoIds = collectInnerTubeVideoIds(searchData, [], 3);
@@ -317,14 +434,107 @@ async function resolveFromYouTubeInnerTubeAndroid(
         throw new Error('InnerTube search returned no videoId');
       }
 
-      return await Promise.any(videoIds.slice(0, 2).map((vid) => fetchPlayerForVideoId(vid)));
+      return await Promise.any(videoIds.slice(0, 2).map((vid) => fetchAnyClientForVideoId(vid)));
     })(),
-    AUDIO_PATH_TIMEOUT_MS
+    AUDIO_PATH_TIMEOUT_MS + 1200
   );
 }
 
 /**
- * Jalur 2 (Cadangan Instan #1): Deezer Public API (HTTP 200 MP3 langsung).
+ * Jalur Pelengkap Full-Track: JioSaavn (saavn.dev & jiosaavn-api-privatecvc2).
+ */
+async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> {
+  const endpoints = [
+    `https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
+    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`,
+  ];
+
+  return await Promise.any(
+    endpoints.map(async (endpoint) => {
+      const data = await httpGetJson<{
+        data?: {
+          results?: Array<{
+            duration?: number | string;
+            downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
+          }>;
+        };
+      }>(endpoint, AUDIO_PATH_TIMEOUT_MS);
+
+      const songs = data?.data?.results;
+      if (!songs || songs.length === 0) throw new Error('No JioSaavn results');
+
+      const collectedUrls: string[] = [];
+      let durationSec: number | undefined;
+
+      for (const song of songs) {
+        const d = Number(song.duration);
+        if (Number.isFinite(d) && d > 0 && d <= MIN_FULL_TRACK_DURATION_SEC) {
+          continue;
+        }
+        const urls = song.downloadUrl || [];
+        const ordered = [
+          urls.find((u) => u.quality === '320kbps'),
+          urls.find((u) => u.quality === '160kbps'),
+          urls[urls.length - 1],
+        ].filter(Boolean);
+        for (const item of ordered) {
+          const streamUrl = (item?.url || item?.link || '').replace(/^http:\/\//i, 'https://');
+          if (streamUrl && streamUrl.startsWith('https://') && !collectedUrls.includes(streamUrl)) {
+            collectedUrls.push(streamUrl);
+            if (!durationSec && Number.isFinite(d) && d > MIN_FULL_TRACK_DURATION_SEC) {
+              durationSec = d;
+            }
+          }
+        }
+        if (collectedUrls.length >= 2) break;
+      }
+
+      if (collectedUrls.length === 0) throw new Error('No JioSaavn full-track downloadUrl');
+      const reachable = await verifyStreamReachable(collectedUrls[0], WEB_USER_AGENT);
+      if (!reachable) throw new Error('JioSaavn stream failed Range probe');
+
+      return {
+        url: collectedUrls[0],
+        backupUrls: collectedUrls.slice(1),
+        source: 'jiosaavn' as const,
+        durationSec,
+        headers: { 'User-Agent': WEB_USER_AGENT },
+      };
+    })
+  );
+}
+
+/**
+ * Jalur Pelengkap Full-Track: Audius Public API.
+ */
+async function resolveFromAudius(query: string): Promise<ResolvedAudioStream> {
+  const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`;
+  const data = await httpGetJson<{
+    data?: Array<{ id?: string; duration?: number }>;
+  }>(url, AUDIO_PATH_TIMEOUT_MS);
+
+  const matches = (data?.data || [])
+    .filter((item) => Boolean(item.id) && (Number(item.duration) || 0) > MIN_FULL_TRACK_DURATION_SEC)
+    .slice(0, 3);
+  if (matches.length === 0) throw new Error('No full-track Audius results');
+
+  const urls = matches.map(
+    (m) => `https://api.audius.co/v1/tracks/${m.id}/stream?app_name=Soundway`
+  );
+  const reachable = await verifyStreamReachable(urls[0], WEB_USER_AGENT);
+  if (!reachable) throw new Error('Audius stream failed Range probe');
+
+  return {
+    url: urls[0],
+    backupUrls: urls.slice(1),
+    source: 'audius',
+    durationSec: Number(matches[0].duration) || undefined,
+    headers: { 'User-Agent': WEB_USER_AGENT },
+  };
+}
+
+/**
+ * Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): Deezer Preview.
  */
 async function resolveFromDeezer(query: string): Promise<ResolvedAudioStream> {
   const endpoint = `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=3`;
@@ -355,7 +565,7 @@ async function resolveFromDeezer(query: string): Promise<ResolvedAudioStream> {
 }
 
 /**
- * Jalur 3 (Cadangan Instan #2): iTunes Store Indonesia API (HTTP 200 M4A langsung).
+ * Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): iTunes Store ID Preview.
  */
 async function resolveFromItunesIndonesia(query: string): Promise<ResolvedAudioStream> {
   const endpoint = `https://itunes.apple.com/search?term=${encodeURIComponent(
@@ -387,96 +597,11 @@ async function resolveFromItunesIndonesia(query: string): Promise<ResolvedAudioS
 }
 
 /**
- * Jalur 4a (Pelengkap): JioSaavn (saavn.dev & jiosaavn-api-privatecvc2).
- */
-async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> {
-  const endpoints = [
-    `https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
-    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`,
-  ];
-
-  return await Promise.any(
-    endpoints.map(async (endpoint) => {
-      const data = await httpGetJson<{
-        data?: {
-          results?: Array<{
-            duration?: number | string;
-            downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
-          }>;
-        };
-      }>(endpoint, AUDIO_PATH_TIMEOUT_MS);
-
-      const songs = data?.data?.results;
-      if (!songs || songs.length === 0) throw new Error('No JioSaavn results');
-
-      const collectedUrls: string[] = [];
-      let durationSec: number | undefined;
-
-      for (const song of songs) {
-        const urls = song.downloadUrl || [];
-        const ordered = [
-          urls.find((u) => u.quality === '320kbps'),
-          urls.find((u) => u.quality === '160kbps'),
-          urls[urls.length - 1],
-        ].filter(Boolean);
-        for (const item of ordered) {
-          const streamUrl = (item?.url || item?.link || '').replace(/^http:\/\//i, 'https://');
-          if (streamUrl && streamUrl.startsWith('https://') && !collectedUrls.includes(streamUrl)) {
-            collectedUrls.push(streamUrl);
-            if (!durationSec) {
-              const d = Number(song.duration);
-              if (Number.isFinite(d) && d > 0) durationSec = d;
-            }
-          }
-        }
-        if (collectedUrls.length >= 2) break;
-      }
-
-      if (collectedUrls.length === 0) throw new Error('No JioSaavn downloadUrl');
-      return {
-        url: collectedUrls[0],
-        backupUrls: collectedUrls.slice(1),
-        source: 'jiosaavn' as const,
-        durationSec,
-        headers: { 'User-Agent': WEB_USER_AGENT },
-      };
-    })
-  );
-}
-
-/**
- * Jalur 4b (Pelengkap): Audius Public API.
- */
-async function resolveFromAudius(query: string): Promise<ResolvedAudioStream> {
-  const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`;
-  const data = await httpGetJson<{
-    data?: Array<{ id?: string; duration?: number }>;
-  }>(url, AUDIO_PATH_TIMEOUT_MS);
-
-  const matches = (data?.data || []).filter((item) => Boolean(item.id)).slice(0, 3);
-  if (matches.length === 0) throw new Error('No Audius results');
-
-  const urls = matches.map(
-    (m) => `https://api.audius.co/v1/tracks/${m.id}/stream?app_name=Soundway`
-  );
-  return {
-    url: urls[0],
-    backupUrls: urls.slice(1),
-    source: 'audius',
-    durationSec: Number(matches[0].duration) || undefined,
-    headers: { 'User-Agent': WEB_USER_AGENT },
-  };
-}
-
-/**
- * Mesin Pencari & Stream Full-Track Indonesia 4-Jalur Paralel (timeout ketat 3 detik per jalur):
- *  1. YouTube InnerTube ANDROID Client (full-track audio/mp4 & audio/webm)
- *  2. Deezer Public API (MP3 langsung)
- *  3. iTunes Store Indonesia API (M4A langsung)
- *  4. JioSaavn & Audius (pelengkap)
- *
- * Jika Jalur 1 sukses <= 3 detik, URL full-track menjadi utama dan Deezer/iTunes/dll menjadi backupUrls.
- * Jika Jalur 1 gagal/timeout, langsung promosikan JioSaavn/Audius atau Deezer/iTunes ID agar selalu berbunyi.
+ * Mesin Pencari & Stream Full-Track Prioritas Ketat:
+ *  1. Pacu sumber full-track (YouTube InnerTube IOS + TVHTML5_SIMPLY_EMBEDDED_PLAYER, JioSaavn, Audius)
+ *     dan verifikasi Range: bytes=0-1024 (200/206).
+ *  2. HANYA gunakan pratinjau 30 detik Deezer/iTunes ID sebagai fallback terakhir apabila
+ *     SELURUH sumber full-track gagal.
  */
 export async function resolveAudioStreamMultiSource(
   query: string,
@@ -485,42 +610,76 @@ export async function resolveAudioStreamMultiSource(
   const trimmed = query.trim();
   if (!trimmed) return null;
 
-  const [ytSettled, deezerSettled, itunesSettled, jioSettled, audiusSettled] =
-    await Promise.allSettled([
-      resolveFromYouTubeInnerTubeAndroid(trimmed, preferredVideoId),
-      resolveFromDeezer(trimmed),
-      resolveFromItunesIndonesia(trimmed),
-      resolveFromJioSaavn(trimmed),
-      resolveFromAudius(trimmed),
-    ]);
+  const [ytSettled, jioSettled, audiusSettled] = await Promise.allSettled([
+    resolveFromYouTubeInnerTubeFullTrack(trimmed, preferredVideoId),
+    resolveFromJioSaavn(trimmed),
+    resolveFromAudius(trimmed),
+  ]);
 
-  // Priority order: YouTube InnerTube ANDROID (full-track) -> JioSaavn -> Audius -> Deezer -> iTunes ID
-  const ordered: ResolvedAudioStream[] = [];
-  if (ytSettled.status === 'fulfilled' && ytSettled.value?.url) ordered.push(ytSettled.value);
-  if (jioSettled.status === 'fulfilled' && jioSettled.value?.url) ordered.push(jioSettled.value);
-  if (audiusSettled.status === 'fulfilled' && audiusSettled.value?.url) ordered.push(audiusSettled.value);
-  if (deezerSettled.status === 'fulfilled' && deezerSettled.value?.url) ordered.push(deezerSettled.value);
-  if (itunesSettled.status === 'fulfilled' && itunesSettled.value?.url) ordered.push(itunesSettled.value);
+  const orderedFullTrack: ResolvedAudioStream[] = [];
+  if (ytSettled.status === 'fulfilled' && ytSettled.value?.url) {
+    orderedFullTrack.push(ytSettled.value);
+  }
+  if (jioSettled.status === 'fulfilled' && jioSettled.value?.url) {
+    orderedFullTrack.push(jioSettled.value);
+  }
+  if (audiusSettled.status === 'fulfilled' && audiusSettled.value?.url) {
+    orderedFullTrack.push(audiusSettled.value);
+  }
 
-  if (ordered.length === 0) return null;
+  if (orderedFullTrack.length > 0) {
+    const primary = orderedFullTrack[0];
+    const mergedBackups: string[] = [...primary.backupUrls];
+    for (let i = 1; i < orderedFullTrack.length; i++) {
+      const alt = orderedFullTrack[i];
+      if (alt.url && alt.url !== primary.url && !mergedBackups.includes(alt.url)) {
+        mergedBackups.push(alt.url);
+      }
+      for (const u of alt.backupUrls) {
+        if (u && u !== primary.url && !mergedBackups.includes(u)) {
+          mergedBackups.push(u);
+        }
+      }
+    }
+    return {
+      ...primary,
+      backupUrls: mergedBackups,
+    };
+  }
 
-  const primary = ordered[0];
-  const mergedBackups: string[] = [...primary.backupUrls];
-  for (let i = 1; i < ordered.length; i++) {
-    const alt = ordered[i];
-    if (alt.url && alt.url !== primary.url && !mergedBackups.includes(alt.url)) {
-      mergedBackups.push(alt.url);
+  // Absolute last resort ONLY when all full-track paths failed
+  const [deezerSettled, itunesSettled] = await Promise.allSettled([
+    resolveFromDeezer(trimmed),
+    resolveFromItunesIndonesia(trimmed),
+  ]);
+
+  const orderedPreviews: ResolvedAudioStream[] = [];
+  if (deezerSettled.status === 'fulfilled' && deezerSettled.value?.url) {
+    orderedPreviews.push(deezerSettled.value);
+  }
+  if (itunesSettled.status === 'fulfilled' && itunesSettled.value?.url) {
+    orderedPreviews.push(itunesSettled.value);
+  }
+
+  if (orderedPreviews.length === 0) return null;
+
+  const primaryPreview = orderedPreviews[0];
+  const backupPreviews = [...primaryPreview.backupUrls];
+  for (let i = 1; i < orderedPreviews.length; i++) {
+    const alt = orderedPreviews[i];
+    if (alt.url && alt.url !== primaryPreview.url && !backupPreviews.includes(alt.url)) {
+      backupPreviews.push(alt.url);
     }
     for (const u of alt.backupUrls) {
-      if (u && u !== primary.url && !mergedBackups.includes(u)) {
-        mergedBackups.push(u);
+      if (u && u !== primaryPreview.url && !backupPreviews.includes(u)) {
+        backupPreviews.push(u);
       }
     }
   }
 
   return {
-    ...primary,
-    backupUrls: mergedBackups,
+    ...primaryPreview,
+    backupUrls: backupPreviews,
   };
 }
 

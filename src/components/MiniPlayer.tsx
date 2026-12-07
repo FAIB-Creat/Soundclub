@@ -85,6 +85,10 @@ function LiveMicroEqualizer({
         : 1.0;
 
     const tick = () => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
       phaseRef.current += 0.09 * speed;
       const t = phaseRef.current;
       const spectrum = soundclubEngine.getSpectrumLevels(4);
@@ -112,8 +116,25 @@ function LiveMicroEqualizer({
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [isPlaying, isLoading, effect]);
 
   return (
@@ -242,6 +263,10 @@ export const MiniPlayer = memo(function MiniPlayer({
         : 0.96;
 
     const tick = () => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
       bassPhaseRef.current += 0.055 * pulseSpeed;
       const bass = soundclubEngine.getLowBassLevel();
       let target = 0.14;
@@ -264,8 +289,25 @@ export const MiniPlayer = memo(function MiniPlayer({
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [isPlaying, isLoading, effect, track.id]);
 
   // Synced lyrics hydration & live ticker alternation
@@ -433,7 +475,7 @@ export const MiniPlayer = memo(function MiniPlayer({
           x: dragX,
           border: '1px solid rgba(255,255,255,0.12)',
           backgroundImage: `radial-gradient(circle at 12% 50%, ${glowColor}26 0%, transparent 56%)`,
-          boxShadow: `0 16px 38px rgba(0, 0, 0, 0.76), 0 0 24px -8px ${glowColor}45`,
+          boxShadow: '0 10px 24px rgba(0, 0, 0, 0.72)',
         }}
         className={`relative rounded-full bg-[#121215]/95 overflow-hidden touch-pan-y select-none cursor-grab active:cursor-grabbing transition-[background-image,box-shadow] duration-500 ${
           isDraggingCapsule ? 'will-change-transform' : ''

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 
 export const SPLASH_SEEN_SESSION_KEY = 'soundway_splash_seen_v1';
-export const STUDIO_SPLASH_DURATION_MS = 420;
+export const STUDIO_SPLASH_DURATION_MS = 350;
 
 const STUDIO_EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -37,15 +37,15 @@ export function StudioSplashScreen({ onComplete }: StudioSplashScreenProps) {
     markStudioSplashSeenThisSession();
 
     if (prefersReducedMotion) {
-      const exitTimer = window.setTimeout(() => setIsExiting(true), 160);
-      const doneTimer = window.setTimeout(() => onComplete(), 300);
+      const exitTimer = window.setTimeout(() => setIsExiting(true), 120);
+      const doneTimer = window.setTimeout(() => onComplete(), 240);
       return () => {
         window.clearTimeout(exitTimer);
         window.clearTimeout(doneTimer);
       };
     }
 
-    const exitTimer = window.setTimeout(() => setIsExiting(true), 240);
+    const exitTimer = window.setTimeout(() => setIsExiting(true), 190);
     const doneTimer = window.setTimeout(() => onComplete(), STUDIO_SPLASH_DURATION_MS);
 
     return () => {
@@ -141,7 +141,7 @@ export function StudioSplashScreen({ onComplete }: StudioSplashScreenProps) {
                     mass: 0.9,
                   }
             }
-            className="relative z-10 w-24 h-24 rounded-[26px] overflow-hidden border border-white/[0.08] bg-[#0A0A0C] shadow-[0_18px_48px_rgba(0,0,0,0.72)] will-change-transform"
+            className="relative z-10 w-24 h-24 rounded-[26px] overflow-hidden border border-white/[0.08] bg-[#0A0A0C] shadow-md will-change-transform"
           >
             <img
               src="/logo.png"

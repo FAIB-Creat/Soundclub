@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
@@ -19,6 +20,7 @@ import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -33,6 +35,7 @@ import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -45,7 +48,9 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -66,6 +71,7 @@ public class MusicPlaybackService extends Service {
     public static final String ACTION_SET_SPEED = "com.sounway.app.action.SET_SPEED";
     public static final String ACTION_SET_LYRIC = "com.sounway.app.action.SET_LYRIC";
     public static final String ACTION_APP_FOREGROUND = "com.sounway.app.action.APP_FOREGROUND";
+    public static final String ACTION_REFRESH_OVERLAY = "com.sounway.app.action.REFRESH_OVERLAY";
     public static final String ACTION_STOP = "com.sounway.app.action.STOP";
 
     public static final String EXTRA_TITLE = "title";
@@ -379,6 +385,8 @@ public class MusicPlaybackService extends Service {
             applyLyricLine(lyric != null ? lyric : "");
         } else if (ACTION_APP_FOREGROUND.equals(action)) {
             appInForeground = intent.getBooleanExtra(EXTRA_APP_FOREGROUND, true);
+            updateOutsideAppOverlay();
+        } else if (ACTION_REFRESH_OVERLAY.equals(action)) {
             updateOutsideAppOverlay();
         } else if (ACTION_STOP.equals(action)) {
             ensureForegroundStarted();
@@ -751,7 +759,26 @@ public class MusicPlaybackService extends Service {
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
             }
 
-            mp.setDataSource(streamUrl);
+            Map<String, String> headers = new HashMap<>();
+            if (streamUrl.contains("c=IOS")) {
+                headers.put(
+                    "User-Agent",
+                    "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)"
+                );
+            } else {
+                headers.put(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                );
+            }
+            if (streamUrl.contains("googlevideo.com")) {
+                headers.put("Referer", "https://www.youtube.com/");
+            }
+            try {
+                mp.setDataSource(getApplicationContext(), Uri.parse(streamUrl), headers);
+            } catch (Exception headerEx) {
+                mp.setDataSource(streamUrl);
+            }
 
             mp.setOnPreparedListener(player -> {
                 if (player != nativePlayer) return;
@@ -1144,9 +1171,15 @@ public class MusicPlaybackService extends Service {
 
     private void updateOutsideAppOverlay() {
         mainHandler.post(() -> {
+            SharedPreferences prefs = getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            String capsuleMode = prefs.getString(SoundwayBootReceiver.KEY_CAPSULE_MODE, "auto");
+            boolean hiddenByMode = "notification_only".equals(capsuleMode);
             boolean shouldShowOverlay =
                 !appInForeground
-                    && !DeviceIslandDetector.hasNativeSystemIsland(this)
+                    && !hiddenByMode
                     && DeviceIslandDetector.canDrawOverlay(this)
                     && !"Soundway".equals(currentTitle);
 
@@ -1183,23 +1216,35 @@ public class MusicPlaybackService extends Service {
             pill.setOrientation(LinearLayout.HORIZONTAL);
             pill.setGravity(Gravity.CENTER_VERTICAL);
             pill.setPadding(padH, padV, padH, padV);
+            pill.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.parseColor("#EE121215"));
+            bg.setColor(Color.parseColor("#F0121215"));
             bg.setCornerRadius(dp(24));
-            bg.setStroke(dp(1), Color.parseColor("#33FFFFFF"));
+            bg.setStroke(dp(1), Color.parseColor("#38FFFFFF"));
             pill.setBackground(bg);
 
             ImageView art = new ImageView(this);
-            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(26), dp(26));
-            artLp.setMarginEnd(dp(8));
+            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+            artLp.setMarginEnd(dp(9));
             art.setLayoutParams(artLp);
             art.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            if (cachedArtworkBitmap != null) art.setImageBitmap(cachedArtworkBitmap);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                art.setClipToOutline(true);
+                art.setOutlineProvider(new ViewOutlineProvider() {
+                    @Override
+                    public void getOutline(View view, Outline outline) {
+                        outline.setOval(0, 0, view.getWidth(), view.getHeight());
+                    }
+                });
+            }
+            if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
+                art.setImageBitmap(cachedArtworkBitmap);
+            }
 
             LinearLayout textCol = new LinearLayout(this);
             textCol.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(dp(150), LinearLayout.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(dp(158), LinearLayout.LayoutParams.WRAP_CONTENT);
             textCol.setLayoutParams(textLp);
 
             TextView titleTv = new TextView(this);
@@ -1209,8 +1254,8 @@ public class MusicPlaybackService extends Service {
             titleTv.setEllipsize(TextUtils.TruncateAt.END);
 
             TextView subTv = new TextView(this);
-            subTv.setTextColor(Color.parseColor("#A1A1AA"));
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            subTv.setTextColor(Color.parseColor("#C4C4CC"));
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
             subTv.setSingleLine(true);
             subTv.setEllipsize(TextUtils.TruncateAt.END);
 
@@ -1232,7 +1277,11 @@ public class MusicPlaybackService extends Service {
 
             pill.setOnClickListener(v -> {
                 Intent open = new Intent(this, MainActivity.class);
-                open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                open.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                );
                 startActivity(open);
             });
 
@@ -1248,8 +1297,12 @@ public class MusicPlaybackService extends Service {
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             );
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
             lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            lp.y = dp(10);
+            lp.y = DeviceIslandDetector.getOverlayTopOffsetPx(this);
 
             windowManager.addView(pill, lp);
             overlayPillView = pill;

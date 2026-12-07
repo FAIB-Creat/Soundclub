@@ -49,6 +49,9 @@ interface PlayerSettingsSheetProps {
   capsuleCapability: SystemCapsuleCapability;
   capsuleDismissedTemp?: boolean;
   onRestoreCapsule?: () => void;
+  isNativeAndroid?: boolean;
+  overlayPermissionGranted?: boolean;
+  onRequestOverlayPermission?: () => void;
   sleepTimer: ActiveSleepTimerInfo | null;
   onSelectSleepTimer: (preset: SleepTimerPreset) => void;
   onCancelSleepTimer: () => void;
@@ -118,6 +121,9 @@ export function PlayerSettingsSheet({
   capsuleCapability,
   capsuleDismissedTemp = false,
   onRestoreCapsule,
+  isNativeAndroid = false,
+  overlayPermissionGranted = false,
+  onRequestOverlayPermission,
   sleepTimer,
   onSelectSleepTimer,
   onCancelSleepTimer,
@@ -525,6 +531,33 @@ export function PlayerSettingsSheet({
                         );
                       })}
                     </div>
+
+                    {isNativeAndroid && onRequestOverlayPermission && (
+                      <div className="rounded-2xl bg-[#141417] px-4 py-3 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[#F4F4F5]">
+                            Dynamic Island di Luar Aplikasi
+                          </p>
+                          <p className="text-[11px] text-[#A1A1AA] mt-0.5 leading-snug">
+                            {overlayPermissionGranted
+                              ? 'Izin overlay aktif · Tampil di atas aplikasi lain'
+                              : 'Aktifkan "Tampilkan di atas aplikasi lain"'}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onRequestOverlayPermission}
+                          disabled={overlayPermissionGranted}
+                          className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold shrink-0 transition-all ${
+                            overlayPermissionGranted
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-[#F4F4F5] text-[#0A0A0C] hover:bg-white active:scale-95'
+                          }`}
+                        >
+                          {overlayPermissionGranted ? 'Aktif' : 'Izinkan'}
+                        </button>
+                      </div>
+                    )}
 
                     {capsuleDismissedTemp && onRestoreCapsule && (
                       <button

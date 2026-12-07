@@ -78,6 +78,9 @@ interface MusicPlaybackPluginInterface {
   setLyricLine(options: { lyric: string }): Promise<void>;
   getState(): Promise<NativeTakeoverSnapshot>;
   getIslandCapability(): Promise<NativeIslandCapability>;
+  canDrawOverlays(): Promise<{ granted: boolean }>;
+  requestOverlayPermission(): Promise<void>;
+  setCapsuleMode(options: { mode: string }): Promise<void>;
   moveToBackground(): Promise<void>;
   addListener(
     eventName: 'playbackState',
@@ -90,6 +93,8 @@ interface SoundwayBackgroundPluginInterface {
   stopPlaybackService(): Promise<void>;
   getNativePlaybackSnapshot(): Promise<NativeTakeoverSnapshot>;
   getIslandCapability(): Promise<NativeIslandCapability>;
+  canDrawOverlays(): Promise<{ granted: boolean }>;
+  requestOverlayPermission(): Promise<void>;
   moveToBackground(): Promise<void>;
   addListener(
     eventName: 'mediaAction',
@@ -135,6 +140,41 @@ let fallbackAudioEl: HTMLAudioElement | null = null;
 let nativeBridgeListenerAttached = false;
 
 const playbackStateSubscribers = new Set<(event: NativePlaybackStateEvent) => void>();
+
+export interface BridgeProgressSnapshot {
+  currentTime: number;
+  duration: number;
+}
+
+const bridgeProgressSubscribers = new Set<(progress: BridgeProgressSnapshot) => void>();
+let latestBridgeProgress: BridgeProgressSnapshot = { currentTime: 0, duration: 0 };
+
+export function publishPlaybackProgress(currentTime: number, duration: number): void {
+  latestBridgeProgress = {
+    currentTime: Number.isFinite(currentTime) ? Math.max(0, currentTime) : 0,
+    duration: Number.isFinite(duration) ? Math.max(0, duration) : 0,
+  };
+  bridgeProgressSubscribers.forEach((cb) => {
+    try {
+      cb(latestBridgeProgress);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+export function subscribePlaybackProgress(
+  listener: (progress: BridgeProgressSnapshot) => void
+): () => void {
+  bridgeProgressSubscribers.add(listener);
+  return () => {
+    bridgeProgressSubscribers.delete(listener);
+  };
+}
+
+export function getPlaybackProgressSnapshot(): BridgeProgressSnapshot {
+  return latestBridgeProgress;
+}
 
 function emitPlaybackStateEvent(event: NativePlaybackStateEvent): void {
   playbackStateSubscribers.forEach((cb) => {
@@ -537,6 +577,39 @@ export async function getNativeIslandCapability(): Promise<NativeIslandCapabilit
       return null;
     }
   }
+}
+
+export async function canDrawOverlayPermission(): Promise<boolean> {
+  if (!isNativeAndroidPlatform()) return false;
+  try {
+    const res = await MusicPlayback.canDrawOverlays();
+    return Boolean(res?.granted);
+  } catch {
+    try {
+      const res = await SoundwayBackground.canDrawOverlays();
+      return Boolean(res?.granted);
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function requestOverlayPermission(): Promise<void> {
+  if (!isNativeAndroidPlatform()) return;
+  try {
+    await MusicPlayback.requestOverlayPermission();
+  } catch {
+    try {
+      await SoundwayBackground.requestOverlayPermission();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function syncNativeCapsuleMode(mode: string): void {
+  if (!isNativeAndroidPlatform()) return;
+  void MusicPlayback.setCapsuleMode({ mode }).catch(() => {});
 }
 
 export function moveNativeAppToBackground(): void {

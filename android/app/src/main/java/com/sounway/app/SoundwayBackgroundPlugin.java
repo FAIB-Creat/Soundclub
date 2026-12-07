@@ -4,7 +4,9 @@ import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
@@ -158,6 +160,38 @@ public class SoundwayBackgroundPlugin extends Plugin {
         ret.put("hasDisplayCutout", DeviceIslandDetector.hasDisplayCutout(ctx));
         ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(ctx));
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void canDrawOverlays(PluginCall call) {
+        Context ctx = getActivity() != null ? getActivity() : getContext();
+        JSObject ret = new JSObject();
+        ret.put("granted", DeviceIslandDetector.canDrawOverlay(ctx));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestOverlayPermission(PluginCall call) {
+        Context ctx = getActivity() != null ? getActivity() : getContext();
+        if (ctx == null) {
+            call.resolve();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
+            try {
+                Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + ctx.getPackageName())
+                );
+                if (getActivity() != null) {
+                    getActivity().startActivity(intent);
+                } else {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(intent);
+                }
+            } catch (Exception ignored) {}
+        }
+        call.resolve();
     }
 
     @PluginMethod

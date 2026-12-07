@@ -1,6 +1,6 @@
 import { a as __toESM } from "./rolldown-runtime-IU03mCrw.js";
 import { c as require_react, n as useDragControls, o as AnimatePresence, s as require_jsx_runtime, t as motion } from "./vendor_motion-BEVQdJRt.js";
-import { a as formatDuration, c as SlidersHorizontal, f as Disc3, i as estimateTrackBpm, p as createLucideIcon, u as Moon } from "./index-CV3g7EOn.js";
+import { a as formatDuration, c as SlidersHorizontal, f as Disc3, i as estimateTrackBpm, p as createLucideIcon, u as Moon } from "./index-CgcLr2N6.js";
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -252,7 +252,7 @@ function formatTimerClock(ms) {
 	const secs = totalSec % 60;
 	return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
-function PlayerSettingsSheet({ open, initialTab = "settings", onClose, track, duration, masterVolume, onChangeMasterVolume, lyricsTextSize, onChangeLyricsTextSize, nightComfortActive, onToggleNightComfort, autoSkipIntroOutro, onToggleAutoSkipIntroOutro, capsuleDisplayMode, onChangeCapsuleDisplayMode, capsuleCapability, capsuleDismissedTemp = false, onRestoreCapsule, sleepTimer, onSelectSleepTimer, onCancelSleepTimer }) {
+function PlayerSettingsSheet({ open, initialTab = "settings", onClose, track, duration, masterVolume, onChangeMasterVolume, lyricsTextSize, onChangeLyricsTextSize, nightComfortActive, onToggleNightComfort, autoSkipIntroOutro, onToggleAutoSkipIntroOutro, capsuleDisplayMode, onChangeCapsuleDisplayMode, capsuleCapability, capsuleDismissedTemp = false, onRestoreCapsule, isNativeAndroid = false, overlayPermissionGranted = false, onRequestOverlayPermission, sleepTimer, onSelectSleepTimer, onCancelSleepTimer }) {
 	const [activeTab, setActiveTab] = (0, import_react.useState)(initialTab);
 	const dragControls = useDragControls();
 	(0, import_react.useEffect)(() => {
@@ -601,6 +601,25 @@ function PlayerSettingsSheet({ open, initialTab = "settings", onClose, track, du
 										]
 									}, opt.value);
 								})
+							}),
+							isNativeAndroid && onRequestOverlayPermission && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "rounded-2xl bg-[#141417] px-4 py-3 flex items-center justify-between gap-3",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "min-w-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+										className: "text-xs font-semibold text-[#F4F4F5]",
+										children: "Dynamic Island di Luar Aplikasi"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+										className: "text-[11px] text-[#A1A1AA] mt-0.5 leading-snug",
+										children: overlayPermissionGranted ? "Izin overlay aktif · Tampil di atas aplikasi lain" : "Aktifkan \"Tampilkan di atas aplikasi lain\""
+									})]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: onRequestOverlayPermission,
+									disabled: overlayPermissionGranted,
+									className: `min-h-[36px] px-3 rounded-xl text-xs font-semibold shrink-0 transition-all ${overlayPermissionGranted ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-[#F4F4F5] text-[#0A0A0C] hover:bg-white active:scale-95"}`,
+									children: overlayPermissionGranted ? "Aktif" : "Izinkan"
+								})]
 							}),
 							capsuleDismissedTemp && onRestoreCapsule && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",

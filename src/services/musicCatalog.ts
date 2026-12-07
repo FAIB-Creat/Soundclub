@@ -3985,6 +3985,15 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     let chosenMeta: { urls: string[]; duration: number } | null = null;
     try {
       chosenMeta = await Promise.any([
+        multiSourceClientPromise.then((res) => {
+          if (!res?.url || isPreviewAudioUrl(res.url)) {
+            throw new Error('No full-track multiSource stream');
+          }
+          return {
+            urls: [res.url, ...res.backupUrls].filter((u) => !isPreviewAudioUrl(u)),
+            duration: res.durationSec || officialDuration || track.duration,
+          };
+        }),
         tier1PipedTask,
         jioSaavnClientPromise.then((res) => {
           if (!res || res.urls.length === 0) throw new Error('No JioSaavn stream');
@@ -4001,7 +4010,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
 
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-    // Tier 2: fallback parallel search only if Tier 1 + JioSaavn all failed after 2s and wasn't aborted
+    // Tier 2: fallback parallel search only if all Tier 1 full-track paths failed
     if (!chosenMeta && !signal?.aborted) {
       const tier2Ids = await runClientSearchTier(
         [studioQueries[2] || studioQueries[0] || '', studioQueries[3] || ''],
@@ -4052,7 +4061,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       }
     }
 
-    // Keep full-track streams first and place Deezer/iTunes previews at the end as guaranteed backup
+    // Keep full-track streams first and place Deezer/iTunes previews ONLY at the end if needed
     const fullTrackUrls = mergedClientUrls.filter((u) => !isPreviewAudioUrl(u));
     const previewBackupUrls = mergedClientUrls.filter((u) => isPreviewAudioUrl(u));
     for (const u of [...fullTrackUrls, ...previewBackupUrls]) {

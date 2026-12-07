@@ -410,6 +410,13 @@ export function parseLrcLyrics(lrc: string): SyncedLyricLine[] {
   const parsed: SyncedLyricLine[] = [];
 
   for (const rawLine of lines) {
+    const trimmedRaw = rawLine.trim();
+    if (!trimmedRaw) continue;
+    // Ignore metadata tags upfront like [ar:...], [ti:...], [al:...], [au:...], [by:...], [offset:...]
+    if (/^\[(?:ar|ti|al|au|by|offset|length|re|ve|la|id|hash|sign|total|language|encoding):/i.test(trimmedRaw)) {
+      continue;
+    }
+
     const leadingTimes: number[] = [];
     let remaining = rawLine.trimStart();
 
@@ -426,9 +433,6 @@ export function parseLrcLyrics(lrc: string): SyncedLyricLine[] {
     if (leadingTimes.length === 0) continue;
     const rawBody = remaining.trim();
     if (!rawBody) continue;
-
-    // Ignore metadata tags like [ar:...], [ti:...], [al:...], [by:...]
-    if (/^\[(?:ar|ti|al|au|by|offset|length|re|ve):/i.test(rawLine.trim())) continue;
 
     const hasInlineWordTags = INLINE_WORD_TIME_TAG_RE.test(rawBody);
     INLINE_WORD_TIME_TAG_RE.lastIndex = 0;
@@ -586,7 +590,7 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
       };
     });
 
-    const cleanLineText = words.map((w) => w.text).join(' ').trim();
+    const cleanLineText = sanitizeLyricsLine(words.map((w) => w.text).join(' ').trim());
     if (!cleanLineText || YRC_CREDIT_LINE_RE.test(cleanLineText)) continue;
 
     // Clamp last word end cleanly within line duration
@@ -729,7 +733,7 @@ export function parseKrcLyrics(krcText: string): SyncedLyricLine[] {
       };
     });
 
-    const cleanLineText = words.map((w) => w.text).join(' ').trim();
+    const cleanLineText = sanitizeLyricsLine(words.map((w) => w.text).join(' ').trim());
     if (!cleanLineText || YRC_CREDIT_LINE_RE.test(cleanLineText)) continue;
 
     const lineStartSec = lineStartMs / 1000;

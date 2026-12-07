@@ -139,30 +139,12 @@ export function detectSystemCapsuleCapability(
 
   const isAndroid = /Android/i.test(ua);
   if (isAndroid) {
-    const androidMatch = ua.match(/Android\s+(\d+)/i);
-    const androidMajor = androidMatch ? Number(androidMatch[1]) : 0;
-    const hasOemCapsuleHint =
-      /\b(ColorOS|OxygenOS|OriginOS|HyperOS|OneUI|OPPO|OnePlus|Realme|vivo|Xiaomi|Redmi|POCO)\b/i.test(
-        ua
-      );
-
-    // Android 13+ with MediaSession supports system media pill / Live Alerts / Now Bar
-    if (hasMediaSession && (androidMajor >= 13 || hasOemCapsuleHint)) {
-      return {
-        hasNativeSystemCapsule: true,
-        hasMediaSession,
-        hasDocumentPip,
-        platformKind: 'android_live_alerts',
-        detectedLabel: 'Android MediaSession & Live Alerts terdeteksi',
-      };
-    }
-
     return {
       hasNativeSystemCapsule: false,
       hasMediaSession,
       hasDocumentPip,
       platformKind: 'standard_mobile',
-      detectedLabel: 'Android tanpa kapsul sistem · Pakai Kapsul Mini Soundway',
+      detectedLabel: 'Dynamic Island Soundway Aktif (Dalam & Luar Aplikasi)',
     };
   }
 

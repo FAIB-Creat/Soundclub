@@ -82,6 +82,10 @@ function FluidSpectrumWaveform({
         : 0.96;
 
     const tick = () => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
       phaseRef.current += 0.085 * speed;
       const t = phaseRef.current;
       const liveLevels = soundclubEngine.getSpectrumLevels(barCount);
@@ -117,8 +121,25 @@ function FluidSpectrumWaveform({
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [isPlaying, isLoading, effect, barCount]);
 
   return (
@@ -564,13 +585,31 @@ export const DynamicIsland = memo(function DynamicIsland({
 
     syncSweepRef.current = runFrame;
     const tick = () => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
       runFrame();
       rafId = requestAnimationFrame(tick);
     };
-    rafId = requestAnimationFrame(tick);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
     return () => {
       syncSweepRef.current = null;
-      cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
     };
   }, [
     expanded,
@@ -763,9 +802,7 @@ export const DynamicIsland = memo(function DynamicIsland({
             opacity: dismissPreview ? 0.55 : 1,
             touchAction: 'none',
             borderColor: currentTrack ? `${glowColor}38` : 'rgba(255, 255, 255, 0.14)',
-            boxShadow: currentTrack
-              ? `inset 0 1px 0 rgba(255,255,255,0.12), inset 0 0 0 1px ${glowColor}26, 0 14px 40px -8px ${glowColor}50, 0 18px 44px rgba(0, 0, 0, 0.85)`
-              : 'inset 0 1px 0 rgba(255,255,255,0.1), 0 14px 36px rgba(0, 0, 0, 0.82)',
+            boxShadow: '0 10px 24px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255,255,255,0.1)',
           }}
           className={`pointer-events-auto bg-[#121215]/95 border overflow-hidden select-none ${
             isDragging || expanded ? 'will-change-transform' : ''

@@ -1,4 +1,4 @@
-import { c as SlidersHorizontal, d as Headphones, s as X } from "./index-CV3g7EOn.js";
+import { c as SlidersHorizontal, d as Headphones, s as X } from "./index-CgcLr2N6.js";
 import { s as require_jsx_runtime } from "./vendor_motion-BEVQdJRt.js";
 // src/components/EffectsModal.tsx
 var import_jsx_runtime = require_jsx_runtime();

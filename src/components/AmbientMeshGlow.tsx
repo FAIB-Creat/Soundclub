@@ -33,6 +33,10 @@ export function AmbientMeshGlow({
     let smoothedBass = 0;
 
     const tick = () => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
       const { level, hasLiveAudioData } = soundclubEngine.getLowBassLevel();
       const target = hasLiveAudioData ? level : 0.14;
       smoothedBass += (target - smoothedBass) * 0.18;
@@ -42,8 +46,25 @@ export function AmbientMeshGlow({
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [isPlaying, isLoading]);
 
   const activeAnimating = isPlaying && !isLoading;

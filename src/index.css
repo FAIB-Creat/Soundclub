@@ -176,6 +176,16 @@
   background-color: #17171D;
 }
 
+.perf-track-card {
+  contain: content;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
+}
+
+.perf-dial-card {
+  contain: content;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .eq-bar-1, .eq-bar-2, .eq-bar-3 {
     animation: none;

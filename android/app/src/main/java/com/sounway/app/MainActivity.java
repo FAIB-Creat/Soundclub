@@ -37,6 +37,7 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         configureWebViewAudioPlayback();
+        notifyServiceForegroundState(true);
     }
 
     @Override
@@ -46,9 +47,11 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    public void onPause() {
-        notifyServiceForegroundState(false);
-        super.onPause();
+    public void onStop() {
+        if (!isChangingConfigurations()) {
+            notifyServiceForegroundState(false);
+        }
+        super.onStop();
     }
 
     private void notifyServiceForegroundState(boolean inForeground) {

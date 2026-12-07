@@ -32,6 +32,7 @@ import {
   type MultiPlatformChartsResult,
 } from './services/musicCatalog';
 import {
+  computeDurationDeltaOffset,
   evaluateLyricsTimeline,
   extractLyricBoundaryTimes,
   fetchTrackLyrics,
@@ -55,11 +56,15 @@ import {
   type DocumentPipWindowApi,
 } from './services/mediaSessionService';
 import {
+  canDrawOverlayPermission,
   getNativeIslandCapability,
   getNativeTakeoverSnapshot,
+  isNativeAndroidPlatform,
   moveNativeAppToBackground,
   registerNativeMediaActionHandlers,
+  requestOverlayPermission,
   stopNativePlaybackService,
+  syncNativeCapsuleMode,
   syncNativeLyricLine,
   syncNativePlaybackState,
   type NativeIslandCapability,
@@ -825,23 +830,41 @@ export default function App() {
   }, [activeTrackLyrics, activeMatchedLyricDuration]);
 
   const pipWindowRef = useRef<Window | null>(null);
+  const isNativeAndroid = useMemo(() => isNativeAndroidPlatform(), []);
   const [nativeIslandCap, setNativeIslandCap] = useState<NativeIslandCapability | null>(null);
-  useEffect(() => {
+  const [overlayPermissionGranted, setOverlayPermissionGranted] = useState(false);
+
+  const refreshOverlayCapability = useCallback(() => {
+    if (!isNativeAndroid) return;
     void getNativeIslandCapability().then((cap) => {
-      if (cap) setNativeIslandCap(cap);
+      if (cap) {
+        setNativeIslandCap(cap);
+        setOverlayPermissionGranted(Boolean(cap.canDrawOverlay));
+      }
     });
-  }, []);
+    void canDrawOverlayPermission().then((granted) => {
+      setOverlayPermissionGranted(granted);
+    });
+  }, [isNativeAndroid]);
+
+  useEffect(() => {
+    refreshOverlayCapability();
+    const handleVis = () => {
+      if (document.visibilityState === 'visible') {
+        refreshOverlayCapability();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVis);
+    return () => document.removeEventListener('visibilitychange', handleVis);
+  }, [refreshOverlayCapability]);
+
   const baseCapsuleCapability = useMemo(() => detectSystemCapsuleCapability(), []);
   const capsuleCapability = useMemo(() => {
     if (!nativeIslandCap) return baseCapsuleCapability;
-    if (nativeIslandCap.hasNativeIsland) {
-      return {
-        ...baseCapsuleCapability,
-        hasNativeSystemCapsule: true,
-        detectedLabel: 'Kapsul Sistem Terdeteksi (Mode Notifikasi & MediaStyle)',
-      };
-    }
-    return baseCapsuleCapability;
+    return {
+      ...baseCapsuleCapability,
+      hasNativeSystemCapsule: false,
+    };
   }, [baseCapsuleCapability, nativeIslandCap]);
   const documentPipSupported = useMemo(() => isDocumentPipSupported(), []);
   const effectiveCapsule = useMemo(
@@ -851,6 +874,7 @@ export default function App() {
 
   useEffect(() => {
     persistCapsuleMode(capsuleDisplayMode);
+    syncNativeCapsuleMode(capsuleDisplayMode);
   }, [capsuleDisplayMode]);
 
   useEffect(() => {
@@ -1169,8 +1193,13 @@ export default function App() {
 
       const lines = activeTrackLyricsRef.current;
       let activeLyricLine = '';
-      if (lines.length > 0 && engineIsPlayingRef.current) {
-        const timeline = evaluateLyricsTimeline(lines, Math.max(0, currentTime), effectiveDur);
+      if (lines.length > 0) {
+        const durOffset = computeDurationDeltaOffset(
+          effectiveDur > 20 ? effectiveDur : undefined,
+          activeMatchedLyricDurationRef.current
+        );
+        const calibratedTime = Math.max(0, currentTime - durOffset);
+        const timeline = evaluateLyricsTimeline(lines, calibratedTime, effectiveDur);
         if (timeline.mode === 'line' && timeline.activeIndex >= 0) {
           activeLyricLine = lines[timeline.activeIndex]?.text?.trim() || '';
         }
@@ -1197,7 +1226,7 @@ export default function App() {
             positionSec: currentTime,
             durationSec: effectiveDur,
             playbackSpeed: clock.playbackRate,
-            ...(activeLyricLine ? { lyricLine: activeLyricLine } : {}),
+            lyricLine: activeLyricLine,
             nextTrack,
             nextStreamUrl: nextCached?.streamUrl || '',
           });
@@ -2543,6 +2572,9 @@ export default function App() {
                 effectiveCapsule.showFloatingCapsule && capsuleDismissedTemp
               }
               onRestoreCapsule={() => setCapsuleDismissedTemp(false)}
+              isNativeAndroid={isNativeAndroid}
+              overlayPermissionGranted={overlayPermissionGranted}
+              onRequestOverlayPermission={() => void requestOverlayPermission()}
               sleepTimer={
                 sleepTimerState
                   ? {

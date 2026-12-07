@@ -158,7 +158,7 @@ export const HomeView = memo(function HomeView({
                   <div
                     key={track.id}
                     style={{ '--stagger-delay': `${idx * 30}ms` } as CSSProperties}
-                    className="group min-w-0 w-full relative animate-stagger-in"
+                    className="group min-w-0 w-full relative animate-stagger-in perf-dial-card"
                   >
                     <button
                       type="button"
@@ -326,7 +326,7 @@ export const HomeView = memo(function HomeView({
                 <div
                   key={`yt_trending_${track.id}`}
                   style={{ '--stagger-delay': `${Math.min(idx, 10) * 30}ms` } as CSSProperties}
-                  className={`snap-start w-[244px] sm:w-[264px] shrink-0 rounded-xl p-2 flex items-center gap-2.5 animate-stagger-in active:scale-[0.97] transition-all duration-150 ${
+                  className={`snap-start w-[244px] sm:w-[264px] shrink-0 rounded-xl p-2 flex items-center gap-2.5 animate-stagger-in perf-dial-card active:scale-[0.97] transition-all duration-150 ${
                     isCurrent
                       ? 'bg-white/[0.10]'
                       : 'bg-white/[0.04] hover:bg-white/[0.07]'
@@ -404,7 +404,7 @@ export const HomeView = memo(function HomeView({
                 <div
                   key={`cross_hit_${track.id}`}
                   style={{ '--stagger-delay': `${Math.min(idx, 10) * 30}ms` } as CSSProperties}
-                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in active:scale-[0.98] transition-all duration-150 ${
+                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-150 ${
                     isCurrent
                       ? 'bg-white/[0.09]'
                       : 'hover:bg-white/[0.05]'
@@ -488,7 +488,7 @@ export const HomeView = memo(function HomeView({
                 <div
                   key={`for_you_${track.id}`}
                   style={{ '--stagger-delay': `${Math.min(idx, 8) * 30}ms` } as CSSProperties}
-                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in active:scale-[0.98] transition-all duration-150 ${
+                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-150 ${
                     isCurrent
                       ? 'bg-white/[0.09]'
                       : 'hover:bg-white/[0.05]'
@@ -600,7 +600,7 @@ export const HomeView = memo(function HomeView({
                 <div
                   key={`era_${selectedEra}_${track.id}`}
                   style={{ '--stagger-delay': `${Math.min(idx, 8) * 30}ms` } as CSSProperties}
-                  className={`flex items-center gap-3 px-2 py-2.5 rounded-xl animate-stagger-in active:scale-[0.98] transition-all duration-150 ${
+                  className={`flex items-center gap-3 px-2 py-2.5 rounded-xl animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-150 ${
                     isCurrent ? 'bg-white/[0.08]' : 'hover:bg-white/[0.04]'
                   }`}
                 >

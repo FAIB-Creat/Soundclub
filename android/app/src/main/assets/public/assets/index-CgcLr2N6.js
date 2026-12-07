@@ -1,4 +1,4 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/EffectsModal-OzLy9MIB.js","assets/vendor_motion-BEVQdJRt.js","assets/rolldown-runtime-IU03mCrw.js","assets/AddToPlaylistModal-DaZ7fK0w.js","assets/check-C-obnSwv.js","assets/PlayerSettingsSheet-DfRMzGdL.js","assets/ReleaseUpdateSheet-2-78A8HZ.js"])))=>i.map(i=>d[i]);
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/EffectsModal-nnxxRcR0.js","assets/vendor_motion-BEVQdJRt.js","assets/rolldown-runtime-IU03mCrw.js","assets/AddToPlaylistModal-8KIkZSTw.js","assets/check-DKLrFQrR.js","assets/PlayerSettingsSheet-g7zqbP-1.js","assets/ReleaseUpdateSheet-AkJhopeZ.js"])))=>i.map(i=>d[i]);
 import { a as __toESM } from "./rolldown-runtime-IU03mCrw.js";
 import { t as require_client } from "./vendor_react-CITU-kIJ.js";
 import { a as useMotionValue, c as require_react, i as useTransform, o as AnimatePresence, r as useReducedMotion, s as require_jsx_runtime, t as motion } from "./vendor_motion-BEVQdJRt.js";
@@ -1783,6 +1783,9 @@ function parseLrcLyrics(lrc) {
 	const lines = lrc.split(/\r?\n/);
 	const parsed = [];
 	for (const rawLine of lines) {
+		const trimmedRaw = rawLine.trim();
+		if (!trimmedRaw) continue;
+		if (/^\[(?:ar|ti|al|au|by|offset|length|re|ve|la|id|hash|sign|total|language|encoding):/i.test(trimmedRaw)) continue;
 		const leadingTimes = [];
 		let remaining = rawLine.trimStart();
 		while (true) {
@@ -1795,7 +1798,6 @@ function parseLrcLyrics(lrc) {
 		if (leadingTimes.length === 0) continue;
 		const rawBody = remaining.trim();
 		if (!rawBody) continue;
-		if (/^\[(?:ar|ti|al|au|by|offset|length|re|ve):/i.test(rawLine.trim())) continue;
 		const hasInlineWordTags = INLINE_WORD_TIME_TAG_RE.test(rawBody);
 		INLINE_WORD_TIME_TAG_RE.lastIndex = 0;
 		if (hasInlineWordTags) {
@@ -2576,6 +2578,22 @@ var sessionPlaybackSpeed = 1;
 var fallbackAudioEl = null;
 var nativeBridgeListenerAttached = false;
 var playbackStateSubscribers = /* @__PURE__ */ new Set();
+var bridgeProgressSubscribers = /* @__PURE__ */ new Set();
+var latestBridgeProgress = {
+	currentTime: 0,
+	duration: 0
+};
+function publishPlaybackProgress(currentTime, duration) {
+	latestBridgeProgress = {
+		currentTime: Number.isFinite(currentTime) ? Math.max(0, currentTime) : 0,
+		duration: Number.isFinite(duration) ? Math.max(0, duration) : 0
+	};
+	bridgeProgressSubscribers.forEach((cb) => {
+		try {
+			cb(latestBridgeProgress);
+		} catch {}
+	});
+}
 function emitPlaybackStateEvent(event) {
 	playbackStateSubscribers.forEach((cb) => {
 		try {
@@ -2868,6 +2886,34 @@ async function getNativeIslandCapability() {
 			return null;
 		}
 	}
+}
+async function canDrawOverlayPermission() {
+	if (!isNativeAndroidPlatform()) return false;
+	try {
+		const res = await MusicPlayback.canDrawOverlays();
+		return Boolean(res?.granted);
+	} catch {
+		try {
+			const res = await SoundwayBackground.canDrawOverlays();
+			return Boolean(res?.granted);
+		} catch {
+			return false;
+		}
+	}
+}
+async function requestOverlayPermission() {
+	if (!isNativeAndroidPlatform()) return;
+	try {
+		await MusicPlayback.requestOverlayPermission();
+	} catch {
+		try {
+			await SoundwayBackground.requestOverlayPermission();
+		} catch {}
+	}
+}
+function syncNativeCapsuleMode(mode) {
+	if (!isNativeAndroidPlatform()) return;
+	MusicPlayback.setCapsuleMode({ mode }).catch(() => {});
 }
 function moveNativeAppToBackground() {
 	if (!isNativeAndroidPlatform()) return;
@@ -3768,6 +3814,7 @@ var SoundclubAudioEngine = class {
 		}
 	}
 	emitProgress() {
+		publishPlaybackProgress(this.state.currentTime, this.state.duration);
 		if (this.progressListeners.size === 0) return;
 		const progress = {
 			currentTime: this.state.currentTime,
@@ -5720,15 +5767,20 @@ var SoundclubAudioEngine = class {
 				this.state.duration = durSec;
 				this.emit();
 				break;
-			case "PLAYING":
+			case "PLAYING": {
+				const wasPlaying = this.state.isPlaying;
+				const wasLoading = this.state.isLoading;
+				const prevDur = this.state.duration;
 				this.state.isLoading = false;
 				this.state.isPlaying = true;
 				this.state.currentTime = posSec;
 				this.state.duration = durSec;
 				this.nativeLastTickPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
 				this.startNativeProgressTicker();
-				this.emit();
+				if (!wasPlaying || wasLoading || Math.abs(durSec - prevDur) >= .5) this.emit();
+				else this.emitProgress();
 				break;
+			}
 			case "PAUSED":
 				this.stopNativeProgressTicker();
 				this.nativeLastTickPerfMs = 0;
@@ -7138,15 +7190,28 @@ function getTopPreferencesSummary(profile) {
 	};
 }
 // src/services/audioResolver.ts
-var AUDIO_PATH_TIMEOUT_MS = 3e3;
-var INNERTUBE_ANDROID_CONTEXT = { client: {
-	clientName: "ANDROID",
-	clientVersion: "19.09.37",
-	androidSdkVersion: 30,
+var AUDIO_PATH_TIMEOUT_MS = 3200;
+var RANGE_VERIFY_TIMEOUT_MS = 2400;
+var MIN_FULL_TRACK_DURATION_MS = 6e4;
+var MIN_FULL_TRACK_DURATION_SEC = 60;
+var INNERTUBE_IOS_CONTEXT = { client: {
+	clientName: "IOS",
+	clientVersion: "19.29.1",
+	deviceMake: "Apple",
+	deviceModel: "iPhone16,2",
 	hl: "id",
 	gl: "ID"
 } };
-var ANDROID_USER_AGENT = "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip";
+var INNERTUBE_TV_EMBED_CONTEXT = {
+	client: {
+		clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+		clientVersion: "2.0",
+		hl: "id",
+		gl: "ID"
+	},
+	thirdParty: { embedUrl: "https://www.youtube.com/" }
+};
+var IOS_USER_AGENT = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)";
 var WEB_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 function withTimeout(promise, timeoutMs = AUDIO_PATH_TIMEOUT_MS) {
 	return new Promise((resolve, reject) => {
@@ -7238,6 +7303,25 @@ async function httpPostJson(url, body, headers, timeoutMs = AUDIO_PATH_TIMEOUT_M
 		return null;
 	}
 }
+async function verifyStreamReachable(url, userAgent = WEB_USER_AGENT) {
+	if (!url || !url.startsWith("https://") && !url.startsWith("http://")) return false;
+	if (!Capacitor.isNativePlatform()) return true;
+	try {
+		const res = await withTimeout(CapacitorHttp.get({
+			url,
+			headers: {
+				Range: "bytes=0-1024",
+				"User-Agent": userAgent,
+				Referer: "https://www.youtube.com/"
+			},
+			connectTimeout: RANGE_VERIFY_TIMEOUT_MS,
+			readTimeout: RANGE_VERIFY_TIMEOUT_MS
+		}), RANGE_VERIFY_TIMEOUT_MS);
+		return res.status === 200 || res.status === 206;
+	} catch {
+		return false;
+	}
+}
 function collectInnerTubeVideoIds(node, out = [], limit = 4) {
 	if (!node || typeof node !== "object" || out.length >= limit) return out;
 	if (Array.isArray(node)) {
@@ -7261,13 +7345,21 @@ function collectInnerTubeVideoIds(node, out = [], limit = 4) {
 }
 function extractDirectAudioUrlsFromPlayer(data) {
 	if (!data?.streamingData) return null;
+	if (data.playabilityStatus?.status && data.playabilityStatus.status !== "OK") return null;
+	const videoDurSec = Number(data.videoDetails?.lengthSeconds);
+	const hasVideoDur = Number.isFinite(videoDurSec) && videoDurSec > 0;
+	if (hasVideoDur && videoDurSec <= MIN_FULL_TRACK_DURATION_SEC) return null;
 	const adaptive = Array.isArray(data.streamingData.adaptiveFormats) ? data.streamingData.adaptiveFormats : [];
-	const progressive = Array.isArray(data.streamingData.formats) ? data.streamingData.formats : [];
+	const isFullTrackFormat = (fmt) => {
+		const approxMs = Number(fmt.approxDurationMs);
+		if (Number.isFinite(approxMs) && approxMs > 0) return approxMs > MIN_FULL_TRACK_DURATION_MS;
+		return hasVideoDur ? videoDurSec > MIN_FULL_TRACK_DURATION_SEC : false;
+	};
 	const audioCandidates = adaptive.filter((f) => {
 		if (!f || typeof f.url !== "string" || !f.url.startsWith("http")) return false;
 		if (f.signatureCipher || f.cipher) return false;
-		const mime = (f.mimeType || "").toLowerCase();
-		return mime.startsWith("audio/mp4") || mime.startsWith("audio/webm");
+		if (!(f.mimeType || "").toLowerCase().startsWith("audio/")) return false;
+		return isFullTrackFormat(f);
 	}).sort((a, b) => {
 		const rank = (fmt) => {
 			const mime = (fmt.mimeType || "").toLowerCase();
@@ -7283,56 +7375,141 @@ function extractDirectAudioUrlsFromPlayer(data) {
 	});
 	const urls = [];
 	for (const f of audioCandidates) if (f.url && !urls.includes(f.url)) urls.push(f.url);
-	if (urls.length === 0) {
-		for (const f of progressive) if (f && typeof f.url === "string" && f.url.startsWith("http") && !f.signatureCipher && !f.cipher && !urls.includes(f.url)) urls.push(f.url);
-	}
 	if (urls.length === 0) return null;
-	const rawLen = Number(data.videoDetails?.lengthSeconds);
+	const approxFromFirst = Number(audioCandidates[0]?.approxDurationMs);
 	return {
 		urls,
-		durationSec: Number.isFinite(rawLen) && rawLen > 0 ? Math.round(rawLen) : void 0
+		durationSec: hasVideoDur ? Math.round(videoDurSec) : Number.isFinite(approxFromFirst) && approxFromFirst > MIN_FULL_TRACK_DURATION_MS ? Math.round(approxFromFirst / 1e3) : void 0
+	};
+}
+var FULL_TRACK_INNERTUBE_CLIENTS = [{
+	name: "IOS",
+	context: INNERTUBE_IOS_CONTEXT,
+	headers: {
+		"User-Agent": IOS_USER_AGENT,
+		"X-YouTube-Client-Name": "5",
+		"X-YouTube-Client-Version": "19.29.1"
+	},
+	streamUserAgent: IOS_USER_AGENT
+}, {
+	name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+	context: INNERTUBE_TV_EMBED_CONTEXT,
+	headers: {
+		"User-Agent": WEB_USER_AGENT,
+		"X-YouTube-Client-Name": "85",
+		"X-YouTube-Client-Version": "2.0"
+	},
+	streamUserAgent: WEB_USER_AGENT
+}];
+async function queryInnerTubePlayerWithClient(videoId, spec) {
+	const extracted = extractDirectAudioUrlsFromPlayer(await httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+		context: spec.context,
+		videoId,
+		contentCheckOk: true,
+		racyCheckOk: true
+	}, spec.headers, AUDIO_PATH_TIMEOUT_MS));
+	if (!extracted || extracted.urls.length === 0) throw new Error(`InnerTube ${spec.name} returned no >60s audio url`);
+	const verifiedUrls = [];
+	for (const candidateUrl of extracted.urls.slice(0, 3)) if (await verifyStreamReachable(candidateUrl, spec.streamUserAgent)) {
+		verifiedUrls.push(candidateUrl);
+		if (verifiedUrls.length >= 2) break;
+	}
+	if (verifiedUrls.length === 0) throw new Error(`InnerTube ${spec.name} audio url failed Range 0-1024 probe`);
+	return {
+		url: verifiedUrls[0],
+		backupUrls: [...verifiedUrls.slice(1), ...extracted.urls.filter((u) => !verifiedUrls.includes(u))],
+		source: "youtube_innertube",
+		durationSec: extracted.durationSec,
+		headers: {
+			"User-Agent": spec.streamUserAgent,
+			Referer: "https://www.youtube.com/"
+		}
 	};
 }
 /**
-* Jalur 1 (Utama Full-Track): YouTube InnerTube ANDROID Client.
-* Menggunakan CapacitorHttp.post agar bebas CORS WebView Android & menghasilkan
-* stream adaptiveFormats audio/mp4 (itag 140) / audio/webm (itag 251) berdurasi penuh.
+* Jalur Utama Full-Track (3-5 menit):
+* Query YouTube InnerTube /youtubei/v1/player secara paralel dengan klien bebas poToken:
+*  1) IOS (19.29.1, Apple iPhone16,2)
+*  2) TVHTML5_SIMPLY_EMBEDDED_PLAYER (2.0)
+* Memvalidasi approxDurationMs > 60000 dan probe Range: bytes=0-1024 (200/206).
 */
-async function resolveFromYouTubeInnerTubeAndroid(query, preferredVideoId) {
-	const innertubeHeaders = {
-		"User-Agent": ANDROID_USER_AGENT,
-		"X-YouTube-Client-Name": "3",
-		"X-YouTube-Client-Version": "19.09.37"
-	};
-	const fetchPlayerForVideoId = async (videoId) => {
-		const extracted = extractDirectAudioUrlsFromPlayer(await httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-			context: INNERTUBE_ANDROID_CONTEXT,
-			videoId,
-			contentCheckOk: true,
-			racyCheckOk: true
-		}, innertubeHeaders, AUDIO_PATH_TIMEOUT_MS));
-		if (!extracted || extracted.urls.length === 0) throw new Error("InnerTube player returned no direct audio url");
-		return {
-			url: extracted.urls[0],
-			backupUrls: extracted.urls.slice(1),
-			source: "youtube_innertube",
-			durationSec: extracted.durationSec
-		};
+async function resolveFromYouTubeInnerTubeFullTrack(query, preferredVideoId) {
+	const fetchAnyClientForVideoId = async (videoId) => {
+		return await Promise.any(FULL_TRACK_INNERTUBE_CLIENTS.map((spec) => queryInnerTubePlayerWithClient(videoId, spec)));
 	};
 	return await withTimeout((async () => {
 		if (preferredVideoId && preferredVideoId.trim().length >= 6) try {
-			return await fetchPlayerForVideoId(preferredVideoId.trim());
+			return await fetchAnyClientForVideoId(preferredVideoId.trim());
 		} catch {}
 		const videoIds = collectInnerTubeVideoIds(await httpPostJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
-			context: INNERTUBE_ANDROID_CONTEXT,
+			context: INNERTUBE_IOS_CONTEXT,
 			query: /\bofficial audio\b/i.test(query) ? query : `${query} official audio`.trim()
-		}, innertubeHeaders, 1800), [], 3);
+		}, {
+			"User-Agent": IOS_USER_AGENT,
+			"X-YouTube-Client-Name": "5",
+			"X-YouTube-Client-Version": "19.29.1"
+		}, 2e3), [], 3);
 		if (videoIds.length === 0) throw new Error("InnerTube search returned no videoId");
-		return await Promise.any(videoIds.slice(0, 2).map((vid) => fetchPlayerForVideoId(vid)));
-	})(), AUDIO_PATH_TIMEOUT_MS);
+		return await Promise.any(videoIds.slice(0, 2).map((vid) => fetchAnyClientForVideoId(vid)));
+	})(), 4400);
 }
 /**
-* Jalur 2 (Cadangan Instan #1): Deezer Public API (HTTP 200 MP3 langsung).
+* Jalur Pelengkap Full-Track: JioSaavn (saavn.dev & jiosaavn-api-privatecvc2).
+*/
+async function resolveFromJioSaavn(query) {
+	const endpoints = [`https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`, `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`];
+	return await Promise.any(endpoints.map(async (endpoint) => {
+		const songs = (await httpGetJson(endpoint, AUDIO_PATH_TIMEOUT_MS))?.data?.results;
+		if (!songs || songs.length === 0) throw new Error("No JioSaavn results");
+		const collectedUrls = [];
+		let durationSec;
+		for (const song of songs) {
+			const d = Number(song.duration);
+			if (Number.isFinite(d) && d > 0 && d <= MIN_FULL_TRACK_DURATION_SEC) continue;
+			const urls = song.downloadUrl || [];
+			const ordered = [
+				urls.find((u) => u.quality === "320kbps"),
+				urls.find((u) => u.quality === "160kbps"),
+				urls[urls.length - 1]
+			].filter(Boolean);
+			for (const item of ordered) {
+				const streamUrl = (item?.url || item?.link || "").replace(/^http:\/\//i, "https://");
+				if (streamUrl && streamUrl.startsWith("https://") && !collectedUrls.includes(streamUrl)) {
+					collectedUrls.push(streamUrl);
+					if (!durationSec && Number.isFinite(d) && d > MIN_FULL_TRACK_DURATION_SEC) durationSec = d;
+				}
+			}
+			if (collectedUrls.length >= 2) break;
+		}
+		if (collectedUrls.length === 0) throw new Error("No JioSaavn full-track downloadUrl");
+		if (!await verifyStreamReachable(collectedUrls[0], WEB_USER_AGENT)) throw new Error("JioSaavn stream failed Range probe");
+		return {
+			url: collectedUrls[0],
+			backupUrls: collectedUrls.slice(1),
+			source: "jiosaavn",
+			durationSec,
+			headers: { "User-Agent": WEB_USER_AGENT }
+		};
+	}));
+}
+/**
+* Jalur Pelengkap Full-Track: Audius Public API.
+*/
+async function resolveFromAudius(query) {
+	const matches = ((await httpGetJson(`https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`, AUDIO_PATH_TIMEOUT_MS))?.data || []).filter((item) => Boolean(item.id) && (Number(item.duration) || 0) > MIN_FULL_TRACK_DURATION_SEC).slice(0, 3);
+	if (matches.length === 0) throw new Error("No full-track Audius results");
+	const urls = matches.map((m) => `https://api.audius.co/v1/tracks/${m.id}/stream?app_name=Soundway`);
+	if (!await verifyStreamReachable(urls[0], WEB_USER_AGENT)) throw new Error("Audius stream failed Range probe");
+	return {
+		url: urls[0],
+		backupUrls: urls.slice(1),
+		source: "audius",
+		durationSec: Number(matches[0].duration) || void 0,
+		headers: { "User-Agent": WEB_USER_AGENT }
+	};
+}
+/**
+* Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): Deezer Preview.
 */
 async function resolveFromDeezer(query) {
 	const items = (await httpGetJson(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=3`, AUDIO_PATH_TIMEOUT_MS))?.data || [];
@@ -7348,7 +7525,7 @@ async function resolveFromDeezer(query) {
 	};
 }
 /**
-* Jalur 3 (Cadangan Instan #2): iTunes Store Indonesia API (HTTP 200 M4A langsung).
+* Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): iTunes Store ID Preview.
 */
 async function resolveFromItunesIndonesia(query) {
 	const results = (await httpGetJson(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=ID&media=music&entity=song&limit=3`, AUDIO_PATH_TIMEOUT_MS))?.results || [];
@@ -7364,96 +7541,52 @@ async function resolveFromItunesIndonesia(query) {
 	};
 }
 /**
-* Jalur 4a (Pelengkap): JioSaavn (saavn.dev & jiosaavn-api-privatecvc2).
-*/
-async function resolveFromJioSaavn(query) {
-	const endpoints = [`https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`, `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`];
-	return await Promise.any(endpoints.map(async (endpoint) => {
-		const songs = (await httpGetJson(endpoint, AUDIO_PATH_TIMEOUT_MS))?.data?.results;
-		if (!songs || songs.length === 0) throw new Error("No JioSaavn results");
-		const collectedUrls = [];
-		let durationSec;
-		for (const song of songs) {
-			const urls = song.downloadUrl || [];
-			const ordered = [
-				urls.find((u) => u.quality === "320kbps"),
-				urls.find((u) => u.quality === "160kbps"),
-				urls[urls.length - 1]
-			].filter(Boolean);
-			for (const item of ordered) {
-				const streamUrl = (item?.url || item?.link || "").replace(/^http:\/\//i, "https://");
-				if (streamUrl && streamUrl.startsWith("https://") && !collectedUrls.includes(streamUrl)) {
-					collectedUrls.push(streamUrl);
-					if (!durationSec) {
-						const d = Number(song.duration);
-						if (Number.isFinite(d) && d > 0) durationSec = d;
-					}
-				}
-			}
-			if (collectedUrls.length >= 2) break;
-		}
-		if (collectedUrls.length === 0) throw new Error("No JioSaavn downloadUrl");
-		return {
-			url: collectedUrls[0],
-			backupUrls: collectedUrls.slice(1),
-			source: "jiosaavn",
-			durationSec,
-			headers: { "User-Agent": WEB_USER_AGENT }
-		};
-	}));
-}
-/**
-* Jalur 4b (Pelengkap): Audius Public API.
-*/
-async function resolveFromAudius(query) {
-	const matches = ((await httpGetJson(`https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`, AUDIO_PATH_TIMEOUT_MS))?.data || []).filter((item) => Boolean(item.id)).slice(0, 3);
-	if (matches.length === 0) throw new Error("No Audius results");
-	const urls = matches.map((m) => `https://api.audius.co/v1/tracks/${m.id}/stream?app_name=Soundway`);
-	return {
-		url: urls[0],
-		backupUrls: urls.slice(1),
-		source: "audius",
-		durationSec: Number(matches[0].duration) || void 0,
-		headers: { "User-Agent": WEB_USER_AGENT }
-	};
-}
-/**
-* Mesin Pencari & Stream Full-Track Indonesia 4-Jalur Paralel (timeout ketat 3 detik per jalur):
-*  1. YouTube InnerTube ANDROID Client (full-track audio/mp4 & audio/webm)
-*  2. Deezer Public API (MP3 langsung)
-*  3. iTunes Store Indonesia API (M4A langsung)
-*  4. JioSaavn & Audius (pelengkap)
-*
-* Jika Jalur 1 sukses <= 3 detik, URL full-track menjadi utama dan Deezer/iTunes/dll menjadi backupUrls.
-* Jika Jalur 1 gagal/timeout, langsung promosikan JioSaavn/Audius atau Deezer/iTunes ID agar selalu berbunyi.
+* Mesin Pencari & Stream Full-Track Prioritas Ketat:
+*  1. Pacu sumber full-track (YouTube InnerTube IOS + TVHTML5_SIMPLY_EMBEDDED_PLAYER, JioSaavn, Audius)
+*     dan verifikasi Range: bytes=0-1024 (200/206).
+*  2. HANYA gunakan pratinjau 30 detik Deezer/iTunes ID sebagai fallback terakhir apabila
+*     SELURUH sumber full-track gagal.
 */
 async function resolveAudioStreamMultiSource(query, preferredVideoId) {
 	const trimmed = query.trim();
 	if (!trimmed) return null;
-	const [ytSettled, deezerSettled, itunesSettled, jioSettled, audiusSettled] = await Promise.allSettled([
-		resolveFromYouTubeInnerTubeAndroid(trimmed, preferredVideoId),
-		resolveFromDeezer(trimmed),
-		resolveFromItunesIndonesia(trimmed),
+	const [ytSettled, jioSettled, audiusSettled] = await Promise.allSettled([
+		resolveFromYouTubeInnerTubeFullTrack(trimmed, preferredVideoId),
 		resolveFromJioSaavn(trimmed),
 		resolveFromAudius(trimmed)
 	]);
-	const ordered = [];
-	if (ytSettled.status === "fulfilled" && ytSettled.value?.url) ordered.push(ytSettled.value);
-	if (jioSettled.status === "fulfilled" && jioSettled.value?.url) ordered.push(jioSettled.value);
-	if (audiusSettled.status === "fulfilled" && audiusSettled.value?.url) ordered.push(audiusSettled.value);
-	if (deezerSettled.status === "fulfilled" && deezerSettled.value?.url) ordered.push(deezerSettled.value);
-	if (itunesSettled.status === "fulfilled" && itunesSettled.value?.url) ordered.push(itunesSettled.value);
-	if (ordered.length === 0) return null;
-	const primary = ordered[0];
-	const mergedBackups = [...primary.backupUrls];
-	for (let i = 1; i < ordered.length; i++) {
-		const alt = ordered[i];
-		if (alt.url && alt.url !== primary.url && !mergedBackups.includes(alt.url)) mergedBackups.push(alt.url);
-		for (const u of alt.backupUrls) if (u && u !== primary.url && !mergedBackups.includes(u)) mergedBackups.push(u);
+	const orderedFullTrack = [];
+	if (ytSettled.status === "fulfilled" && ytSettled.value?.url) orderedFullTrack.push(ytSettled.value);
+	if (jioSettled.status === "fulfilled" && jioSettled.value?.url) orderedFullTrack.push(jioSettled.value);
+	if (audiusSettled.status === "fulfilled" && audiusSettled.value?.url) orderedFullTrack.push(audiusSettled.value);
+	if (orderedFullTrack.length > 0) {
+		const primary = orderedFullTrack[0];
+		const mergedBackups = [...primary.backupUrls];
+		for (let i = 1; i < orderedFullTrack.length; i++) {
+			const alt = orderedFullTrack[i];
+			if (alt.url && alt.url !== primary.url && !mergedBackups.includes(alt.url)) mergedBackups.push(alt.url);
+			for (const u of alt.backupUrls) if (u && u !== primary.url && !mergedBackups.includes(u)) mergedBackups.push(u);
+		}
+		return {
+			...primary,
+			backupUrls: mergedBackups
+		};
+	}
+	const [deezerSettled, itunesSettled] = await Promise.allSettled([resolveFromDeezer(trimmed), resolveFromItunesIndonesia(trimmed)]);
+	const orderedPreviews = [];
+	if (deezerSettled.status === "fulfilled" && deezerSettled.value?.url) orderedPreviews.push(deezerSettled.value);
+	if (itunesSettled.status === "fulfilled" && itunesSettled.value?.url) orderedPreviews.push(itunesSettled.value);
+	if (orderedPreviews.length === 0) return null;
+	const primaryPreview = orderedPreviews[0];
+	const backupPreviews = [...primaryPreview.backupUrls];
+	for (let i = 1; i < orderedPreviews.length; i++) {
+		const alt = orderedPreviews[i];
+		if (alt.url && alt.url !== primaryPreview.url && !backupPreviews.includes(alt.url)) backupPreviews.push(alt.url);
+		for (const u of alt.backupUrls) if (u && u !== primaryPreview.url && !backupPreviews.includes(u)) backupPreviews.push(u);
 	}
 	return {
-		...primary,
-		backupUrls: mergedBackups
+		...primaryPreview,
+		backupUrls: backupPreviews
 	};
 }
 var HOME_ERA_OPTIONS = [
@@ -9578,6 +9711,13 @@ async function resolveTrackInternal(track, signal) {
 		let chosenMeta = null;
 		try {
 			chosenMeta = await Promise.any([
+				multiSourceClientPromise.then((res) => {
+					if (!res?.url || isPreviewAudioUrl(res.url)) throw new Error("No full-track multiSource stream");
+					return {
+						urls: [res.url, ...res.backupUrls].filter((u) => !isPreviewAudioUrl(u)),
+						duration: res.durationSec || officialDuration || track.duration
+					};
+				}),
 				tier1PipedTask,
 				jioSaavnClientPromise.then((res) => {
 					if (!res || res.urls.length === 0) throw new Error("No JioSaavn stream");
@@ -9892,25 +10032,13 @@ function detectSystemCapsuleCapability(input) {
 			detectedLabel: "Perangkat tanpa kapsul sistem bawaan"
 		};
 	}
-	if (/Android/i.test(ua)) {
-		const androidMatch = ua.match(/Android\s+(\d+)/i);
-		const androidMajor = androidMatch ? Number(androidMatch[1]) : 0;
-		const hasOemCapsuleHint = /\b(ColorOS|OxygenOS|OriginOS|HyperOS|OneUI|OPPO|OnePlus|Realme|vivo|Xiaomi|Redmi|POCO)\b/i.test(ua);
-		if (hasMediaSession && (androidMajor >= 13 || hasOemCapsuleHint)) return {
-			hasNativeSystemCapsule: true,
-			hasMediaSession,
-			hasDocumentPip,
-			platformKind: "android_live_alerts",
-			detectedLabel: "Android MediaSession & Live Alerts terdeteksi"
-		};
-		return {
-			hasNativeSystemCapsule: false,
-			hasMediaSession,
-			hasDocumentPip,
-			platformKind: "standard_mobile",
-			detectedLabel: "Android tanpa kapsul sistem · Pakai Kapsul Mini Soundway"
-		};
-	}
+	if (/Android/i.test(ua)) return {
+		hasNativeSystemCapsule: false,
+		hasMediaSession,
+		hasDocumentPip,
+		platformKind: "standard_mobile",
+		detectedLabel: "Dynamic Island Soundway Aktif (Dalam & Luar Aplikasi)"
+	};
 	return {
 		hasNativeSystemCapsule: false,
 		hasMediaSession,
@@ -10462,6 +10590,10 @@ function FluidSpectrumWaveform({ isPlaying, isLoading, effect, glowColor, barCou
 		let rafId = 0;
 		const speed = effect === "sped_up" ? 1.38 : effect === "slowed_reverb" ? .62 : effect === "bass_boost" ? 1.15 : .96;
 		const tick = () => {
+			if (document.hidden) {
+				rafId = 0;
+				return;
+			}
 			phaseRef.current += .085 * speed;
 			const t = phaseRef.current;
 			const liveLevels = soundclubEngine.getSpectrumLevels(barCount);
@@ -10479,8 +10611,20 @@ function FluidSpectrumWaveform({ isPlaying, isLoading, effect, glowColor, barCou
 			}
 			rafId = requestAnimationFrame(tick);
 		};
-		rafId = requestAnimationFrame(tick);
-		return () => cancelAnimationFrame(rafId);
+		const handleVisibility = () => {
+			if (document.hidden) {
+				if (rafId) {
+					cancelAnimationFrame(rafId);
+					rafId = 0;
+				}
+			} else if (!rafId) rafId = requestAnimationFrame(tick);
+		};
+		document.addEventListener("visibilitychange", handleVisibility);
+		if (!document.hidden) rafId = requestAnimationFrame(tick);
+		return () => {
+			document.removeEventListener("visibilitychange", handleVisibility);
+			if (rafId) cancelAnimationFrame(rafId);
+		};
 	}, [
 		isPlaying,
 		isLoading,
@@ -10783,13 +10927,27 @@ var DynamicIsland = (0, import_react.memo)(function DynamicIsland({ currentTrack
 		};
 		syncSweepRef.current = runFrame;
 		const tick = () => {
+			if (document.hidden) {
+				rafId = 0;
+				return;
+			}
 			runFrame();
 			rafId = requestAnimationFrame(tick);
 		};
-		rafId = requestAnimationFrame(tick);
+		const handleVisibility = () => {
+			if (document.hidden) {
+				if (rafId) {
+					cancelAnimationFrame(rafId);
+					rafId = 0;
+				}
+			} else if (!rafId) rafId = requestAnimationFrame(tick);
+		};
+		document.addEventListener("visibilitychange", handleVisibility);
+		if (!document.hidden) rafId = requestAnimationFrame(tick);
 		return () => {
 			syncSweepRef.current = null;
-			cancelAnimationFrame(rafId);
+			document.removeEventListener("visibilitychange", handleVisibility);
+			if (rafId) cancelAnimationFrame(rafId);
 		};
 	}, [
 		expanded,
@@ -10922,7 +11080,7 @@ var DynamicIsland = (0, import_react.memo)(function DynamicIsland({ currentTrack
 				opacity: dismissPreview ? .55 : 1,
 				touchAction: "none",
 				borderColor: currentTrack ? `${glowColor}38` : "rgba(255, 255, 255, 0.14)",
-				boxShadow: currentTrack ? `inset 0 1px 0 rgba(255,255,255,0.12), inset 0 0 0 1px ${glowColor}26, 0 14px 40px -8px ${glowColor}50, 0 18px 44px rgba(0, 0, 0, 0.85)` : "inset 0 1px 0 rgba(255,255,255,0.1), 0 14px 36px rgba(0, 0, 0, 0.82)"
+				boxShadow: "0 10px 24px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255,255,255,0.1)"
 			},
 			className: `pointer-events-auto bg-[#121215]/95 border overflow-hidden select-none ${isDragging || expanded ? "will-change-transform" : ""} ${isDragging ? "" : "transition-[box-shadow,opacity,border-color] duration-[450ms] ease-[cubic-bezier(0.22,1,0.36,1)]"} ${expanded ? "w-full rounded-[28px] p-4" : isCompact ? "w-fit max-w-full rounded-full px-3 py-1.5 cursor-pointer" : hasLiveLyricPreview ? "w-fit max-w-[310px] sm:max-w-[348px] rounded-[22px] px-3.5 py-2 cursor-pointer" : "w-fit max-w-[290px] sm:max-w-[320px] rounded-full px-3.5 py-2 cursor-pointer"}`,
 			children: !expanded ? isCompact ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -11325,7 +11483,7 @@ var HomeView = (0, import_react.memo)(function HomeView({ selectedMood, onSelect
 							const isCurrent = currentTrack?.id === track.id;
 							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								style: { "--stagger-delay": `${idx * 30}ms` },
-								className: "group min-w-0 w-full relative animate-stagger-in",
+								className: "group min-w-0 w-full relative animate-stagger-in perf-dial-card",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 									type: "button",
 									"aria-label": isCurrent ? `Buka pemutar penuh untuk ${track.title}` : `Putar ${track.title} oleh ${track.artist}`,
@@ -11479,7 +11637,7 @@ var HomeView = (0, import_react.memo)(function HomeView({ selectedMood, onSelect
 						const isCurrent = currentTrack?.id === track.id;
 						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							style: { "--stagger-delay": `${Math.min(idx, 10) * 30}ms` },
-							className: `snap-start w-[244px] sm:w-[264px] shrink-0 rounded-xl p-2 flex items-center gap-2.5 animate-stagger-in active:scale-[0.97] transition-all duration-150 ${isCurrent ? "bg-white/[0.10]" : "bg-white/[0.04] hover:bg-white/[0.07]"}`,
+							className: `snap-start w-[244px] sm:w-[264px] shrink-0 rounded-xl p-2 flex items-center gap-2.5 animate-stagger-in perf-dial-card active:scale-[0.97] transition-all duration-150 ${isCurrent ? "bg-white/[0.10]" : "bg-white/[0.04] hover:bg-white/[0.07]"}`,
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
 								onClick: () => handleCardMainTap(track, youtubeTrendingTracks),
@@ -11556,7 +11714,7 @@ var HomeView = (0, import_react.memo)(function HomeView({ selectedMood, onSelect
 						const isCurrent = currentTrack?.id === track.id;
 						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							style: { "--stagger-delay": `${Math.min(idx, 10) * 30}ms` },
-							className: `flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in active:scale-[0.98] transition-all duration-150 ${isCurrent ? "bg-white/[0.09]" : "hover:bg-white/[0.05]"}`,
+							className: `flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-150 ${isCurrent ? "bg-white/[0.09]" : "hover:bg-white/[0.05]"}`,
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
 								onClick: () => handleCardMainTap(track, crossPlatformHitTracks),
@@ -11643,7 +11801,7 @@ var HomeView = (0, import_react.memo)(function HomeView({ selectedMood, onSelect
 						const isCurrent = currentTrack?.id === track.id;
 						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							style: { "--stagger-delay": `${Math.min(idx, 8) * 30}ms` },
-							className: `flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in active:scale-[0.98] transition-all duration-150 ${isCurrent ? "bg-white/[0.09]" : "hover:bg-white/[0.05]"}`,
+							className: `flex items-center gap-2.5 px-2.5 py-2 rounded-xl animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-150 ${isCurrent ? "bg-white/[0.09]" : "hover:bg-white/[0.05]"}`,
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
 								onClick: () => handleCardMainTap(track, personalizedTracks),
@@ -11748,7 +11906,7 @@ var HomeView = (0, import_react.memo)(function HomeView({ selectedMood, onSelect
 							const isCurrent = currentTrack?.id === track.id;
 							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								style: { "--stagger-delay": `${Math.min(idx, 8) * 30}ms` },
-								className: `flex items-center gap-3 px-2 py-2.5 rounded-xl animate-stagger-in active:scale-[0.98] transition-all duration-150 ${isCurrent ? "bg-white/[0.08]" : "hover:bg-white/[0.04]"}`,
+								className: `flex items-center gap-3 px-2 py-2.5 rounded-xl animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-150 ${isCurrent ? "bg-white/[0.08]" : "hover:bg-white/[0.04]"}`,
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 									type: "button",
 									onClick: () => handleCardMainTap(track, eraTracks),
@@ -11987,7 +12145,7 @@ var SearchView = (0, import_react.memo)(function SearchView({ query, onQueryChan
 					const isLiked = likedTrackIds.has(track.id);
 					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						style: { "--stagger-delay": `${Math.min(idx, 12) * 35}ms` },
-						className: `flex items-center gap-1.5 px-3 py-2.5 animate-stagger-in active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${isCurrent ? "bg-white/[0.08]" : "hover:bg-white/[0.04]"}`,
+						className: `flex items-center gap-1.5 px-3 py-2.5 animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${isCurrent ? "bg-white/[0.08]" : "hover:bg-white/[0.04]"}`,
 						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
@@ -12125,10 +12283,10 @@ var SearchView = (0, import_react.memo)(function SearchView({ query, onQueryChan
 						children: SEARCH_GENRE_CARDS.map((genre) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							type: "button",
 							onClick: () => handleGenreClick(genre),
-							className: `group relative overflow-hidden rounded-2xl p-4 text-left border border-white/10 bg-gradient-to-br ${genre.gradient} min-h-[104px] flex flex-col justify-between hover:border-white/25 active:scale-[0.97] transition-all shadow-[0_8px_24px_rgba(0,0,0,0.35)]`,
+							className: `group relative overflow-hidden rounded-2xl p-4 text-left border border-white/10 bg-gradient-to-br ${genre.gradient} min-h-[104px] flex flex-col justify-between hover:border-white/25 active:scale-[0.97] transition-all shadow-md perf-dial-card`,
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								"aria-hidden": "true",
-								className: "pointer-events-none absolute -right-4 -bottom-4 w-20 h-20 rounded-full bg-white/[0.06] blur-xl group-hover:bg-white/[0.12] transition-colors"
+								className: "pointer-events-none absolute -right-4 -bottom-4 w-20 h-20 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] transition-colors"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "relative z-10 space-y-1",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
@@ -12157,7 +12315,7 @@ var SearchView = (0, import_react.memo)(function SearchView({ query, onQueryChan
 							const isCurrent = currentTrack?.id === track.id;
 							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								style: { "--stagger-delay": `${idx * 35}ms` },
-								className: `flex items-center gap-3 p-2.5 rounded-2xl animate-stagger-in active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${isCurrent ? "bg-[#1A1A22] ring-1 ring-white/25 shadow-lg" : "surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05]"}`,
+								className: `flex items-center gap-3 p-2.5 rounded-2xl animate-stagger-in perf-track-card active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${isCurrent ? "bg-[#1A1A22] ring-1 ring-white/25 shadow-lg" : "surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05]"}`,
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 									type: "button",
 									onClick: () => isCurrent ? onOpenFullPlayer() : onPlayTrack(track, viralTracks),
@@ -12858,6 +13016,10 @@ function LiveMicroEqualizer({ isPlaying, isLoading, effect, glowColor }) {
 		let rafId = 0;
 		const speed = effect === "sped_up" ? 1.35 : effect === "slowed_reverb" ? .64 : effect === "bass_boost" ? 1.18 : 1;
 		const tick = () => {
+			if (document.hidden) {
+				rafId = 0;
+				return;
+			}
 			phaseRef.current += .09 * speed;
 			const t = phaseRef.current;
 			const spectrum = soundclubEngine.getSpectrumLevels(4);
@@ -12876,8 +13038,20 @@ function LiveMicroEqualizer({ isPlaying, isLoading, effect, glowColor }) {
 			}
 			rafId = requestAnimationFrame(tick);
 		};
-		rafId = requestAnimationFrame(tick);
-		return () => cancelAnimationFrame(rafId);
+		const handleVisibility = () => {
+			if (document.hidden) {
+				if (rafId) {
+					cancelAnimationFrame(rafId);
+					rafId = 0;
+				}
+			} else if (!rafId) rafId = requestAnimationFrame(tick);
+		};
+		document.addEventListener("visibilitychange", handleVisibility);
+		if (!document.hidden) rafId = requestAnimationFrame(tick);
+		return () => {
+			document.removeEventListener("visibilitychange", handleVisibility);
+			if (rafId) cancelAnimationFrame(rafId);
+		};
 	}, [
 		isPlaying,
 		isLoading,
@@ -12960,6 +13134,10 @@ var MiniPlayer = (0, import_react.memo)(function MiniPlayer({ track, isPlaying, 
 		let rafId = 0;
 		const pulseSpeed = effect === "sped_up" ? 1.32 : effect === "slowed_reverb" ? .68 : effect === "bass_boost" ? 1.15 : .96;
 		const tick = () => {
+			if (document.hidden) {
+				rafId = 0;
+				return;
+			}
 			bassPhaseRef.current += .055 * pulseSpeed;
 			const bass = soundclubEngine.getLowBassLevel();
 			let target = .14;
@@ -12974,8 +13152,20 @@ var MiniPlayer = (0, import_react.memo)(function MiniPlayer({ track, isPlaying, 
 			el.style.transform = `scale(${scale.toFixed(4)})`;
 			rafId = requestAnimationFrame(tick);
 		};
-		rafId = requestAnimationFrame(tick);
-		return () => cancelAnimationFrame(rafId);
+		const handleVisibility = () => {
+			if (document.hidden) {
+				if (rafId) {
+					cancelAnimationFrame(rafId);
+					rafId = 0;
+				}
+			} else if (!rafId) rafId = requestAnimationFrame(tick);
+		};
+		document.addEventListener("visibilitychange", handleVisibility);
+		if (!document.hidden) rafId = requestAnimationFrame(tick);
+		return () => {
+			document.removeEventListener("visibilitychange", handleVisibility);
+			if (rafId) cancelAnimationFrame(rafId);
+		};
 	}, [
 		isPlaying,
 		isLoading,
@@ -13120,7 +13310,7 @@ var MiniPlayer = (0, import_react.memo)(function MiniPlayer({ track, isPlaying, 
 					x: dragX,
 					border: "1px solid rgba(255,255,255,0.12)",
 					backgroundImage: `radial-gradient(circle at 12% 50%, ${glowColor}26 0%, transparent 56%)`,
-					boxShadow: `0 16px 38px rgba(0, 0, 0, 0.76), 0 0 24px -8px ${glowColor}45`
+					boxShadow: "0 10px 24px rgba(0, 0, 0, 0.72)"
 				},
 				className: `relative rounded-full bg-[#121215]/95 overflow-hidden touch-pan-y select-none cursor-grab active:cursor-grabbing transition-[background-image,box-shadow] duration-500 ${isDraggingCapsule ? "will-change-transform" : ""}`,
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -13286,6 +13476,10 @@ function AmbientMeshGlow({ glowColor, isPlaying, isLoading = false, variant = "h
 		let rafId = 0;
 		let smoothedBass = 0;
 		const tick = () => {
+			if (document.hidden) {
+				rafId = 0;
+				return;
+			}
 			const { level, hasLiveAudioData } = soundclubEngine.getLowBassLevel();
 			smoothedBass += ((hasLiveAudioData ? level : .14) - smoothedBass) * .18;
 			const scale = 1 + smoothedBass * .085;
@@ -13293,8 +13487,20 @@ function AmbientMeshGlow({ glowColor, isPlaying, isLoading = false, variant = "h
 			el.style.transform = `scale(${scale.toFixed(4)}) translate3d(0, ${translateY.toFixed(2)}px, 0)`;
 			rafId = requestAnimationFrame(tick);
 		};
-		rafId = requestAnimationFrame(tick);
-		return () => cancelAnimationFrame(rafId);
+		const handleVisibility = () => {
+			if (document.hidden) {
+				if (rafId) {
+					cancelAnimationFrame(rafId);
+					rafId = 0;
+				}
+			} else if (!rafId) rafId = requestAnimationFrame(tick);
+		};
+		document.addEventListener("visibilitychange", handleVisibility);
+		if (!document.hidden) rafId = requestAnimationFrame(tick);
+		return () => {
+			document.removeEventListener("visibilitychange", handleVisibility);
+			if (rafId) cancelAnimationFrame(rafId);
+		};
 	}, [isPlaying, isLoading]);
 	const activeAnimating = isPlaying && !isLoading;
 	const meshStyle = {
@@ -13382,7 +13588,7 @@ function parseHexRgb(hex) {
 function rgbaStr({ r, g, b }, alpha) {
 	return `rgba(${Math.max(0, Math.min(255, Math.round(r)))}, ${Math.max(0, Math.min(255, Math.round(g)))}, ${Math.max(0, Math.min(255, Math.round(b)))}, ${alpha})`;
 }
-function SmoothLiquidAuroraWave({ trackId, isPlaying, isLoading, effect, glowColor, onBassBeat }) {
+function SmoothLiquidAuroraWave({ trackId, isPlaying, isLoading, paused = false, effect, glowColor, onBassBeat }) {
 	const canvasRef = (0, import_react.useRef)(null);
 	const phaseRef = (0, import_react.useRef)(0);
 	const orbSpringRef = (0, import_react.useRef)({
@@ -13703,13 +13909,34 @@ function SmoothLiquidAuroraWave({ trackId, isPlaying, isLoading, effect, glowCol
 			}
 			ctx.restore();
 			ctx.restore();
+			if (!paused && document.visibilityState !== "hidden") rafId = requestAnimationFrame(tick);
+			else rafId = 0;
+		};
+		const startOrRenderOnce = () => {
+			if (rafId) {
+				cancelAnimationFrame(rafId);
+				rafId = 0;
+			}
+			if (document.visibilityState === "hidden") return;
 			rafId = requestAnimationFrame(tick);
 		};
-		rafId = requestAnimationFrame(tick);
-		return () => cancelAnimationFrame(rafId);
+		const handleVisibilityChange = () => {
+			if (document.visibilityState === "visible" && !paused && !rafId) rafId = requestAnimationFrame(tick);
+			else if (document.visibilityState === "hidden" && rafId) {
+				cancelAnimationFrame(rafId);
+				rafId = 0;
+			}
+		};
+		document.addEventListener("visibilitychange", handleVisibilityChange);
+		startOrRenderOnce();
+		return () => {
+			document.removeEventListener("visibilitychange", handleVisibilityChange);
+			if (rafId) cancelAnimationFrame(rafId);
+		};
 	}, [
 		isPlaying,
 		isLoading,
+		paused,
 		effect,
 		glowColor
 	]);
@@ -13764,23 +13991,64 @@ function SmoothLiquidAuroraWave({ trackId, isPlaying, isLoading, effect, glowCol
 }
 function FullPlayerScrubber({ trackId, fallbackDuration, initialCurrentTime = 0, onSeek }) {
 	const scrubberTrackRef = (0, import_react.useRef)(null);
+	const fillBarRef = (0, import_react.useRef)(null);
+	const thumbRef = (0, import_react.useRef)(null);
+	const tooltipRef = (0, import_react.useRef)(null);
+	const elapsedTextRef = (0, import_react.useRef)(null);
+	const durationTextRef = (0, import_react.useRef)(null);
+	const liveTimeRef = (0, import_react.useRef)(initialCurrentTime);
+	const liveDurationRef = (0, import_react.useRef)(fallbackDuration > 0 ? fallbackDuration : 210);
+	const isScrubbingRef = (0, import_react.useRef)(false);
+	const scrubPreviewRef = (0, import_react.useRef)(null);
 	const [isScrubbing, setIsScrubbing] = (0, import_react.useState)(false);
 	const [isScrubHover, setIsScrubHover] = (0, import_react.useState)(false);
-	const [scrubPreviewTime, setScrubPreviewTime] = (0, import_react.useState)(null);
-	const [progressTime, setProgressTime] = (0, import_react.useState)(initialCurrentTime);
-	const [progressDuration, setProgressDuration] = (0, import_react.useState)(fallbackDuration);
+	const paintScrubberDom = (0, import_react.useCallback)((timeSec, durSec) => {
+		const safeDur = durSec > 0 ? durSec : 210;
+		const clampedTime = Math.max(0, Math.min(safeDur, timeSec));
+		const ratio = Math.max(0, Math.min(1, clampedTime / safeDur));
+		const pct = `${(ratio * 100).toFixed(3)}%`;
+		const formattedTime = formatDuration(clampedTime);
+		if (fillBarRef.current) fillBarRef.current.style.transform = `scaleX(${ratio.toFixed(5)})`;
+		if (thumbRef.current) thumbRef.current.style.left = pct;
+		if (tooltipRef.current) {
+			tooltipRef.current.style.left = pct;
+			tooltipRef.current.textContent = formattedTime;
+		}
+		if (elapsedTextRef.current) elapsedTextRef.current.textContent = formattedTime;
+		if (durationTextRef.current) durationTextRef.current.textContent = formatDuration(safeDur);
+		if (scrubberTrackRef.current) {
+			scrubberTrackRef.current.setAttribute("aria-valuemax", String(Math.round(safeDur)));
+			scrubberTrackRef.current.setAttribute("aria-valuenow", String(Math.round(clampedTime)));
+		}
+	}, []);
 	(0, import_react.useEffect)(() => {
-		setProgressDuration(fallbackDuration);
-	}, [fallbackDuration]);
+		const nextDur = fallbackDuration > 0 ? fallbackDuration : 210;
+		liveDurationRef.current = nextDur;
+		paintScrubberDom(scrubPreviewRef.current !== null ? scrubPreviewRef.current : liveTimeRef.current, nextDur);
+	}, [
+		fallbackDuration,
+		trackId,
+		paintScrubberDom
+	]);
+	(0, import_react.useEffect)(() => {
+		liveTimeRef.current = initialCurrentTime;
+		paintScrubberDom(initialCurrentTime, liveDurationRef.current);
+	}, [
+		trackId,
+		initialCurrentTime,
+		paintScrubberDom
+	]);
 	(0, import_react.useEffect)(() => {
 		return soundclubEngine.subscribeProgress(({ currentTime, duration }) => {
-			setProgressTime(currentTime);
-			if (duration > 0) setProgressDuration(duration);
+			liveTimeRef.current = currentTime;
+			if (duration > 0) liveDurationRef.current = duration;
+			if (!isScrubbingRef.current) paintScrubberDom(currentTime, liveDurationRef.current);
 		});
-	}, [trackId]);
-	const safeDuration = progressDuration > 0 ? progressDuration : fallbackDuration > 0 ? fallbackDuration : 210;
-	const displayScrubTime = scrubPreviewTime !== null ? scrubPreviewTime : Math.min(progressTime, safeDuration);
-	const scrubPercent = Math.max(0, Math.min(100, displayScrubTime / safeDuration * 100));
+	}, [trackId, paintScrubberDom]);
+	const safeDuration = liveDurationRef.current > 0 ? liveDurationRef.current : fallbackDuration > 0 ? fallbackDuration : 210;
+	const initialClamped = Math.max(0, Math.min(safeDuration, initialCurrentTime));
+	const initialRatio = Math.max(0, Math.min(1, initialClamped / safeDuration));
+	const initialPct = `${(initialRatio * 100).toFixed(3)}%`;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "space-y-1",
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -13790,65 +14058,93 @@ function FullPlayerScrubber({ trackId, fallbackDuration, initialCurrentTime = 0,
 			"aria-label": "Geser posisi lagu",
 			"aria-valuemin": 0,
 			"aria-valuemax": Math.round(safeDuration),
-			"aria-valuenow": Math.round(displayScrubTime),
+			"aria-valuenow": Math.round(initialClamped),
 			onPointerEnter: () => setIsScrubHover(true),
 			onPointerLeave: () => {
-				if (!isScrubbing) setIsScrubHover(false);
+				if (!isScrubbingRef.current) setIsScrubHover(false);
 			},
 			onPointerDown: (e) => {
 				e.currentTarget.setPointerCapture(e.pointerId);
 				const rect = e.currentTarget.getBoundingClientRect();
-				const targetSec = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))) * safeDuration;
+				const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+				const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
+				const targetSec = frac * dur;
+				isScrubbingRef.current = true;
+				scrubPreviewRef.current = targetSec;
 				setIsScrubbing(true);
-				setScrubPreviewTime(targetSec);
+				paintScrubberDom(targetSec, dur);
 			},
 			onPointerMove: (e) => {
-				if (!isScrubbing) return;
+				if (!isScrubbingRef.current) return;
 				const rect = e.currentTarget.getBoundingClientRect();
 				const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-				setScrubPreviewTime(frac * safeDuration);
+				const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
+				const targetSec = frac * dur;
+				scrubPreviewRef.current = targetSec;
+				paintScrubberDom(targetSec, dur);
 			},
 			onPointerUp: (e) => {
-				if (!isScrubbing) return;
+				if (!isScrubbingRef.current) return;
 				const rect = e.currentTarget.getBoundingClientRect();
-				const targetSec = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))) * safeDuration;
+				const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+				const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
+				const targetSec = frac * dur;
+				isScrubbingRef.current = false;
+				scrubPreviewRef.current = null;
 				setIsScrubbing(false);
-				setScrubPreviewTime(null);
+				liveTimeRef.current = targetSec;
+				paintScrubberDom(targetSec, dur);
 				onSeek(targetSec);
 			},
 			onPointerCancel: () => {
+				isScrubbingRef.current = false;
+				scrubPreviewRef.current = null;
 				setIsScrubbing(false);
-				setScrubPreviewTime(null);
+				paintScrubberDom(liveTimeRef.current, liveDurationRef.current);
 			},
 			onKeyDown: (e) => {
+				const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
 				if (e.key === "ArrowRight") {
 					e.preventDefault();
-					onSeek(Math.min(safeDuration, progressTime + 5));
+					onSeek(Math.min(dur, liveTimeRef.current + 5));
 				} else if (e.key === "ArrowLeft") {
 					e.preventDefault();
-					onSeek(Math.max(0, progressTime - 5));
+					onSeek(Math.max(0, liveTimeRef.current - 5));
 				}
 			},
 			className: "relative py-3 cursor-pointer touch-none select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg",
 			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				ref: tooltipRef,
 				"aria-hidden": "true",
-				style: { left: `${scrubPercent}%` },
-				className: `pointer-events-none absolute -top-4 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[#18181E]/95 ring-1 ring-white/15 text-[11px] font-mono tabular-nums text-[#F4F4F5] shadow-lg transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${isScrubbing || isScrubHover ? "opacity-100 translate-y-0 scale-100" : "opacity-0 translate-y-1 scale-95"}`,
-				children: formatDuration(displayScrubTime)
+				style: { left: initialPct },
+				className: `pointer-events-none absolute -top-4 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[#18181E]/95 ring-1 ring-white/15 text-[11px] font-mono tabular-nums text-[#F4F4F5] shadow-md transition-opacity duration-150 ${isScrubbing || isScrubHover ? "opacity-100 translate-y-0 scale-100" : "opacity-0 translate-y-1 scale-95"}`,
+				children: formatDuration(initialClamped)
 			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: `relative w-full rounded-full bg-white/[0.14] overflow-visible transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${isScrubbing || isScrubHover ? "h-2" : "h-1"}`,
+				className: `relative w-full rounded-full bg-white/[0.14] overflow-visible transition-[height] duration-150 ${isScrubbing || isScrubHover ? "h-2" : "h-1"}`,
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					style: { width: `${scrubPercent}%` },
-					className: "h-full rounded-full bg-[#F4F4F5] transition-[background-color] duration-150"
+					ref: fillBarRef,
+					style: {
+						transform: `scaleX(${initialRatio.toFixed(5)})`,
+						transformOrigin: "left center",
+						willChange: "transform"
+					},
+					className: "w-full h-full rounded-full bg-[#F4F4F5]"
 				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					ref: thumbRef,
 					"aria-hidden": "true",
-					style: { left: `${scrubPercent}%` },
-					className: `absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-[0_2px_10px_rgba(0,0,0,0.65)] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${isScrubbing ? "w-4 h-4 ring-4 ring-white/25" : isScrubHover ? "w-3.5 h-3.5 ring-2 ring-white/20" : "w-2.5 h-2.5 opacity-90"}`
+					style: { left: initialPct },
+					className: `absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-sm transition-[width,height,opacity] duration-150 ${isScrubbing ? "w-4 h-4 ring-4 ring-white/25" : isScrubHover ? "w-3.5 h-3.5 ring-2 ring-white/20" : "w-2.5 h-2.5 opacity-90"}`
 				})]
 			})]
 		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 			className: "flex items-center justify-between text-xs text-[#A1A1AA] font-mono tabular-nums",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: formatDuration(displayScrubTime) }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: formatDuration(safeDuration) })]
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				ref: elapsedTextRef,
+				children: formatDuration(initialClamped)
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				ref: durationTextRef,
+				children: formatDuration(safeDuration)
+			})]
 		})]
 	});
 }
@@ -13908,7 +14204,6 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 	const lineWholeSpanRefs = (0, import_react.useRef)([]);
 	const userScrollingUntilRef = (0, import_react.useRef)(0);
 	const relockTimerRef = (0, import_react.useRef)(null);
-	const scrollSpringRafRef = (0, import_react.useRef)(null);
 	const needsInstantJumpRef = (0, import_react.useRef)(true);
 	const vocalOnsetLockedRef = (0, import_react.useRef)(false);
 	const smoothedVocalRef = (0, import_react.useRef)(0);
@@ -14054,6 +14349,7 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 			}
 		};
 		const runFrame = () => {
+			if (document.visibilityState === "hidden") return;
 			const audioEl = soundclubEngine.getActiveAudioElement();
 			const clock = soundclubEngine.getLiveLyricsClock();
 			const hardwareLatency = soundclubEngine.getHardwareOutputLatency();
@@ -14061,7 +14357,7 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 			const frameDtSec = Math.max(.001, Math.min(.08, (now - lastFramePerfAt) / 1e3));
 			lastFramePerfAt = now;
 			const frozen = !clock.isPlaying || clock.isBuffering;
-			const directRawTime = audioEl && Number.isFinite(audioEl.currentTime) ? Math.max(0, audioEl.currentTime - hardwareLatency) : clock.time;
+			const directRawTime = audioEl && Number.isFinite(audioEl.currentTime) ? Math.max(0, audioEl.currentTime - hardwareLatency) : Math.max(0, clock.time);
 			const jumpDelta = lastDirectRawTime >= 0 ? Math.abs(directRawTime - lastDirectRawTime) : 1;
 			if (frozen || anchorRawTime < 0 || jumpDelta > .16) {
 				anchorRawTime = directRawTime;
@@ -14188,16 +14484,27 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 		syncWordSweepRef.current = runFrame;
 		const tick = () => {
 			runFrame();
-			rafId = requestAnimationFrame(tick);
+			if (document.visibilityState !== "hidden") rafId = requestAnimationFrame(tick);
+			else rafId = 0;
+		};
+		const handleVis = () => {
+			if (document.visibilityState === "visible" && !rafId) rafId = requestAnimationFrame(tick);
+			else if (document.visibilityState === "hidden" && rafId) {
+				cancelAnimationFrame(rafId);
+				rafId = 0;
+			}
 		};
 		const unsubProgress = soundclubEngine.subscribeProgress(() => {
 			runFrame();
 		});
-		rafId = requestAnimationFrame(tick);
+		document.addEventListener("visibilitychange", handleVis);
+		if (document.visibilityState !== "hidden") rafId = requestAnimationFrame(tick);
+		else runFrame();
 		return () => {
 			syncWordSweepRef.current = null;
+			document.removeEventListener("visibilitychange", handleVis);
 			unsubProgress();
-			cancelAnimationFrame(rafId);
+			if (rafId) cancelAnimationFrame(rafId);
 		};
 	}, [
 		lyricsOpen,
@@ -14218,62 +14525,37 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 		lyricsOpen,
 		lyricsData
 	]);
-	const stopScrollSpring = (0, import_react.useCallback)(() => {
-		if (scrollSpringRafRef.current !== null) {
-			cancelAnimationFrame(scrollSpringRafRef.current);
-			scrollSpringRafRef.current = null;
-		}
-	}, []);
 	const scrollToActiveLyric = (0, import_react.useCallback)((behavior) => {
 		if (!lyricsOpen) return;
 		const container = lyricsScrollRef.current;
 		const targetEl = activeLyricIndex >= 0 ? lyricLineRefs.current[activeLyricIndex] : null;
 		if (!container || !targetEl) return;
-		const cRect = container.getBoundingClientRect();
-		const eRect = targetEl.getBoundingClientRect();
-		if (cRect.height === 0) return;
-		const targetTop = Math.max(0, container.scrollTop + (eRect.top - cRect.top) - container.clientHeight / 2 + eRect.height / 2);
-		stopScrollSpring();
 		if (behavior === "auto") {
-			container.scrollTop = targetTop;
+			const cRect = container.getBoundingClientRect();
+			const eRect = targetEl.getBoundingClientRect();
+			if (cRect.height === 0) return;
+			container.scrollTop = Math.max(0, container.scrollTop + (eRect.top - cRect.top) - container.clientHeight / 2 + eRect.height / 2);
 			return;
 		}
-		const stepSpring = () => {
-			if (Date.now() < userScrollingUntilRef.current) {
-				scrollSpringRafRef.current = null;
-				return;
-			}
-			const cur = container.scrollTop;
-			const diff = targetTop - cur;
-			if (Math.abs(diff) < .8) {
-				container.scrollTop = targetTop;
-				scrollSpringRafRef.current = null;
-				return;
-			}
-			container.scrollTop = cur + diff * .14;
-			scrollSpringRafRef.current = requestAnimationFrame(stepSpring);
-		};
-		scrollSpringRafRef.current = requestAnimationFrame(stepSpring);
-	}, [
-		activeLyricIndex,
-		lyricsOpen,
-		stopScrollSpring
-	]);
+		if (Date.now() < userScrollingUntilRef.current) return;
+		targetEl.scrollIntoView({
+			behavior: "smooth",
+			block: "center"
+		});
+	}, [activeLyricIndex, lyricsOpen]);
 	const registerUserLyricScroll = (0, import_react.useCallback)(() => {
 		userScrollingUntilRef.current = Date.now() + 3e3;
-		stopScrollSpring();
 		if (relockTimerRef.current !== null) window.clearTimeout(relockTimerRef.current);
 		relockTimerRef.current = window.setTimeout(() => {
 			relockTimerRef.current = null;
-			if (Date.now() >= userScrollingUntilRef.current) scrollToActiveLyric("spring");
+			if (Date.now() >= userScrollingUntilRef.current) scrollToActiveLyric("smooth");
 		}, 3050);
-	}, [scrollToActiveLyric, stopScrollSpring]);
+	}, [scrollToActiveLyric]);
 	(0, import_react.useEffect)(() => {
 		return () => {
-			stopScrollSpring();
 			if (relockTimerRef.current !== null) window.clearTimeout(relockTimerRef.current);
 		};
-	}, [stopScrollSpring]);
+	}, []);
 	(0, import_react.useLayoutEffect)(() => {
 		if (!lyricsOpen || lyricsLoading) return;
 		if (activeLyricIndex < 0) return;
@@ -14298,7 +14580,7 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 		if (activeLyricIndex < 0) return;
 		if (needsInstantJumpRef.current) return;
 		if (Date.now() < userScrollingUntilRef.current) return;
-		scrollToActiveLyric("spring");
+		scrollToActiveLyric("smooth");
 	}, [
 		activeLyricIndex,
 		lyricsOpen,
@@ -14415,13 +14697,14 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "shrink-0 relative w-full h-[356px] sm:h-[398px] flex items-center justify-center",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						"data-lyrics-panel": lyricsOpen ? "open" : "closed",
 						"aria-hidden": !lyricsOpen,
 						style: {
 							opacity: lyricsOpen ? 1 : 0,
 							visibility: lyricsOpen ? "visible" : "hidden",
 							pointerEvents: lyricsOpen ? "auto" : "none"
 						},
-						className: "absolute inset-0 w-full h-full rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-[0_24px_60px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden transition-[opacity,visibility] duration-200 ease-out",
+						className: "absolute inset-0 w-full h-full rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-xl flex flex-col overflow-hidden transition-[opacity,visibility] duration-200 ease-out",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-center justify-between gap-3 px-4 sm:px-5 py-2.5 border-b border-white/10 shrink-0",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
@@ -14497,7 +14780,7 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 										const inactiveSizeCls = lyricsTextSize === "small" ? "text-sm sm:text-base" : lyricsTextSize === "large" ? "text-lg sm:text-xl" : "text-base sm:text-lg";
 										const trSizeCls = lyricsTextSize === "small" ? "text-xs" : lyricsTextSize === "large" ? "text-[15px]" : "text-sm";
 										const distance = activeLyricIndex >= 0 ? Math.abs(idx - activeLyricIndex) : 99;
-										const dofCls = isSingingLine ? `${activeSizeCls} font-bold text-white scale-[1.03] opacity-100 blur-0 leading-snug` : isLineActive && isLyricGap ? `${inactiveSizeCls} font-semibold text-white/45 scale-[0.98] blur-0 leading-snug` : distance === 1 ? `${inactiveSizeCls} font-medium text-white/42 scale-[0.985] blur-0 hover:text-white/85` : distance === 2 ? `${inactiveSizeCls} font-medium text-white/22 scale-[0.97] blur-[0.35px] hover:text-white/85 hover:blur-0` : `${inactiveSizeCls} font-medium text-white/10 scale-[0.96] blur-[0.6px] hover:text-white/85 hover:blur-0`;
+										const dofCls = isSingingLine ? `${activeSizeCls} font-bold text-white scale-[1.03] opacity-100 leading-snug` : isLineActive && isLyricGap ? `${inactiveSizeCls} font-semibold text-white/45 scale-[0.98] leading-snug` : distance === 1 ? `${inactiveSizeCls} font-medium text-white/42 scale-[0.985] hover:text-white/85` : distance === 2 ? `${inactiveSizeCls} font-medium text-white/24 scale-[0.97] hover:text-white/85` : `${inactiveSizeCls} font-medium text-white/14 scale-[0.96] hover:text-white/85`;
 										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 											ref: (el) => {
 												lyricLineRefs.current[idx] = el;
@@ -14637,7 +14920,7 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 							className: "relative w-full max-w-[244px] sm:max-w-[288px] aspect-square rounded-3xl overflow-hidden ring-1 ring-white/20 transition-transform duration-200 cursor-pointer perspective-1000",
 							style: {
 								transform: `perspective(800px) rotateX(${tiltStyle.rotateX}deg) rotateY(${tiltStyle.rotateY}deg) scale(${coverScale})`,
-								boxShadow: `0 30px 80px -12px ${glowColor}80, 0 14px 40px rgba(0, 0, 0, 0.85)`
+								boxShadow: `0 18px 40px -12px ${glowColor}55`
 							},
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(AnimatePresence, {
 								mode: "popLayout",
@@ -14697,6 +14980,7 @@ var FullPlayer = (0, import_react.memo)(function FullPlayer({ track, transitionD
 							trackId: track.id,
 							isPlaying,
 							isLoading,
+							paused: lyricsOpen || !isPlaying && !isLoading,
 							effect,
 							glowColor,
 							onBassBeat: setCoverScale
@@ -14906,15 +15190,15 @@ function StudioSplashScreen({ onComplete }) {
 	(0, import_react.useEffect)(() => {
 		markStudioSplashSeenThisSession();
 		if (prefersReducedMotion) {
-			const exitTimer = window.setTimeout(() => setIsExiting(true), 160);
-			const doneTimer = window.setTimeout(() => onComplete(), 300);
+			const exitTimer = window.setTimeout(() => setIsExiting(true), 120);
+			const doneTimer = window.setTimeout(() => onComplete(), 240);
 			return () => {
 				window.clearTimeout(exitTimer);
 				window.clearTimeout(doneTimer);
 			};
 		}
-		const exitTimer = window.setTimeout(() => setIsExiting(true), 240);
-		const doneTimer = window.setTimeout(() => onComplete(), 420);
+		const exitTimer = window.setTimeout(() => setIsExiting(true), 190);
+		const doneTimer = window.setTimeout(() => onComplete(), 350);
 		return () => {
 			window.clearTimeout(exitTimer);
 			window.clearTimeout(doneTimer);
@@ -15015,7 +15299,7 @@ function StudioSplashScreen({ onComplete }) {
 						damping: 22,
 						mass: .9
 					},
-					className: "relative z-10 w-24 h-24 rounded-[26px] overflow-hidden border border-white/[0.08] bg-[#0A0A0C] shadow-[0_18px_48px_rgba(0,0,0,0.72)] will-change-transform",
+					className: "relative z-10 w-24 h-24 rounded-[26px] overflow-hidden border border-white/[0.08] bg-[#0A0A0C] shadow-md will-change-transform",
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
 						src: "/logo.png",
 						alt: "Soundway",
@@ -15364,10 +15648,10 @@ var __vitePreload = function preload(baseModule, deps, importerUrl) {
 	});
 };
 // src/App.tsx
-var EffectsModal = (0, import_react.lazy)(() => __vitePreload(() => import("./EffectsModal-OzLy9MIB.js").then((m) => ({ default: m.EffectsModal })), __vite__mapDeps([0,1,2])));
-var AddToPlaylistModal = (0, import_react.lazy)(() => __vitePreload(() => import("./AddToPlaylistModal-DaZ7fK0w.js").then((m) => ({ default: m.AddToPlaylistModal })), __vite__mapDeps([3,2,1,4])));
-var PlayerSettingsSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./PlayerSettingsSheet-DfRMzGdL.js").then((m) => ({ default: m.PlayerSettingsSheet })), __vite__mapDeps([5,2,1])));
-var ReleaseUpdateSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./ReleaseUpdateSheet-2-78A8HZ.js").then((m) => ({ default: m.ReleaseUpdateSheet })), __vite__mapDeps([6,2,1,4])));
+var EffectsModal = (0, import_react.lazy)(() => __vitePreload(() => import("./EffectsModal-nnxxRcR0.js").then((m) => ({ default: m.EffectsModal })), __vite__mapDeps([0,1,2])));
+var AddToPlaylistModal = (0, import_react.lazy)(() => __vitePreload(() => import("./AddToPlaylistModal-8KIkZSTw.js").then((m) => ({ default: m.AddToPlaylistModal })), __vite__mapDeps([3,2,1,4])));
+var PlayerSettingsSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./PlayerSettingsSheet-g7zqbP-1.js").then((m) => ({ default: m.PlayerSettingsSheet })), __vite__mapDeps([5,2,1])));
+var ReleaseUpdateSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./ReleaseUpdateSheet-AkJhopeZ.js").then((m) => ({ default: m.ReleaseUpdateSheet })), __vite__mapDeps([6,2,1,4])));
 var STORAGE_PLAYLISTS_KEY = "soundway_playlists_v1";
 var STORAGE_HISTORY_KEY = "soundway_search_history_v1";
 var STORAGE_LIKED_KEY = "soundway_liked_v1";
@@ -15874,26 +16158,42 @@ function App() {
 		if (activeTrackLyrics.length === 0) syncNativeLyricLine("");
 	}, [activeTrackLyrics, activeMatchedLyricDuration]);
 	const pipWindowRef = (0, import_react.useRef)(null);
+	const isNativeAndroid = (0, import_react.useMemo)(() => isNativeAndroidPlatform(), []);
 	const [nativeIslandCap, setNativeIslandCap] = (0, import_react.useState)(null);
-	(0, import_react.useEffect)(() => {
+	const [overlayPermissionGranted, setOverlayPermissionGranted] = (0, import_react.useState)(false);
+	const refreshOverlayCapability = (0, import_react.useCallback)(() => {
+		if (!isNativeAndroid) return;
 		getNativeIslandCapability().then((cap) => {
-			if (cap) setNativeIslandCap(cap);
+			if (cap) {
+				setNativeIslandCap(cap);
+				setOverlayPermissionGranted(Boolean(cap.canDrawOverlay));
+			}
 		});
-	}, []);
+		canDrawOverlayPermission().then((granted) => {
+			setOverlayPermissionGranted(granted);
+		});
+	}, [isNativeAndroid]);
+	(0, import_react.useEffect)(() => {
+		refreshOverlayCapability();
+		const handleVis = () => {
+			if (document.visibilityState === "visible") refreshOverlayCapability();
+		};
+		document.addEventListener("visibilitychange", handleVis);
+		return () => document.removeEventListener("visibilitychange", handleVis);
+	}, [refreshOverlayCapability]);
 	const baseCapsuleCapability = (0, import_react.useMemo)(() => detectSystemCapsuleCapability(), []);
 	const capsuleCapability = (0, import_react.useMemo)(() => {
 		if (!nativeIslandCap) return baseCapsuleCapability;
-		if (nativeIslandCap.hasNativeIsland) return {
+		return {
 			...baseCapsuleCapability,
-			hasNativeSystemCapsule: true,
-			detectedLabel: "Kapsul Sistem Terdeteksi (Mode Notifikasi & MediaStyle)"
+			hasNativeSystemCapsule: false
 		};
-		return baseCapsuleCapability;
 	}, [baseCapsuleCapability, nativeIslandCap]);
 	(0, import_react.useMemo)(() => isDocumentPipSupported(), []);
 	const effectiveCapsule = (0, import_react.useMemo)(() => resolveEffectiveCapsuleMode(capsuleDisplayMode, capsuleCapability), [capsuleDisplayMode, capsuleCapability]);
 	(0, import_react.useEffect)(() => {
 		persistCapsuleMode(capsuleDisplayMode);
+		syncNativeCapsuleMode(capsuleDisplayMode);
 	}, [capsuleDisplayMode]);
 	(0, import_react.useEffect)(() => {
 		persistCapsuleCorner(capsuleCorner);
@@ -16127,8 +16427,9 @@ function App() {
 			}
 			const lines = activeTrackLyricsRef.current;
 			let activeLyricLine = "";
-			if (lines.length > 0 && engineIsPlayingRef.current) {
-				const timeline = evaluateLyricsTimeline(lines, Math.max(0, currentTime), effectiveDur);
+			if (lines.length > 0) {
+				const durOffset = computeDurationDeltaOffset(effectiveDur > 20 ? effectiveDur : void 0, activeMatchedLyricDurationRef.current);
+				const timeline = evaluateLyricsTimeline(lines, Math.max(0, currentTime - durOffset), effectiveDur);
 				if (timeline.mode === "line" && timeline.activeIndex >= 0) activeLyricLine = lines[timeline.activeIndex]?.text?.trim() || "";
 				syncNativeLyricLine(activeLyricLine);
 			}
@@ -16149,7 +16450,7 @@ function App() {
 						positionSec: currentTime,
 						durationSec: effectiveDur,
 						playbackSpeed: clock.playbackRate,
-						...activeLyricLine ? { lyricLine: activeLyricLine } : {},
+						lyricLine: activeLyricLine,
 						nextTrack,
 						nextStreamUrl: nextCached?.streamUrl || ""
 					});
@@ -17179,6 +17480,9 @@ function App() {
 							capsuleCapability,
 							capsuleDismissedTemp: effectiveCapsule.showFloatingCapsule && capsuleDismissedTemp,
 							onRestoreCapsule: () => setCapsuleDismissedTemp(false),
+							isNativeAndroid,
+							overlayPermissionGranted,
+							onRequestOverlayPermission: () => void requestOverlayPermission(),
 							sleepTimer: sleepTimerState ? {
 								preset: sleepTimerState.preset,
 								totalMs: sleepTimerState.totalMs,

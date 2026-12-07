@@ -179,7 +179,7 @@ export const SearchView = memo(function SearchView({
                 <div
                   key={track.id}
                   style={{ '--stagger-delay': `${Math.min(idx, 12) * 35}ms` } as CSSProperties}
-                  className={`flex items-center gap-1.5 px-3 py-2.5 animate-stagger-in active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  className={`flex items-center gap-1.5 px-3 py-2.5 animate-stagger-in perf-track-card active:scale-[0.98] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     isCurrent ? 'bg-white/[0.08]' : 'hover:bg-white/[0.04]'
                   }`}
                 >
@@ -329,11 +329,11 @@ export const SearchView = memo(function SearchView({
                   key={genre.id}
                   type="button"
                   onClick={() => handleGenreClick(genre)}
-                  className={`group relative overflow-hidden rounded-2xl p-4 text-left border border-white/10 bg-gradient-to-br ${genre.gradient} min-h-[104px] flex flex-col justify-between hover:border-white/25 active:scale-[0.97] transition-all shadow-[0_8px_24px_rgba(0,0,0,0.35)]`}
+                  className={`group relative overflow-hidden rounded-2xl p-4 text-left border border-white/10 bg-gradient-to-br ${genre.gradient} min-h-[104px] flex flex-col justify-between hover:border-white/25 active:scale-[0.97] transition-all shadow-md perf-dial-card`}
                 >
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute -right-4 -bottom-4 w-20 h-20 rounded-full bg-white/[0.06] blur-xl group-hover:bg-white/[0.12] transition-colors"
+                    className="pointer-events-none absolute -right-4 -bottom-4 w-20 h-20 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] transition-colors"
                   />
                   <div className="relative z-10 space-y-1">
                     <p className="text-sm sm:text-base font-bold text-[#F4F4F5] leading-snug">
@@ -365,7 +365,7 @@ export const SearchView = memo(function SearchView({
                     <div
                       key={track.id}
                       style={{ '--stagger-delay': `${idx * 35}ms` } as CSSProperties}
-                      className={`flex items-center gap-3 p-2.5 rounded-2xl animate-stagger-in active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                      className={`flex items-center gap-3 p-2.5 rounded-2xl animate-stagger-in perf-track-card active:scale-[0.96] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                         isCurrent
                           ? 'bg-[#1A1A22] ring-1 ring-white/25 shadow-lg'
                           : 'surface-obsidian surface-obsidian-hover ring-1 ring-white/[0.05]'

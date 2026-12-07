@@ -148,6 +148,7 @@ function SmoothLiquidAuroraWave({
   trackId,
   isPlaying,
   isLoading,
+  paused = false,
   effect,
   glowColor,
   onBassBeat,
@@ -155,6 +156,7 @@ function SmoothLiquidAuroraWave({
   trackId: string;
   isPlaying: boolean;
   isLoading: boolean;
+  paused?: boolean;
   effect: SoundEffectMode;
   glowColor: string;
   onBassBeat?: (intensity: number) => void;
@@ -554,12 +556,38 @@ function SmoothLiquidAuroraWave({
       ctx.restore();
       ctx.restore();
 
+      if (!paused && document.visibilityState !== 'hidden') {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
+      }
+    };
+
+    const startOrRenderOnce = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (document.visibilityState === 'hidden') return;
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, isLoading, effect, glowColor]);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !paused && !rafId) {
+        rafId = requestAnimationFrame(tick);
+      } else if (document.visibilityState === 'hidden' && rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    startOrRenderOnce();
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying, isLoading, paused, effect, glowColor]);
 
   return (
     <div className="w-full flex flex-col items-center justify-center py-0.5 select-none">
@@ -613,28 +641,82 @@ function FullPlayerScrubber({
   onSeek: (seconds: number) => void;
 }) {
   const scrubberTrackRef = useRef<HTMLDivElement | null>(null);
+  const fillBarRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLSpanElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const elapsedTextRef = useRef<HTMLSpanElement | null>(null);
+  const durationTextRef = useRef<HTMLSpanElement | null>(null);
+
+  const liveTimeRef = useRef(initialCurrentTime);
+  const liveDurationRef = useRef(fallbackDuration > 0 ? fallbackDuration : 210);
+  const isScrubbingRef = useRef(false);
+  const scrubPreviewRef = useRef<number | null>(null);
+
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [isScrubHover, setIsScrubHover] = useState(false);
-  const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
-  const [progressTime, setProgressTime] = useState(initialCurrentTime);
-  const [progressDuration, setProgressDuration] = useState(fallbackDuration);
+
+  const paintScrubberDom = useCallback((timeSec: number, durSec: number) => {
+    const safeDur = durSec > 0 ? durSec : 210;
+    const clampedTime = Math.max(0, Math.min(safeDur, timeSec));
+    const ratio = Math.max(0, Math.min(1, clampedTime / safeDur));
+    const pct = `${(ratio * 100).toFixed(3)}%`;
+    const formattedTime = formatDuration(clampedTime);
+
+    if (fillBarRef.current) {
+      fillBarRef.current.style.transform = `scaleX(${ratio.toFixed(5)})`;
+    }
+    if (thumbRef.current) {
+      thumbRef.current.style.left = pct;
+    }
+    if (tooltipRef.current) {
+      tooltipRef.current.style.left = pct;
+      tooltipRef.current.textContent = formattedTime;
+    }
+    if (elapsedTextRef.current) {
+      elapsedTextRef.current.textContent = formattedTime;
+    }
+    if (durationTextRef.current) {
+      durationTextRef.current.textContent = formatDuration(safeDur);
+    }
+    if (scrubberTrackRef.current) {
+      scrubberTrackRef.current.setAttribute('aria-valuemax', String(Math.round(safeDur)));
+      scrubberTrackRef.current.setAttribute('aria-valuenow', String(Math.round(clampedTime)));
+    }
+  }, []);
 
   useEffect(() => {
-    setProgressDuration(fallbackDuration);
-  }, [fallbackDuration]);
+    const nextDur = fallbackDuration > 0 ? fallbackDuration : 210;
+    liveDurationRef.current = nextDur;
+    paintScrubberDom(
+      scrubPreviewRef.current !== null ? scrubPreviewRef.current : liveTimeRef.current,
+      nextDur
+    );
+  }, [fallbackDuration, trackId, paintScrubberDom]);
+
+  useEffect(() => {
+    liveTimeRef.current = initialCurrentTime;
+    paintScrubberDom(initialCurrentTime, liveDurationRef.current);
+  }, [trackId, initialCurrentTime, paintScrubberDom]);
 
   useEffect(() => {
     return soundclubEngine.subscribeProgress(({ currentTime, duration }) => {
-      setProgressTime(currentTime);
-      if (duration > 0) setProgressDuration(duration);
+      liveTimeRef.current = currentTime;
+      if (duration > 0) liveDurationRef.current = duration;
+      if (!isScrubbingRef.current) {
+        paintScrubberDom(currentTime, liveDurationRef.current);
+      }
     });
-  }, [trackId]);
+  }, [trackId, paintScrubberDom]);
 
   const safeDuration =
-    progressDuration > 0 ? progressDuration : fallbackDuration > 0 ? fallbackDuration : 210;
-  const displayScrubTime =
-    scrubPreviewTime !== null ? scrubPreviewTime : Math.min(progressTime, safeDuration);
-  const scrubPercent = Math.max(0, Math.min(100, (displayScrubTime / safeDuration) * 100));
+    liveDurationRef.current > 0
+      ? liveDurationRef.current
+      : fallbackDuration > 0
+      ? fallbackDuration
+      : 210;
+  const initialClamped = Math.max(0, Math.min(safeDuration, initialCurrentTime));
+  const initialRatio = Math.max(0, Math.min(1, initialClamped / safeDuration));
+  const initialPct = `${(initialRatio * 100).toFixed(3)}%`;
 
   return (
     <div className="space-y-1">
@@ -645,74 +727,94 @@ function FullPlayerScrubber({
         aria-label="Geser posisi lagu"
         aria-valuemin={0}
         aria-valuemax={Math.round(safeDuration)}
-        aria-valuenow={Math.round(displayScrubTime)}
+        aria-valuenow={Math.round(initialClamped)}
         onPointerEnter={() => setIsScrubHover(true)}
         onPointerLeave={() => {
-          if (!isScrubbing) setIsScrubHover(false);
+          if (!isScrubbingRef.current) setIsScrubHover(false);
         }}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
           const rect = e.currentTarget.getBoundingClientRect();
           const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-          const targetSec = frac * safeDuration;
+          const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
+          const targetSec = frac * dur;
+          isScrubbingRef.current = true;
+          scrubPreviewRef.current = targetSec;
           setIsScrubbing(true);
-          setScrubPreviewTime(targetSec);
+          paintScrubberDom(targetSec, dur);
         }}
         onPointerMove={(e) => {
-          if (!isScrubbing) return;
+          if (!isScrubbingRef.current) return;
           const rect = e.currentTarget.getBoundingClientRect();
           const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-          setScrubPreviewTime(frac * safeDuration);
+          const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
+          const targetSec = frac * dur;
+          scrubPreviewRef.current = targetSec;
+          paintScrubberDom(targetSec, dur);
         }}
         onPointerUp={(e) => {
-          if (!isScrubbing) return;
+          if (!isScrubbingRef.current) return;
           const rect = e.currentTarget.getBoundingClientRect();
           const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-          const targetSec = frac * safeDuration;
+          const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
+          const targetSec = frac * dur;
+          isScrubbingRef.current = false;
+          scrubPreviewRef.current = null;
           setIsScrubbing(false);
-          setScrubPreviewTime(null);
+          liveTimeRef.current = targetSec;
+          paintScrubberDom(targetSec, dur);
           onSeek(targetSec);
         }}
         onPointerCancel={() => {
+          isScrubbingRef.current = false;
+          scrubPreviewRef.current = null;
           setIsScrubbing(false);
-          setScrubPreviewTime(null);
+          paintScrubberDom(liveTimeRef.current, liveDurationRef.current);
         }}
         onKeyDown={(e) => {
+          const dur = liveDurationRef.current > 0 ? liveDurationRef.current : safeDuration;
           if (e.key === 'ArrowRight') {
             e.preventDefault();
-            onSeek(Math.min(safeDuration, progressTime + 5));
+            onSeek(Math.min(dur, liveTimeRef.current + 5));
           } else if (e.key === 'ArrowLeft') {
             e.preventDefault();
-            onSeek(Math.max(0, progressTime - 5));
+            onSeek(Math.max(0, liveTimeRef.current - 5));
           }
         }}
         className="relative py-3 cursor-pointer touch-none select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
       >
         <div
+          ref={tooltipRef}
           aria-hidden="true"
-          style={{ left: `${scrubPercent}%` }}
-          className={`pointer-events-none absolute -top-4 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[#18181E]/95 ring-1 ring-white/15 text-[11px] font-mono tabular-nums text-[#F4F4F5] shadow-lg transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          style={{ left: initialPct }}
+          className={`pointer-events-none absolute -top-4 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[#18181E]/95 ring-1 ring-white/15 text-[11px] font-mono tabular-nums text-[#F4F4F5] shadow-md transition-opacity duration-150 ${
             isScrubbing || isScrubHover
               ? 'opacity-100 translate-y-0 scale-100'
               : 'opacity-0 translate-y-1 scale-95'
           }`}
         >
-          {formatDuration(displayScrubTime)}
+          {formatDuration(initialClamped)}
         </div>
 
         <div
-          className={`relative w-full rounded-full bg-white/[0.14] overflow-visible transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          className={`relative w-full rounded-full bg-white/[0.14] overflow-visible transition-[height] duration-150 ${
             isScrubbing || isScrubHover ? 'h-2' : 'h-1'
           }`}
         >
           <div
-            style={{ width: `${scrubPercent}%` }}
-            className="h-full rounded-full bg-[#F4F4F5] transition-[background-color] duration-150"
+            ref={fillBarRef}
+            style={{
+              transform: `scaleX(${initialRatio.toFixed(5)})`,
+              transformOrigin: 'left center',
+              willChange: 'transform',
+            }}
+            className="w-full h-full rounded-full bg-[#F4F4F5]"
           />
           <span
+            ref={thumbRef}
             aria-hidden="true"
-            style={{ left: `${scrubPercent}%` }}
-            className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-[0_2px_10px_rgba(0,0,0,0.65)] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            style={{ left: initialPct }}
+            className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-sm transition-[width,height,opacity] duration-150 ${
               isScrubbing
                 ? 'w-4 h-4 ring-4 ring-white/25'
                 : isScrubHover
@@ -723,8 +825,8 @@ function FullPlayerScrubber({
         </div>
       </div>
       <div className="flex items-center justify-between text-xs text-[#A1A1AA] font-mono tabular-nums">
-        <span>{formatDuration(displayScrubTime)}</span>
-        <span>{formatDuration(safeDuration)}</span>
+        <span ref={elapsedTextRef}>{formatDuration(initialClamped)}</span>
+        <span ref={durationTextRef}>{formatDuration(safeDuration)}</span>
       </div>
     </div>
   );
@@ -839,7 +941,6 @@ export const FullPlayer = memo(function FullPlayer({
   const lineWholeSpanRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const userScrollingUntilRef = useRef(0);
   const relockTimerRef = useRef<number | null>(null);
-  const scrollSpringRafRef = useRef<number | null>(null);
   const needsInstantJumpRef = useRef(true);
   const vocalOnsetLockedRef = useRef(false);
   const smoothedVocalRef = useRef(0);
@@ -1019,6 +1120,7 @@ export const FullPlayer = memo(function FullPlayer({
     };
 
     const runFrame = () => {
+      if (document.visibilityState === 'hidden') return;
       const audioEl = soundclubEngine.getActiveAudioElement();
       const clock = soundclubEngine.getLiveLyricsClock();
       const hardwareLatency = soundclubEngine.getHardwareOutputLatency();
@@ -1031,7 +1133,7 @@ export const FullPlayer = memo(function FullPlayer({
       const directRawTime =
         audioEl && Number.isFinite(audioEl.currentTime)
           ? Math.max(0, audioEl.currentTime - hardwareLatency)
-          : clock.time;
+          : Math.max(0, clock.time);
 
       const jumpDelta =
         lastDirectRawTime >= 0 ? Math.abs(directRawTime - lastDirectRawTime) : 1;
@@ -1239,18 +1341,37 @@ export const FullPlayer = memo(function FullPlayer({
 
     const tick = () => {
       runFrame();
-      rafId = requestAnimationFrame(tick);
+      if (document.visibilityState !== 'hidden') {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
+      }
+    };
+
+    const handleVis = () => {
+      if (document.visibilityState === 'visible' && !rafId) {
+        rafId = requestAnimationFrame(tick);
+      } else if (document.visibilityState === 'hidden' && rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
     };
 
     const unsubProgress = soundclubEngine.subscribeProgress(() => {
       runFrame();
     });
 
-    rafId = requestAnimationFrame(tick);
+    document.addEventListener('visibilitychange', handleVis);
+    if (document.visibilityState !== 'hidden') {
+      rafId = requestAnimationFrame(tick);
+    } else {
+      runFrame();
+    }
     return () => {
       syncWordSweepRef.current = null;
+      document.removeEventListener('visibilitychange', handleVis);
       unsubProgress();
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
     };
   }, [
     lyricsOpen,
@@ -1269,79 +1390,51 @@ export const FullPlayer = memo(function FullPlayer({
     syncWordSweepRef.current?.();
   }, [activeLyricIndex, isLyricGap, lyricsOpen, lyricsData]);
 
-  const stopScrollSpring = useCallback(() => {
-    if (scrollSpringRafRef.current !== null) {
-      cancelAnimationFrame(scrollSpringRafRef.current);
-      scrollSpringRafRef.current = null;
-    }
-  }, []);
-
   const scrollToActiveLyric = useCallback(
-    (behavior: 'auto' | 'spring') => {
+    (behavior: 'auto' | 'smooth') => {
       if (!lyricsOpen) return;
       const container = lyricsScrollRef.current;
       const targetEl = activeLyricIndex >= 0 ? lyricLineRefs.current[activeLyricIndex] : null;
       if (!container || !targetEl) return;
 
-      const cRect = container.getBoundingClientRect();
-      const eRect = targetEl.getBoundingClientRect();
-      if (cRect.height === 0) return;
-
-      const targetTop = Math.max(
-        0,
-        container.scrollTop + (eRect.top - cRect.top) - container.clientHeight / 2 + eRect.height / 2
-      );
-
-      stopScrollSpring();
-
       if (behavior === 'auto') {
+        const cRect = container.getBoundingClientRect();
+        const eRect = targetEl.getBoundingClientRect();
+        if (cRect.height === 0) return;
+        const targetTop = Math.max(
+          0,
+          container.scrollTop + (eRect.top - cRect.top) - container.clientHeight / 2 + eRect.height / 2
+        );
         container.scrollTop = targetTop;
         return;
       }
 
-      const stepSpring = () => {
-        if (Date.now() < userScrollingUntilRef.current) {
-          scrollSpringRafRef.current = null;
-          return;
-        }
-        const cur = container.scrollTop;
-        const diff = targetTop - cur;
-        if (Math.abs(diff) < 0.8) {
-          container.scrollTop = targetTop;
-          scrollSpringRafRef.current = null;
-          return;
-        }
-        container.scrollTop = cur + diff * 0.14;
-        scrollSpringRafRef.current = requestAnimationFrame(stepSpring);
-      };
-
-      scrollSpringRafRef.current = requestAnimationFrame(stepSpring);
+      if (Date.now() < userScrollingUntilRef.current) return;
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     },
-    [activeLyricIndex, lyricsOpen, stopScrollSpring]
+    [activeLyricIndex, lyricsOpen]
   );
 
   const registerUserLyricScroll = useCallback(() => {
     userScrollingUntilRef.current = Date.now() + 3000;
-    stopScrollSpring();
     if (relockTimerRef.current !== null) {
       window.clearTimeout(relockTimerRef.current);
     }
     relockTimerRef.current = window.setTimeout(() => {
       relockTimerRef.current = null;
       if (Date.now() >= userScrollingUntilRef.current) {
-        scrollToActiveLyric('spring');
+        scrollToActiveLyric('smooth');
       }
     }, 3050);
-  }, [scrollToActiveLyric, stopScrollSpring]);
+  }, [scrollToActiveLyric]);
 
   useEffect(() => {
     return () => {
-      stopScrollSpring();
       if (relockTimerRef.current !== null) {
         window.clearTimeout(relockTimerRef.current);
       }
     };
-  }, [stopScrollSpring]);
+  }, []);
 
   // Instant jump right after mount / reopen / lyrics loaded
   useLayoutEffect(() => {
@@ -1358,13 +1451,13 @@ export const FullPlayer = memo(function FullPlayer({
     return () => cancelAnimationFrame(raf1);
   }, [lyricsOpen, lyricsLoading, lyricsData, activeLyricIndex, scrollToActiveLyric]);
 
-  // Spring-interpolated auto-scroll on lyric line progression
+  // Smooth native auto-scroll on lyric line progression
   useEffect(() => {
     if (!lyricsOpen || lyricsLoading) return;
     if (activeLyricIndex < 0) return;
     if (needsInstantJumpRef.current) return;
     if (Date.now() < userScrollingUntilRef.current) return;
-    scrollToActiveLyric('spring');
+    scrollToActiveLyric('smooth');
   }, [activeLyricIndex, lyricsOpen, lyricsLoading, translationData, scrollToActiveLyric]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1476,13 +1569,14 @@ export const FullPlayer = memo(function FullPlayer({
         {/* Cover Art + Aurora Wave & Lyrics Panel rendered simultaneously (opacity + visibility 200ms, zero black flash) */}
         <div className="shrink-0 relative w-full h-[356px] sm:h-[398px] flex items-center justify-center">
           <div
+            data-lyrics-panel={lyricsOpen ? 'open' : 'closed'}
             aria-hidden={!lyricsOpen}
             style={{
               opacity: lyricsOpen ? 1 : 0,
               visibility: lyricsOpen ? 'visible' : 'hidden',
               pointerEvents: lyricsOpen ? 'auto' : 'none',
             }}
-            className="absolute inset-0 w-full h-full rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-[0_24px_60px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden transition-[opacity,visibility] duration-200 ease-out"
+            className="absolute inset-0 w-full h-full rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-xl flex flex-col overflow-hidden transition-[opacity,visibility] duration-200 ease-out"
           >
                 <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-2.5 border-b border-white/10 shrink-0">
                   <span className="text-xs font-semibold tracking-wide text-white/95 truncate">
@@ -1577,14 +1671,14 @@ export const FullPlayer = memo(function FullPlayer({
                         const distance =
                           activeLyricIndex >= 0 ? Math.abs(idx - activeLyricIndex) : 99;
                         const dofCls = isSingingLine
-                          ? `${activeSizeCls} font-bold text-white scale-[1.03] opacity-100 blur-0 leading-snug`
+                          ? `${activeSizeCls} font-bold text-white scale-[1.03] opacity-100 leading-snug`
                           : isLineActive && isLyricGap
-                          ? `${inactiveSizeCls} font-semibold text-white/45 scale-[0.98] blur-0 leading-snug`
+                          ? `${inactiveSizeCls} font-semibold text-white/45 scale-[0.98] leading-snug`
                           : distance === 1
-                          ? `${inactiveSizeCls} font-medium text-white/42 scale-[0.985] blur-0 hover:text-white/85`
+                          ? `${inactiveSizeCls} font-medium text-white/42 scale-[0.985] hover:text-white/85`
                           : distance === 2
-                          ? `${inactiveSizeCls} font-medium text-white/22 scale-[0.97] blur-[0.35px] hover:text-white/85 hover:blur-0`
-                          : `${inactiveSizeCls} font-medium text-white/10 scale-[0.96] blur-[0.6px] hover:text-white/85 hover:blur-0`;
+                          ? `${inactiveSizeCls} font-medium text-white/24 scale-[0.97] hover:text-white/85`
+                          : `${inactiveSizeCls} font-medium text-white/14 scale-[0.96] hover:text-white/85`;
 
                         return (
                           <button
@@ -1755,7 +1849,7 @@ export const FullPlayer = memo(function FullPlayer({
                   className="relative w-full max-w-[244px] sm:max-w-[288px] aspect-square rounded-3xl overflow-hidden ring-1 ring-white/20 transition-transform duration-200 cursor-pointer perspective-1000"
                   style={{
                     transform: `perspective(800px) rotateX(${tiltStyle.rotateX}deg) rotateY(${tiltStyle.rotateY}deg) scale(${coverScale})`,
-                    boxShadow: `0 30px 80px -12px ${glowColor}80, 0 14px 40px rgba(0, 0, 0, 0.85)`,
+                    boxShadow: `0 18px 40px -12px ${glowColor}55`,
                   }}
                 >
                   <AnimatePresence mode="popLayout" custom={transitionDirection}>
@@ -1803,6 +1897,7 @@ export const FullPlayer = memo(function FullPlayer({
                   trackId={track.id}
                   isPlaying={isPlaying}
                   isLoading={isLoading}
+                  paused={lyricsOpen || (!isPlaying && !isLoading)}
                   effect={effect}
                   glowColor={glowColor}
                   onBassBeat={setCoverScale}
