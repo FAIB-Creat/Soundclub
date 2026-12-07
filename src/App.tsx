@@ -8,15 +8,12 @@ import { useAudioOutputDevice } from './hooks/useAudioOutputDevice';
 import {
   appendRecommendationsToQueueTail,
   buildPersonalizedRadioQueue,
-  fetchBackendViralTikTok,
+  deduplicateTracksByTitle,
   fetchExploreEraOrGenre,
-  fetchLiveViralCharts,
-  fetchMultiPlatformCharts,
   fetchPersonalizedRecommendations,
   fetchSmartAutoDjExpansion,
   filterUnplayedTracks,
   getCachedPlayableTrack,
-  getLastViralCacheMeta,
   isCleanQualityTrack,
   LATIN_CATALOG_VERSION_KEY,
   normalizeTitleDedupeKey,
@@ -30,7 +27,6 @@ import {
   searchAllCatalogs,
   VIRAL_DATA_VERSION_STORAGE_KEY,
   type HomeEraId,
-  type MultiPlatformChartsResult,
 } from './services/musicCatalog';
 import {
   evaluateLyricsTimeline,
@@ -258,99 +254,26 @@ function readStoredLiked(): Track[] {
   }
 }
 
-const HOME_VIRAL_CACHE_KEY = 'soundway_home_tracks_cache_v1';
-const HOME_MOOD_CACHE_PREFIX = 'soundway_home_mood_cache_v1_';
-const HOME_VIRAL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-
-function readFreshHomeViralCache(): { tracks: Track[]; expiresAt: number } | null {
-  try {
-    const raw = localStorage.getItem(HOME_VIRAL_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { timestamp?: number; tracks?: Track[] };
-    if (
-      parsed &&
-      typeof parsed.timestamp === 'number' &&
-      Date.now() - parsed.timestamp < HOME_VIRAL_CACHE_TTL_MS &&
-      Array.isArray(parsed.tracks) &&
-      parsed.tracks.length >= 6
-    ) {
-      return {
-        tracks: parsed.tracks,
-        expiresAt: parsed.timestamp + HOME_VIRAL_CACHE_TTL_MS,
-      };
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return null;
-}
-
-function writeHomeViralCache(tracks: Track[]): void {
-  if (tracks.length < 6) return;
-  try {
-    localStorage.setItem(
-      HOME_VIRAL_CACHE_KEY,
-      JSON.stringify({ timestamp: Date.now(), tracks })
-    );
-  } catch {
-    // ignore quota errors
-  }
-}
-
-function readFreshHomeMoodCache(mood: MoodCategory): Track[] | null {
-  if (mood === 'Viral TikTok') {
-    return readFreshHomeViralCache()?.tracks || null;
-  }
-  try {
-    const raw = localStorage.getItem(`${HOME_MOOD_CACHE_PREFIX}${mood}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { timestamp?: number; tracks?: Track[] };
-    if (
-      parsed &&
-      typeof parsed.timestamp === 'number' &&
-      Date.now() - parsed.timestamp < HOME_VIRAL_CACHE_TTL_MS &&
-      Array.isArray(parsed.tracks) &&
-      parsed.tracks.length >= 6
-    ) {
-      return parsed.tracks;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return null;
-}
-
-function writeHomeMoodCache(mood: MoodCategory, tracks: Track[]): void {
-  if (tracks.length < 6) return;
-  if (mood === 'Viral TikTok') {
-    writeHomeViralCache(tracks);
-    return;
-  }
-  try {
-    localStorage.setItem(
-      `${HOME_MOOD_CACHE_PREFIX}${mood}`,
-      JSON.stringify({ timestamp: Date.now(), tracks })
-    );
-  } catch {
-    // ignore quota errors
-  }
-}
+const CURATED_TOP_HITS: Track[] = deduplicateTracksByTitle([
+  ...(STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []),
+  ...(STARTER_TRACKS_BY_MOOD['Senang'] || []),
+  ...(STARTER_TRACKS_BY_MOOD['Bersantai'] || []),
+  ...(STARTER_TRACKS_BY_MOOD['Jedag-Jedug'] || []),
+]).slice(0, 10);
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('beranda');
   const [selectedMood, setSelectedMood] = useState<MoodCategory>('Viral TikTok');
 
-  const [homeTracks, setHomeTracks] = useState<Track[]>(() => {
-    const cached = readFreshHomeViralCache();
-    return cached?.tracks || STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
-  });
-  const [isHomeLoading, setIsHomeLoading] = useState(false);
+  const [homeTracks, setHomeTracks] = useState<Track[]>(
+    () => STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []
+  );
+  const [isHomeLoading] = useState(false);
 
-  const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>(() => {
-    const cached = readFreshHomeViralCache();
-    return cached?.tracks || STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
-  });
-  const [crossPlatformHitTracks, setCrossPlatformHitTracks] = useState<Track[]>([]);
+  const [youtubeTrendingTracks] = useState<Track[]>(
+    () => STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []
+  );
+  const [crossPlatformHitTracks] = useState<Track[]>(() => CURATED_TOP_HITS);
 
   const [userTaste, setUserTaste] = useState<UserTasteProfile>(() => readUserTasteProfile());
   const userTasteRef = useRef<UserTasteProfile>(userTaste);
@@ -452,8 +375,7 @@ export default function App() {
         'soundway_overlay_prompt_dismissed_v1',
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
-        HOME_VIRAL_CACHE_KEY,
-        'soundway_stream_cache_v466_ok',
+        'soundway_stream_cache_v466_audible',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -461,9 +383,11 @@ export default function App() {
         if (
           key &&
           (key.startsWith('soundclub_') ||
+            key.startsWith('soundway_home_tracks_cache') ||
+            key.startsWith('soundway_home_mood_cache') ||
+            key.startsWith('soundway_multi_charts') ||
             (key.startsWith('soundway_') &&
               !preservedUserKeys.has(key) &&
-              !key.startsWith(HOME_MOOD_CACHE_PREFIX) &&
               !key.startsWith('soundway_user_taste') &&
               !key.startsWith('soundway_lyrics_')))
         ) {
@@ -495,142 +419,16 @@ export default function App() {
     }
   }, []);
 
-  const selectedMoodRef = useRef<MoodCategory>(selectedMood);
+  // Lock Home Viral TikTok & mood feeds permanently to curated authentic lists (never overwrite with random RSS/chart feeds)
   useEffect(() => {
-    selectedMoodRef.current = selectedMood;
-  }, [selectedMood]);
-
-  const applyMultiPlatformCharts = useCallback((multi: MultiPlatformChartsResult) => {
-    if (multi.crossPlatformHits.length > 0) {
-      setCrossPlatformHitTracks(multi.crossPlatformHits);
+    const curatedForMood =
+      STARTER_TRACKS_BY_MOOD[selectedMood] || STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
+    setHomeTracks(curatedForMood);
+    if (!currentTrackRef.current && queueRef.current.length === 0 && curatedForMood.length > 0) {
+      currentQueueIndexRef.current = 0;
+      syncQueue(curatedForMood);
     }
-  }, []);
-
-  // Load Beranda Viral TikTok chart with stable 6h localStorage persistence (zero random refresh on tab switch or player close)
-  useEffect(() => {
-    let active = true;
-    const refreshBerandaCharts = () => {
-      fetchBackendViralTikTok()
-        .then((viralTracks) => {
-          if (!active || viralTracks.length === 0) return;
-          writeHomeViralCache(viralTracks);
-          setYoutubeTrendingTracks(viralTracks);
-          if (selectedMoodRef.current === 'Viral TikTok') {
-            setHomeTracks(viralTracks);
-            if (!currentTrackRef.current) {
-              currentQueueIndexRef.current = 0;
-              syncQueue(viralTracks);
-            }
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (active && selectedMoodRef.current === 'Viral TikTok') {
-            setIsHomeLoading(false);
-          }
-        });
-
-      fetchMultiPlatformCharts()
-        .then((multi) => {
-          if (active) {
-            applyMultiPlatformCharts(multi);
-          }
-        })
-        .catch(() => {});
-    };
-
-    const cachedHome = readFreshHomeViralCache();
-    if (cachedHome) {
-      if (!currentTrackRef.current && queueRef.current.length === 0) {
-        currentQueueIndexRef.current = 0;
-        syncQueue(cachedHome.tracks);
-      }
-    } else {
-      refreshBerandaCharts();
-    }
-
-    const handleVisibilityOrTimer = () => {
-      if (document.visibilityState === 'hidden') return;
-      const fresh = readFreshHomeViralCache();
-      if (!fresh) {
-        refreshBerandaCharts();
-      }
-    };
-
-    const intervalId = window.setInterval(() => {
-      const fresh = readFreshHomeViralCache();
-      const meta = getLastViralCacheMeta();
-      if (!fresh && (!meta || Date.now() >= meta.expiresAt)) {
-        refreshBerandaCharts();
-      }
-    }, 5 * 60 * 1000);
-    document.addEventListener('visibilitychange', handleVisibilityOrTimer);
-
-    return () => {
-      active = false;
-      window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', handleVisibilityOrTimer);
-    };
-  }, [applyMultiPlatformCharts, syncQueue]);
-
-  // Fetch mood chart for Speed Dial 3x3 when switching mood filter tabs (6h persistent cache per tab)
-  useEffect(() => {
-    let active = true;
-    const cachedMoodTracks = readFreshHomeMoodCache(selectedMood);
-    if (selectedMood === 'Viral TikTok') {
-      const stableViral = cachedMoodTracks || youtubeTrendingTracks;
-      if (stableViral.length >= 6) {
-        setHomeTracks(stableViral);
-        if (!currentTrackRef.current && queueRef.current.length === 0) {
-          currentQueueIndexRef.current = 0;
-          syncQueue(stableViral);
-        }
-        setIsHomeLoading(false);
-        return () => {
-          active = false;
-        };
-      }
-    } else if (cachedMoodTracks && cachedMoodTracks.length >= 6) {
-      setHomeTracks(cachedMoodTracks);
-      if (!currentTrackRef.current && queueRef.current.length === 0) {
-        currentQueueIndexRef.current = 0;
-        syncQueue(cachedMoodTracks);
-      }
-      setIsHomeLoading(false);
-      return () => {
-        active = false;
-      };
-    }
-
-    const instantStarter = STARTER_TRACKS_BY_MOOD[selectedMood] || [];
-    if (instantStarter.length > 0) {
-      setHomeTracks(instantStarter);
-      setIsHomeLoading(false);
-    } else {
-      setIsHomeLoading(true);
-    }
-    fetchLiveViralCharts(selectedMood)
-      .then((tracks) => {
-        if (active && tracks.length > 0) {
-          setHomeTracks(tracks);
-          writeHomeMoodCache(selectedMood, tracks);
-          if (selectedMood === 'Viral TikTok') {
-            setYoutubeTrendingTracks(tracks);
-          }
-          if (!currentTrackRef.current) {
-            currentQueueIndexRef.current = 0;
-            syncQueue(tracks);
-          }
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setIsHomeLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [selectedMood, syncQueue, youtubeTrendingTracks]);
+  }, [selectedMood, syncQueue]);
 
   // Personalized recommendations driven by real-time UserTasteProfile (+5 / -3 scoring)
   const prefSummary = useMemo(() => getTopPreferencesSummary(userTaste), [userTaste]);

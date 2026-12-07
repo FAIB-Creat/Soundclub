@@ -134,9 +134,9 @@ interface SoundwayBackgroundPluginInterface {
 const MusicPlayback = registerPlugin<MusicPlaybackPluginInterface>('MusicPlayback');
 const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground');
 
-const NATIVE_FAILOVER_WATCHDOG_MS = 8000;
-const HTML5_LOAD_TIMEOUT_MS = 4500;
-const HTML5_STALL_WATCHDOG_MS = 2800;
+const NATIVE_FAILOVER_WATCHDOG_MS = 2500;
+const HTML5_LOAD_TIMEOUT_MS = 2500;
+const HTML5_STALL_WATCHDOG_MS = 2500;
 const USER_TOGGLE_GUARD_MS = 450;
 const SILENT_UNLOCK_WAV =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -179,7 +179,7 @@ let sessionDefaultHeaders: Record<string, string> | undefined;
 let sessionTrack: Track | null = null;
 let sessionDurationSec = 0;
 let sessionPositionSec = 0;
-let sessionVolume = 0.8;
+let sessionVolume = 1.0;
 let sessionPlaybackSpeed = 1;
 let fallbackAudioEl: HTMLAudioElement | null = null;
 let fallbackHlsInstance: Hls | null = null;
@@ -336,6 +336,7 @@ function stopFallbackHtmlAudio(): void {
   try {
     fallbackAudioEl.onloadedmetadata = null;
     fallbackAudioEl.onplaying = null;
+    fallbackAudioEl.ontimeupdate = null;
     fallbackAudioEl.onpause = null;
     fallbackAudioEl.onended = null;
     fallbackAudioEl.onerror = null;
@@ -436,13 +437,24 @@ function ensureNativeListenerAttached(): void {
     }
 
     if (event.state === 'PLAYING') {
-      if ((event.positionMs || 0) >= nativeBaselinePosMs + 250) {
+      if ((event.positionMs || 0) > nativeBaselinePosMs + 150) {
         nativeConfirmedPlaying = true;
         lockedEngine = 'native';
         clearFailoverWatchdog();
         stopFallbackHtmlAudio();
       }
-      emitPlaybackStateEvent(event);
+      if (!nativeConfirmedPlaying) {
+        emitPlaybackStateEvent({
+          ...event,
+          state: 'LOADING',
+          isPlaying: false,
+        });
+        return;
+      }
+      emitPlaybackStateEvent({
+        ...event,
+        isPlaying: true,
+      });
       return;
     }
 
@@ -515,6 +527,9 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
 
   candidateIndex = idx;
   let failedForThisIdx = false;
+  let playingFired = false;
+  let html5ConfirmedPlaying = false;
+  let baselineTimeSec = sessionPositionSec > 0.5 ? sessionPositionSec : 0;
 
   const handleFailure = (reason: string) => {
     if (
@@ -528,11 +543,12 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     failedForThisIdx = true;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
+    audio.ontimeupdate = null;
     const mediaErrDetail = audio.error
       ? `MediaError(${audio.error.code}${audio.error.message ? ': ' + audio.error.message : ''})`
       : reason;
     recordCandidateDiagnostic(idx, targetUrl, 'html5', mediaErrDetail);
-    // Keep strict single-engine lock if HTML5 already locked; otherwise try next URL via native
+    // Keep strict single-engine lock if HTML5 already locked; otherwise advance to next URL
     if (lockedEngine === 'html5') {
       tryHtml5CandidateOnCurrentUrl(seq, idx + 1);
     } else {
@@ -556,6 +572,43 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
         // ignore seek before ready
       }
     }
+    baselineTimeSec = audio.currentTime || 0;
+  };
+
+  audio.ontimeupdate = () => {
+    if (
+      seq !== bridgeSessionSeq ||
+      activeEngine !== 'html5' ||
+      candidateIndex !== idx ||
+      lockedEngine === 'native'
+    ) {
+      return;
+    }
+    const curSec = audio.currentTime || 0;
+    const durSec =
+      Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec;
+    if (playingFired && !html5ConfirmedPlaying && !audio.paused && curSec > baselineTimeSec + 0.15) {
+      html5ConfirmedPlaying = true;
+      lockedEngine = 'html5';
+      clearHtmlLoadTimeout();
+      clearHtmlStallWatchdog();
+      const durMs = Math.round(durSec * 1000);
+      const posMs = Math.round(curSec * 1000);
+      if (sessionTrack) {
+        syncMediaSessionMetadata(sessionTrack, true);
+        syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
+      }
+      emitPlaybackStateEvent({
+        state: 'PLAYING',
+        isPlaying: true,
+        positionMs: posMs,
+        durationMs: durMs,
+        streamUrl: targetUrl,
+      });
+    }
+    if (html5ConfirmedPlaying && !audio.paused) {
+      publishPlaybackProgress(curSec, durSec);
+    }
   };
 
   audio.onplaying = () => {
@@ -567,33 +620,40 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     ) {
       return;
     }
-    lockedEngine = 'html5';
+    playingFired = true;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
-    const baselineTimeSec = audio.currentTime || 0;
+    const curSec = audio.currentTime || 0;
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
         1000
     );
-    const posMs = Math.round(baselineTimeSec * 1000);
-    if (sessionTrack) {
-      syncMediaSessionMetadata(sessionTrack, true);
-      syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
-    }
-    emitPlaybackStateEvent({
-      state: 'PLAYING',
-      positionMs: posMs,
-      durationMs: durMs,
-      streamUrl: targetUrl,
-    });
 
-    // Silent-stall check for HTML5 audio: verify currentTime advances >= 0.25s within 2.8s
+    if (html5ConfirmedPlaying || curSec > baselineTimeSec + 0.15) {
+      html5ConfirmedPlaying = true;
+      lockedEngine = 'html5';
+      const posMs = Math.round(curSec * 1000);
+      if (sessionTrack) {
+        syncMediaSessionMetadata(sessionTrack, true);
+        syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
+      }
+      emitPlaybackStateEvent({
+        state: 'PLAYING',
+        isPlaying: true,
+        positionMs: posMs,
+        durationMs: durMs,
+        streamUrl: targetUrl,
+      });
+      return;
+    }
+
+    baselineTimeSec = curSec;
     if (typeof window !== 'undefined') {
       htmlStallWatchdogTimer = window.setTimeout(() => {
         if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
-        if (audio.paused || audio.ended) return;
-        if ((audio.currentTime || 0) < baselineTimeSec + 0.25) {
-          handleFailure(`HTMLAudio stalled ${HTML5_STALL_WATCHDOG_MS}ms`);
+        if (audio.paused || audio.ended || html5ConfirmedPlaying) return;
+        if ((audio.currentTime || 0) <= baselineTimeSec + 0.15) {
+          handleFailure(`HTMLAudio stalled ${HTML5_STALL_WATCHDOG_MS}ms without advancing`);
         }
       }, HTML5_STALL_WATCHDOG_MS);
     }
@@ -614,6 +674,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     }
     emitPlaybackStateEvent({
       state: 'PAUSED',
+      isPlaying: false,
       positionMs: posMs,
       durationMs: durMs,
       streamUrl: targetUrl,
@@ -624,12 +685,14 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
+    audio.ontimeupdate = null;
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
         1000
     );
     emitPlaybackStateEvent({
       state: 'ENDED',
+      isPlaying: false,
       positionMs: durMs,
       durationMs: durMs,
       streamUrl: targetUrl,
@@ -642,7 +705,12 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     destroyFallbackHls();
     audio.pause();
     audio.muted = false;
-    audio.volume = sessionVolume <= 0 ? 0 : Math.max(0.05, Math.min(1, sessionVolume || 1.0));
+    audio.volume = 1.0;
+    if (sessionVolume === 0) {
+      audio.volume = 0;
+    } else if (sessionVolume > 0 && sessionVolume < 0.99) {
+      audio.volume = sessionVolume;
+    }
     audio.playbackRate = sessionPlaybackSpeed > 0 ? sessionPlaybackSpeed : 1;
 
     const triggerHtml5Play = () => {
@@ -851,7 +919,7 @@ export async function playNativeStream(options: {
       ? options.playbackSpeed
       : 1;
   sessionVolume =
-    typeof options.volume === 'number' ? Math.max(0, Math.min(1, options.volume)) : 0.8;
+    typeof options.volume === 'number' ? Math.max(0, Math.min(1, options.volume)) : 1.0;
   sessionDefaultHeaders = options.headers;
   sessionHeadersByUrl = options.headersByUrl || {};
   sessionNextMeta = {

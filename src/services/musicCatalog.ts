@@ -68,7 +68,37 @@ const INVIDIOUS_INSTANCES = [
 const PARALLEL_RACE_TIMEOUT_MS = 7000;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 3 * 60 * 60 * 1000;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_ok';
+const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_audible';
+
+const VIDEO_ONLY_ITAG_RE =
+  /(?:[?&]itag=)(133|134|135|136|137|138|160|242|243|244|245|246|247|248|271|278|298|299|302|303|308|313|315|394|395|396|397|398|399|400|401|402|571|694|695|696|697|698|699|700|701|702)(?:&|$)/i;
+
+function isNonAudioStreamCandidate(
+  mimeOrType?: string,
+  url?: string,
+  videoOnly?: boolean
+): boolean {
+  if (videoOnly === true) return true;
+  const sig = `${mimeOrType || ''} ${url || ''}`.toLowerCase();
+  if (!url) return true;
+  if (isPreviewAudioUrl(url)) return true;
+  if (VIDEO_ONLY_ITAG_RE.test(url)) return true;
+  if (sig.includes('mime=video') && !sig.includes('itag=18') && !sig.includes('mp4a')) {
+    return true;
+  }
+  if (mimeOrType) {
+    const m = mimeOrType.toLowerCase().trim();
+    if (
+      m.startsWith('video/') &&
+      !m.includes('mp4a') &&
+      !m.includes('aac') &&
+      !sig.includes('itag=18')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 interface CachedStreamEntry {
   streamUrl: string;
@@ -92,7 +122,7 @@ function persistStreamCacheToStorage(): void {
     const now = Date.now();
     const entries: Array<[string, CachedStreamEntry]> = [];
     for (const [k, v] of streamCache.entries()) {
-      if (v && v.expiresAt > now && v.streamUrl && !isPreviewAudioUrl(v.streamUrl)) {
+      if (v && v.expiresAt > now && v.streamUrl && !isNonAudioStreamCandidate(undefined, v.streamUrl)) {
         entries.push([k, v]);
       }
     }
@@ -143,7 +173,7 @@ function hydrateStreamCacheFromStorage(): void {
         !entry ||
         typeof entry.streamUrl !== 'string' ||
         !entry.streamUrl ||
-        isPreviewAudioUrl(entry.streamUrl) ||
+        isNonAudioStreamCandidate(undefined, entry.streamUrl) ||
         typeof entry.expiresAt !== 'number' ||
         entry.expiresAt <= now
       ) {
@@ -153,7 +183,7 @@ function hydrateStreamCacheFromStorage(): void {
         continue;
       }
       const cleanFallbacks = Array.isArray(entry.fallbackUrls)
-        ? entry.fallbackUrls.filter((u) => Boolean(u) && !isPreviewAudioUrl(u))
+        ? entry.fallbackUrls.filter((u) => Boolean(u) && !isNonAudioStreamCandidate(undefined, u))
         : undefined;
       streamCache.set(key, {
         ...entry,
@@ -167,11 +197,13 @@ function hydrateStreamCacheFromStorage(): void {
 
 function setStreamCache(key: string, entry: Omit<CachedStreamEntry, 'expiresAt'> & { expiresAt?: number }): void {
   hydrateStreamCacheFromStorage();
-  if (!entry.streamUrl || isPreviewAudioUrl(entry.streamUrl)) return;
+  if (!entry.streamUrl || isNonAudioStreamCandidate(undefined, entry.streamUrl)) return;
   if (streamCache.has(key)) streamCache.delete(key);
   streamCache.set(key, {
     ...entry,
-    fallbackUrls: (entry.fallbackUrls || []).filter((u) => Boolean(u) && !isPreviewAudioUrl(u)),
+    fallbackUrls: (entry.fallbackUrls || []).filter(
+      (u) => Boolean(u) && !isNonAudioStreamCandidate(undefined, u)
+    ),
     expiresAt: entry.expiresAt ?? Date.now() + CLIENT_STREAM_CACHE_TTL_MS,
   });
   if (streamCache.size > MAX_STREAM_CACHE) {
@@ -193,13 +225,15 @@ function getValidCachedStreamEntry(track: Pick<Track, 'id' | 'title' | 'artist'>
   const now = Date.now();
   const byId = streamCache.get(track.id);
   if (byId) {
-    if (byId.expiresAt > now && !isPreviewAudioUrl(byId.streamUrl)) return byId;
+    if (byId.expiresAt > now && !isNonAudioStreamCandidate(undefined, byId.streamUrl)) return byId;
     deleteStreamCacheKey(track.id);
   }
   const keyByTitle = getTrackCacheKey(track);
   const byTitle = streamCache.get(keyByTitle);
   if (byTitle) {
-    if (byTitle.expiresAt > now && !isPreviewAudioUrl(byTitle.streamUrl)) return byTitle;
+    if (byTitle.expiresAt > now && !isNonAudioStreamCandidate(undefined, byTitle.streamUrl)) {
+      return byTitle;
+    }
     deleteStreamCacheKey(keyByTitle);
   }
   return null;
@@ -1163,12 +1197,19 @@ async function queryPipedStreamInstance(
       bitrate?: number;
       mimeType?: string;
       format?: string;
+      videoOnly?: boolean;
     }>;
   }>(`${instance}/streams/${encodeURIComponent(videoId)}`, timeoutMs, signal);
   if (!res.ok || !res.data) throw new Error('Piped stream failed');
   const streams = Array.isArray(res.data.audioStreams) ? res.data.audioStreams : [];
   const sorted = streams
-    .filter((s) => typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+    .filter(
+      (s) =>
+        typeof s.url === 'string' &&
+        /^https?:\/\//i.test(s.url) &&
+        !isNonAudioStreamCandidate(s.mimeType || s.format, s.url, s.videoOnly) &&
+        (!s.mimeType || s.mimeType.toLowerCase().startsWith('audio/'))
+    )
     .sort((a, b) => {
       const formatDiff =
         rankAudioStreamFormat(b.mimeType || b.format, b.url) -
@@ -1201,7 +1242,8 @@ async function queryInvidiousStreamInstance(
         typeof s.url === 'string' &&
         /^https?:\/\//i.test(s.url) &&
         typeof s.type === 'string' &&
-        s.type.startsWith('audio/')
+        s.type.toLowerCase().startsWith('audio/') &&
+        !isNonAudioStreamCandidate(s.type, s.url)
     )
     .sort((a, b) => {
       const formatDiff =
@@ -1235,11 +1277,18 @@ export async function resolvePipedStreamWithMeta(
             bitrate?: number;
             mimeType?: string;
             format?: string;
+            videoOnly?: boolean;
           }>;
         };
         const streams = Array.isArray(json.audioStreams) ? json.audioStreams : [];
         const sorted = streams
-          .filter((s) => typeof s.url === 'string' && s.url.startsWith('https://'))
+          .filter(
+            (s) =>
+              typeof s.url === 'string' &&
+              s.url.startsWith('https://') &&
+              !isNonAudioStreamCandidate(s.mimeType || s.format, s.url, s.videoOnly) &&
+              (!s.mimeType || s.mimeType.toLowerCase().startsWith('audio/'))
+          )
           .sort((a, b) => {
             const formatDiff =
               rankAudioStreamFormat(b.mimeType || b.format, b.url) -
@@ -2074,7 +2123,6 @@ const PRESERVED_USER_STORAGE_KEYS = new Set([
   'soundway_volume',
   'soundway_night_comfort',
   'soundway_auto_skip',
-  'soundway_home_tracks_cache_v1',
   STREAM_CACHE_STORAGE_KEY,
   VIRAL_DATA_VERSION_STORAGE_KEY,
   LATIN_CATALOG_VERSION_KEY,
@@ -2176,255 +2224,41 @@ export function syncBrowserViralCacheVersion(dataVersion?: string): boolean {
 }
 
 function getCuratedViralFallbackTracks(): Track[] {
-  return deduplicateTracksByTitle(
-    filterCleanIndonesianTracks(STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [], 0)
-  );
+  return [...(STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [])];
 }
 
-async function fetchCorsFriendlyItunesViralIndonesia(): Promise<Track[]> {
-  const [rssRes, hitsIdRes] = await Promise.allSettled([
-    fetchAppleItunesTop30Indonesia(15),
-    searchItunesMetadata('Garam Madu Komang Sial Bernadya Mahalini', 12, 'ID'),
-  ]);
-
-  const rssCandidates = rssRes.status === 'fulfilled' ? rssRes.value : [];
-  const scoredRss = mergeAndScoreMultiPlatformCharts(rssCandidates);
-  const enrichedRss =
-    scoredRss.length > 0 ? await enrichTracksWithItunesHdMetadata(scoredRss, 15) : [];
-
-  const rssTracks = enrichedRss.map((e) => ({ ...e.track, mood: 'Viral TikTok' as MoodCategory }));
-  const directHits =
-    hitsIdRes.status === 'fulfilled'
-      ? filterCleanIndonesianTracks(hitsIdRes.value, 2018).map((t) => ({
-          ...t,
-          mood: 'Viral TikTok' as MoodCategory,
-        }))
-      : [];
-
+function getCuratedTopHitsTracks(): Track[] {
   return deduplicateTracksByTitle([
-    ...rssTracks,
-    ...directHits,
-    ...getCuratedViralFallbackTracks(),
-  ]).slice(0, 15);
+    ...(STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []),
+    ...(STARTER_TRACKS_BY_MOOD['Senang'] || []),
+    ...(STARTER_TRACKS_BY_MOOD['Bersantai'] || []),
+    ...(STARTER_TRACKS_BY_MOOD['Jedag-Jedug'] || []),
+  ]).slice(0, 12);
 }
 
-export async function fetchBackendViralTikTok(forceRefresh = false): Promise<Track[]> {
-  if (isWebServerOrigin()) {
-    const runFetch = async (): Promise<Track[]> => {
-      try {
-        const res = await fetchWithTimeout(
-          `/api/viral-tiktok${forceRefresh ? '?refresh=1' : ''}`,
-          9000
-        );
-        if (res.ok) {
-          const json = (await res.json()) as {
-            tracks?: Track[];
-            updatedAt?: number;
-            expiresAt?: number;
-            dataVersion?: string;
-          };
-          if (json.dataVersion) {
-            syncBrowserViralCacheVersion(json.dataVersion);
-          }
-          if (typeof json.expiresAt === 'number' && typeof json.updatedAt === 'number') {
-            lastViralCacheMeta = {
-              updatedAt: json.updatedAt,
-              expiresAt: json.expiresAt,
-              dataVersion: json.dataVersion || '',
-            };
-          }
-          const raw = Array.isArray(json.tracks) ? json.tracks : [];
-          const clean = deduplicateTracksByTitle(raw.filter(isCleanQualityTrack));
-          if (clean.length > 0) return clean;
-        }
-      } catch {
-        // fall through to public RSS / curated fallback
-      }
-      return await fetchCorsFriendlyItunesViralIndonesia();
-    };
-
-    if (forceRefresh) {
-      return await runFetch();
-    }
-    if (!inFlightViralTikTok) {
-      inFlightViralTikTok = runFetch().finally(() => {
-        inFlightViralTikTok = null;
-      });
-    }
-    return await inFlightViralTikTok;
-  }
-
-  try {
-    const multi = await buildFreshMultiPlatformCharts();
-    if (multi.allRankedTracks.length >= 9) {
-      return multi.allRankedTracks;
-    }
-    if (multi.allRankedTracks.length > 0) {
-      return deduplicateTracksByTitle([
-        ...multi.allRankedTracks,
-        ...getCuratedViralFallbackTracks(),
-      ]).slice(0, 18);
-    }
-  } catch {
-    // ignore and use CORS-friendly iTunes RSS + starter fallback
-  }
-
-  return await fetchCorsFriendlyItunesViralIndonesia();
+export async function fetchBackendViralTikTok(_forceRefresh = false): Promise<Track[]> {
+  return getCuratedViralFallbackTracks();
 }
 
-async function buildFreshMultiPlatformCharts(): Promise<MultiPlatformChartsResult> {
-  const [ytRes, deezerRes, appleRes, lastFmRes] = await Promise.allSettled([
-    fetchYoutubeMusicTrendingIndonesia(),
-    fetchDeezerTopChart(),
-    fetchAppleItunesTop30Indonesia(15),
-    fetchLastFmMultiPlatformCharts(),
-  ]);
-
-  const ytCandidates = ytRes.status === 'fulfilled' ? ytRes.value : [];
-  const deezerCandidates = deezerRes.status === 'fulfilled' ? deezerRes.value : [];
-  const appleCandidates = appleRes.status === 'fulfilled' ? appleRes.value : [];
-  const lastFmCandidates = lastFmRes.status === 'fulfilled' ? lastFmRes.value : [];
-
-  const allRaw = [
-    ...appleCandidates,
-    ...deezerCandidates,
-    ...ytCandidates,
-    ...lastFmCandidates,
-  ];
-
-  const scoredAll = mergeAndScoreMultiPlatformCharts(allRaw);
-  const enrichedAll = await enrichTracksWithItunesHdMetadata(scoredAll, 24);
-  const curatedFallback = getCuratedViralFallbackTracks();
-  const allRankedTracks = deduplicateTracksByTitle([
-    ...enrichedAll.map((e) => e.track),
-    ...curatedFallback,
-  ]).slice(0, 18);
-
-  // YouTube Trending rail (enriched with HD covers)
-  const ytScored = mergeAndScoreMultiPlatformCharts(ytCandidates);
-  const ytEnriched = await enrichTracksWithItunesHdMetadata(ytScored, 14);
-  const youtubeTrending = deduplicateTracksByTitle(ytEnriched.map((e) => e.track)).slice(0, 12);
-
-  // Cross-Platform Hits (Apple Music + Deezer + Last.fm consensus dominance)
-  const crossHitsFromMerged = enrichedAll
-    .filter(
-      (e) =>
-        e.platforms.includes('apple') ||
-        e.platforms.includes('deezer') ||
-        e.platforms.includes('lastfm')
-    )
-    .map((e) => e.track);
-  const crossPlatformHits = deduplicateTracksByTitle(
-    crossHitsFromMerged.length > 0 ? crossHitsFromMerged : allRankedTracks
-  ).slice(0, 12);
-
-  const consensusTop9 = allRankedTracks.slice(0, 9);
-
+export async function fetchMultiPlatformCharts(_options?: {
+  forceRefresh?: boolean;
+  onBackgroundUpdate?: (fresh: MultiPlatformChartsResult) => void;
+}): Promise<MultiPlatformChartsResult> {
+  const viral = getCuratedViralFallbackTracks();
+  const topHits = getCuratedTopHitsTracks();
   const now = Date.now();
   return {
-    consensusTop9,
-    youtubeTrending: youtubeTrending.length > 0 ? youtubeTrending : consensusTop9,
-    crossPlatformHits:
-      crossPlatformHits.length > 0 ? crossPlatformHits : allRankedTracks.slice(0, 10),
-    allRankedTracks,
+    consensusTop9: viral.slice(0, 9),
+    youtubeTrending: viral,
+    crossPlatformHits: topHits,
+    allRankedTracks: viral,
     updatedAt: now,
     expiresAt: now + MULTI_CHART_CACHE_TTL_MS,
   };
 }
 
-export async function fetchMultiPlatformCharts(options?: {
-  forceRefresh?: boolean;
-  onBackgroundUpdate?: (fresh: MultiPlatformChartsResult) => void;
-}): Promise<MultiPlatformChartsResult> {
-  if (!inFlightMultiCharts) {
-    inFlightMultiCharts = buildFreshMultiPlatformCharts().finally(() => {
-      inFlightMultiCharts = null;
-    });
-  }
-  return await inFlightMultiCharts;
-}
-
 export async function fetchLiveViralCharts(mood: MoodCategory = 'Viral TikTok'): Promise<Track[]> {
-  if (mood === 'Viral TikTok') {
-    const backendViral = await fetchBackendViralTikTok();
-    const resolved =
-      backendViral.length >= 9
-        ? backendViral
-        : deduplicateTracksByTitle([...backendViral, ...getCuratedViralFallbackTracks()]);
-    moodChartCache.set(mood, {
-      tracks: resolved,
-      expiresAt: Date.now() + CHART_CACHE_TTL_MS,
-    });
-    return resolved;
-  }
-
-  const cached = moodChartCache.get(mood);
-  if (cached && cached.expiresAt > Date.now() && cached.tracks.length > 0) {
-    return cached.tracks;
-  }
-
-  let result: Track[] = [];
-
-  if (mood === 'Senang') {
-    const rawItems = await fetchPipedChartPlaylistTracks([
-      'Pop Indonesia Hits',
-      'Lagu Ceria Indonesia Pop',
-    ]);
-    result = await enrichChartCandidatesWithItunesCovers(rawItems, mood);
-  } else if (mood === 'Bersantai') {
-    const rawItems = await fetchPipedChartPlaylistTracks([
-      'Lagu Santai Indonesia',
-      'Playlist Lagu Pop Indo Chill',
-    ]);
-    result = await enrichChartCandidatesWithItunesCovers(rawItems, mood);
-  } else if (mood === 'Jedag-Jedug') {
-    const [playlistItemsRes, pipedSearchRes] = await Promise.allSettled([
-      fetchPipedChartPlaylistTracks([
-        'DJ Viral TikTok Full Bass Terbaru',
-        'DJ Remix Viral TikTok Satuan',
-      ]),
-      searchPiped('dj remix viral tiktok indonesia full bass', 14),
-    ]);
-
-    const plItems = playlistItemsRes.status === 'fulfilled' ? playlistItemsRes.value : [];
-    const searchItems: RawChartCandidate[] =
-      pipedSearchRes.status === 'fulfilled'
-        ? pipedSearchRes.value
-            .filter((t) => t.duration > 90 && t.duration <= 600)
-            .map((t) => {
-              const parsed = cleanPlaylistTrackTitleAndArtist(t.title, t.artist);
-              return {
-                title: parsed.title,
-                artist: parsed.artist,
-                duration: t.duration,
-                videoId: t.pipedVideoId,
-                thumbnail: t.artworkUrl,
-              };
-            })
-        : [];
-
-    result = await enrichChartCandidatesWithItunesCovers(
-      [...plItems, ...searchItems],
-      mood,
-      { allowPipedFallback: true, preferredEffect: 'bass_boost' }
-    );
-  }
-
-  if (result.length > 0) {
-    if (result.length < 9 && STARTER_TRACKS_BY_MOOD[mood]) {
-      const fallback = filterCleanIndonesianTracks(STARTER_TRACKS_BY_MOOD[mood] || [], 0);
-      result = deduplicateTracksByTitle([...result, ...fallback]).slice(0, 15);
-    }
-    moodChartCache.set(mood, {
-      tracks: result,
-      expiresAt: Date.now() + CHART_CACHE_TTL_MS,
-    });
-    return result;
-  }
-
-  return deduplicateTracksByTitle(
-    filterCleanIndonesianTracks(STARTER_TRACKS_BY_MOOD[mood] || [], 0)
-  );
+  return [...(STARTER_TRACKS_BY_MOOD[mood] || STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [])];
 }
 
 export async function fetchExploreEraOrGenre(eraId: HomeEraId): Promise<Track[]> {
@@ -3795,7 +3629,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         }
         if (Array.isArray(json.urls)) {
           for (const u of json.urls) {
-            if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) {
+            if (u && !isNonAudioStreamCandidate(undefined, u) && !collectedUrls.includes(u)) {
               collectedUrls.push(u);
             }
           }
@@ -4056,20 +3890,21 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         collectedVideoIds[0] || (track.source === 'piped' ? track.pipedVideoId : undefined),
         {
           expectedTitle: track.title,
+          expectedArtist: track.artist,
           expectedDurationSec: targetDuration,
           category: track.mood,
           signal: raceCtrl.signal,
         }
       );
       const primary = res?.primaryUrl || res?.url || '';
-      if (!primary || isPreviewAudioUrl(primary)) {
+      if (!primary || isNonAudioStreamCandidate(undefined, primary)) {
         throw new Error('No full-track multiSource stream');
       }
       const rawList =
         res?.candidateUrls && res.candidateUrls.length > 0
           ? res.candidateUrls
           : [primary, ...(res?.backupUrls || [])];
-      const cleanUrls = rawList.filter((u) => Boolean(u) && !isPreviewAudioUrl(u));
+      const cleanUrls = rawList.filter((u) => Boolean(u) && !isNonAudioStreamCandidate(undefined, u));
       if (cleanUrls.length === 0) throw new Error('Empty multiSource URLs');
       return {
         urls: cleanUrls,
@@ -4155,6 +3990,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         collectedVideoIds[0] || (track.source === 'piped' ? track.pipedVideoId : undefined),
         {
           expectedTitle: track.title,
+          expectedArtist: track.artist,
           expectedDurationSec: targetDurForFallback,
           category: track.mood,
           signal,
@@ -4167,7 +4003,9 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
             ? fallbackResolved.candidateUrls
             : [fallbackPrimary, ...(fallbackResolved?.backupUrls || [])];
         for (const u of list) {
-          if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) collectedUrls.push(u);
+          if (u && !isNonAudioStreamCandidate(undefined, u) && !collectedUrls.includes(u)) {
+            collectedUrls.push(u);
+          }
         }
         if (fallbackResolved?.headersByUrl) {
           resolvedStreamHeadersByUrl = { ...fallbackResolved.headersByUrl };
@@ -4254,12 +4092,16 @@ export function hasCachedStream(track: Pick<Track, 'id' | 'title' | 'artist' | '
 export function getCachedPlayableTrack(track: Track): Track | null {
   if (track.source === 'local') return track;
   const cached = getValidCachedStreamEntry(track);
-  if (!cached || !cached.streamUrl || isPreviewAudioUrl(cached.streamUrl)) return null;
+  if (!cached || !cached.streamUrl || isNonAudioStreamCandidate(undefined, cached.streamUrl)) {
+    return null;
+  }
   const officialDuration = track.officialDuration ?? cached.officialDuration;
   return {
     ...track,
     streamUrl: cached.streamUrl,
-    fallbackUrls: (cached.fallbackUrls || []).filter((u) => Boolean(u) && !isPreviewAudioUrl(u)),
+    fallbackUrls: (cached.fallbackUrls || []).filter(
+      (u) => Boolean(u) && !isNonAudioStreamCandidate(undefined, u)
+    ),
     ...(cached.streamHeaders ? { streamHeaders: cached.streamHeaders } : {}),
     ...(cached.streamHeadersByUrl ? { streamHeadersByUrl: cached.streamHeadersByUrl } : {}),
     ...(cached.skipSegments?.length ? { skipSegments: cached.skipSegments } : {}),
@@ -4311,6 +4153,7 @@ export async function resolveFreshBackupStreams(
     candidateVideoIds[0],
     {
       expectedTitle: track.title,
+      expectedArtist: track.artist,
       expectedDurationSec: officialDuration || (track.duration > 20 ? Math.round(track.duration) : 0),
       category: track.mood,
     }
@@ -4338,7 +4181,9 @@ export async function resolveFreshBackupStreams(
       );
       verifiedVideoIds.push(winner.vid);
       for (const u of winner.meta.urls) {
-        if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) collectedUrls.push(u);
+        if (u && !isNonAudioStreamCandidate(undefined, u) && !collectedUrls.includes(u)) {
+          collectedUrls.push(u);
+        }
       }
       if (winner.meta.duration >= 70 && !resolvedDuration) {
         resolvedDuration = winner.meta.duration;
@@ -4359,7 +4204,7 @@ export async function resolveFreshBackupStreams(
         ? multiBackup.candidateUrls
         : [multiBackupPrimary, ...(multiBackup.backupUrls || [])];
     for (const u of backupList) {
-      if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) {
+      if (u && !isNonAudioStreamCandidate(undefined, u) && !collectedUrls.includes(u)) {
         collectedUrls.push(u);
       }
     }
@@ -4414,12 +4259,14 @@ export async function resolveTrackPlayable(
 
   const keyByTitle = getTrackCacheKey(track);
   const cached = getValidCachedStreamEntry(track);
-  if (cached && !isPreviewAudioUrl(cached.streamUrl)) {
+  if (cached && !isNonAudioStreamCandidate(undefined, cached.streamUrl)) {
     const officialDuration = track.officialDuration ?? cached.officialDuration;
     return {
       ...track,
       streamUrl: cached.streamUrl,
-      fallbackUrls: (cached.fallbackUrls || []).filter((u) => Boolean(u) && !isPreviewAudioUrl(u)),
+      fallbackUrls: (cached.fallbackUrls || []).filter(
+        (u) => Boolean(u) && !isNonAudioStreamCandidate(undefined, u)
+      ),
       ...(cached.streamHeaders ? { streamHeaders: cached.streamHeaders } : {}),
       ...(cached.streamHeadersByUrl ? { streamHeadersByUrl: cached.streamHeadersByUrl } : {}),
       ...(cached.skipSegments?.length ? { skipSegments: cached.skipSegments } : {}),

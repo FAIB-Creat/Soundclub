@@ -760,6 +760,7 @@ class SoundclubAudioEngine {
     if (id !== 'PLAIN') {
       el.crossOrigin = 'anonymous';
     }
+    el.muted = false;
     el.volume = initialScale;
     (
       el as HTMLAudioElement & { preservesPitch?: boolean; webkitPreservesPitch?: boolean }
@@ -802,6 +803,20 @@ class SoundclubAudioEngine {
       const rawDur =
         Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.state.duration;
       const dur = this.getEffectiveTrackDuration(rawDur);
+      if (
+        !el.paused &&
+        (this.wantsPlay || this.userIntentPlay) &&
+        !this.hasStartedPlaybackForToken &&
+        cur > slot.resumeAtSec + 0.15
+      ) {
+        this.hasStartedPlaybackForToken = true;
+        this.introSeekResolvedForToken = true;
+        this.state.isLoading = false;
+        this.state.isPlaying = true;
+        this.clearStallWatchdog();
+        this.startTrimAndOutroMonitor();
+        this.emit();
+      }
       const isActuallyPlaying = !el.paused && !this.state.isLoading && this.state.isPlaying;
       if (isActuallyPlaying && cur > 0.5) {
         slot.resumeAtSec = cur;
@@ -890,15 +905,22 @@ class SoundclubAudioEngine {
         }
         return;
       }
-      this.clearStallWatchdog();
-      this.state.isLoading = false;
+      if (this.hasStartedPlaybackForToken) {
+        this.clearStallWatchdog();
+        this.state.isLoading = false;
+      }
       if ((this.userIntentPlay || this.wantsPlay) && el.paused && !el.ended && !slot.awaitingMetadataIntroCheck) {
         el.play()
           .then(() => {
             if (!isSlotCurrent()) return;
-            this.state.isPlaying = true;
-            this.state.isLoading = false;
-            this.emit();
+            if (this.hasStartedPlaybackForToken || (el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+              this.hasStartedPlaybackForToken = true;
+              this.state.isPlaying = true;
+              this.state.isLoading = false;
+              this.emit();
+            } else {
+              this.scheduleStallReconnectWatchdog(slot.activeToken, el.currentTime || slot.resumeAtSec, 2500);
+            }
           })
           .catch((err) => {
             if (!isSlotCurrent()) return;
@@ -931,9 +953,13 @@ class SoundclubAudioEngine {
         }
         return;
       }
+      el.muted = false;
       this.enforceSlotVolumeLock(slot);
-      this.state.isPlaying = true;
-      this.emit();
+      if (this.hasStartedPlaybackForToken || (el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+        this.hasStartedPlaybackForToken = true;
+        this.state.isPlaying = true;
+        this.emit();
+      }
     });
 
     el.addEventListener('playing', () => {
@@ -943,21 +969,29 @@ class SoundclubAudioEngine {
         }
         return;
       }
-      this.clearStallWatchdog();
       this.reconnectAttempts = 0;
       this.isFadingOutForEnd = false;
+      el.muted = false;
       if (this.needsFadeIn) {
         this.needsFadeIn = false;
         this.completeCrossfadeToIncoming(this.fadeInDurationMs, this.fadeInCurve);
       } else {
         this.enforceSlotVolumeLock(slot);
       }
-      this.hasStartedPlaybackForToken = true;
-      this.introSeekResolvedForToken = true;
-      this.state.isPlaying = true;
-      this.state.isLoading = false;
-      this.startTrimAndOutroMonitor();
-      this.emit();
+      if (this.hasStartedPlaybackForToken || (el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+        this.clearStallWatchdog();
+        this.hasStartedPlaybackForToken = true;
+        this.introSeekResolvedForToken = true;
+        this.state.isPlaying = true;
+        this.state.isLoading = false;
+        this.startTrimAndOutroMonitor();
+        this.emit();
+      } else {
+        this.state.isLoading = true;
+        this.state.isPlaying = false;
+        this.scheduleStallReconnectWatchdog(slot.activeToken, el.currentTime || slot.resumeAtSec, 2500);
+        this.emit();
+      }
     });
 
     el.addEventListener('pause', () => {
@@ -3929,12 +3963,19 @@ class SoundclubAudioEngine {
           this.stopAndResetSlot(slot);
           return;
         }
-        this.state.isPlaying = true;
-        this.state.isLoading = false;
+        if ((el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+          this.hasStartedPlaybackForToken = true;
+          this.state.isPlaying = true;
+          this.state.isLoading = false;
+        } else {
+          this.state.isLoading = true;
+          this.state.isPlaying = false;
+          this.scheduleStallReconnectWatchdog(token, el.currentTime || slot.resumeAtSec, 2500);
+        }
         this.emit();
       } else {
         this.state.isLoading = true;
-        this.scheduleStallReconnectWatchdog(token, slot.resumeAtSec, 3000);
+        this.scheduleStallReconnectWatchdog(token, slot.resumeAtSec, 2500);
         this.emit();
       }
     } catch (err) {

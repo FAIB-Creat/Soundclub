@@ -962,6 +962,34 @@ async function resolveFullAudioStreams(
     return ranked;
   };
 
+  const VIDEO_ONLY_ITAG_RE =
+    /(?:[?&]itag=)(133|134|135|136|137|138|160|242|243|244|245|246|247|248|271|278|298|299|302|303|308|313|315|394|395|396|397|398|399|400|401|402|571|694|695|696|697|698|699|700|701|702)(?:&|$)/i;
+
+  const isAudibleServerStream = (
+    mimeOrType?: string,
+    url?: string,
+    videoOnly?: boolean
+  ): boolean => {
+    if (videoOnly === true) return false;
+    if (!url || !url.startsWith('https://')) return false;
+    if (isShortPreviewAudioUrl(url)) return false;
+    if (VIDEO_ONLY_ITAG_RE.test(url)) return false;
+    const lowerUrl = url.toLowerCase();
+    if (mimeOrType) {
+      const m = mimeOrType.trim().toLowerCase();
+      if (m.startsWith('audio/')) return true;
+      if (m.startsWith('video/mp4') && (m.includes('mp4a') || m.includes('aac') || /[?&]itag=18(?:&|$)/i.test(lowerUrl))) {
+        return true;
+      }
+      if (m.includes('mpegurl') || lowerUrl.includes('.m3u8')) return true;
+      return false;
+    }
+    if (lowerUrl.includes('mime=video') && !lowerUrl.includes('itag=18') && !lowerUrl.includes('mp4a')) {
+      return false;
+    }
+    return true;
+  };
+
   const filterAndProbeStreamUrls = async (rawUrls: string[]): Promise<string[]> => {
     const allowed = Array.from(
       new Set(
@@ -969,7 +997,7 @@ async function resolveFullAudioStreams(
           (u) =>
             typeof u === 'string' &&
             u.startsWith('https://') &&
-            !isShortPreviewAudioUrl(u) &&
+            isAudibleServerStream(undefined, u) &&
             isAllowedExternalAudioUrl(u) !== null
         )
       )
@@ -1003,7 +1031,13 @@ async function resolveFullAudioStreams(
       ...PIPED_INSTANCES.map(async (base) => {
         const data = await fetchJsonWithTimeout<{
           duration?: number;
-          audioStreams?: Array<{ url?: string; bitrate?: number; mimeType?: string; format?: string }>;
+          audioStreams?: Array<{
+            url?: string;
+            bitrate?: number;
+            mimeType?: string;
+            format?: string;
+            videoOnly?: boolean;
+          }>;
         }>(`${base}/streams/${encodeURIComponent(vid)}`, RACE_TIMEOUT_MS);
         const rawDur =
           typeof data?.duration === 'number' && data.duration > 0
@@ -1017,7 +1051,8 @@ async function resolveFullAudioStreams(
             (s) =>
               typeof s.url === 'string' &&
               s.url.startsWith('https://') &&
-              !isShortPreviewAudioUrl(s.url)
+              isAudibleServerStream(s.mimeType || s.format, s.url, s.videoOnly) &&
+              (!s.mimeType || s.mimeType.toLowerCase().startsWith('audio/'))
           )
           .sort((a, b) => {
             const rankDiff =
@@ -1054,9 +1089,9 @@ async function resolveFullAudioStreams(
             (f) =>
               typeof f.url === 'string' &&
               f.url.startsWith('https://') &&
-              !isShortPreviewAudioUrl(f.url) &&
               typeof f.type === 'string' &&
-              f.type.startsWith('audio/')
+              f.type.toLowerCase().startsWith('audio/') &&
+              isAudibleServerStream(f.type, f.url)
           )
           .sort((a, b) => {
             const rankDiff =

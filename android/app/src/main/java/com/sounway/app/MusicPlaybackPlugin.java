@@ -170,8 +170,8 @@ public class MusicPlaybackPlugin extends Plugin {
         intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
         Float speedObj = call.getFloat("playbackSpeed", 1.0f);
         intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
-        Float volObj = call.getFloat("volume", 0.8f);
-        intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, volObj != null ? volObj : 0.8f);
+        Float volObj = call.getFloat("volume", 1.0f);
+        intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, volObj != null ? volObj : 1.0f);
         intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
         intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, "native");
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
@@ -243,10 +243,10 @@ public class MusicPlaybackPlugin extends Plugin {
     public void setVolume(PluginCall call) {
         Context context = getContext();
         if (context != null) {
-            Float vol = call.getFloat("volume", 0.8f);
+            Float vol = call.getFloat("volume", 1.0f);
             Intent intent = new Intent(context, MusicPlaybackService.class);
             intent.setAction(MusicPlaybackService.ACTION_SET_VOLUME);
-            intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, vol != null ? vol : 0.8f);
+            intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, vol != null ? vol : 1.0f);
             startServiceSafely(context, intent);
         }
         call.resolve();

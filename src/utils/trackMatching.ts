@@ -15,6 +15,8 @@ const TITLE_STOP_WORDS = new Set([
 
 const VERSION_MODIFIER_KEYWORDS = [
   'cover',
+  'covered',
+  'voice',
   'karaoke',
   'instrumental',
   'koplo',
@@ -36,6 +38,8 @@ const VERSION_MODIFIER_KEYWORDS = [
   'slowed',
   'reverb',
   'nightcore',
+  'pitched',
+  'chipmunk',
   '8d',
   'bass',
   'dj',
@@ -44,6 +48,7 @@ const VERSION_MODIFIER_KEYWORDS = [
   'live',
   'version',
   'versi',
+  'jedag',
 ];
 
 const GENERIC_ARTIST_NAMES = new Set([
@@ -382,11 +387,89 @@ export function isExcludedNonStudioStreamCandidate(
   if (!requestedLive && /\blive\b/i.test(candCombined)) {
     return true;
   }
-  if (!requestedRemix && /\b(remix|rmx|koplo)\b/i.test(candCombined)) {
+  if (!requestedRemix && /\b(remix|rmx|koplo|jedag)\b/i.test(candCombined)) {
     return true;
   }
-  if (!requestedCover && /\bcover\b/i.test(candCombined)) {
-    return true;
+  if (
+    !requestedCover &&
+    /\b(cover|covered|ai\s*cover|voice|versi|version|karaoke|instrumental|acoustic|akustik|slowed|reverb|sped\s*up|nightcore|pitched|chipmunk|8d)\b/i.test(
+      candCombined
+    )
+  ) {
+    if (!/\b(cover|covered|ai\s*cover|voice|versi|version|karaoke|instrumental|acoustic|akustik|slowed|reverb|sped\s*up|nightcore|pitched|chipmunk|8d)\b/i.test(expectedCombined)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+const OFFICIAL_RECORD_LABELS = [
+  'juni records',
+  'hits records',
+  'musica studios',
+  'musica studio',
+  'trinity optima',
+  'sony music',
+  'universal music',
+  'warner music',
+  'tuluscompany',
+  'tulus company',
+  'sun eater',
+  'suneater',
+  'aquarius musikindo',
+  'nagaswara',
+  'ascada musik',
+  'emotion entertainment',
+  '88rising',
+  'republic records',
+  'atlantic records',
+  'columbia records',
+  'interscope',
+  'yg entertainment',
+  'theblacklabel',
+  'vevo',
+];
+
+export function isOfficialArtistOrLabelChannel(
+  candUploader: string,
+  expectedArtist: string,
+  candTitle = ''
+): boolean {
+  const uploader = (candUploader || '').trim();
+  if (!uploader) return true;
+  const groups = extractArtistGroups(expectedArtist);
+  if (groups.length === 0) return true;
+
+  const chanTokens = tokenizeWords(uploader);
+  const chanSet = new Set(chanTokens);
+  const chanJoined = chanTokens.join('');
+  const chanLower = uploader.toLowerCase();
+
+  for (const grp of groups) {
+    const grpJoined = grp.join('');
+    if (
+      grp.every((tok) => chanSet.has(tok)) ||
+      (grpJoined.length >= 3 && chanJoined.includes(grpJoined))
+    ) {
+      return true;
+    }
+  }
+
+  if (OFFICIAL_RECORD_LABELS.some((lbl) => chanLower.includes(lbl))) {
+    const titleTokens = tokenizeWords(candTitle);
+    const titleSet = new Set(titleTokens);
+    const titleJoined = titleTokens.join('');
+    if (chanLower.includes('vevo')) return true;
+    for (const grp of groups) {
+      const grpJoined = grp.join('');
+      if (
+        grp.every((tok) => titleSet.has(tok)) ||
+        (grpJoined.length >= 3 && titleJoined.includes(grpJoined))
+      ) {
+        return true;
+      }
+    }
   }
 
   return false;
@@ -429,9 +512,9 @@ export function scoreAudioSourceAffinity(
   let delta = 0;
 
   if (/\s*-\s*topic\b/i.test(lowerUploader) || lowerUploader.endsWith('- topic')) {
-    delta += 65;
-  } else if (lowerUploader.includes('topic')) {
-    delta += 50;
+    delta += 100;
+  } else if (lowerUploader.includes('topic') || lowerUploader.includes('vevo') || lowerUploader.includes('official') || OFFICIAL_RECORD_LABELS.some((l) => lowerUploader.includes(l))) {
+    delta += 100;
   }
 
   if (lowerTitle.includes('official audio')) {
@@ -530,6 +613,10 @@ export function selectStudioAudioCandidates(
       category
     );
     if (baseScore < 0) continue;
+
+    if (!isOfficialArtistOrLabelChannel(item.uploader, expectedArtist, item.title)) {
+      continue;
+    }
 
     if (
       isExcludedNonStudioStreamCandidate(
