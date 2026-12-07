@@ -115,39 +115,31 @@ const EFFECT_CARDS: Array<{
   { id: 'bass_boost', label: 'Bass Boost', caption: 'Sub-Bass 65Hz +7dB • Mode Jedag-Jedug' },
 ];
 
-function parseHexRgb(hex: string): { r: number; g: number; b: number } {
-  const clean = hex.replace('#', '');
-  if (clean.length === 3) {
-    return {
-      r: parseInt(clean[0] + clean[0], 16) || 160,
-      g: parseInt(clean[1] + clean[1], 16) || 160,
-      b: parseInt(clean[2] + clean[2], 16) || 180,
-    };
-  }
-  if (clean.length === 6) {
-    return {
-      r: parseInt(clean.slice(0, 2), 16) || 160,
-      g: parseInt(clean.slice(2, 4), 16) || 160,
-      b: parseInt(clean.slice(4, 6), 16) || 180,
-    };
-  }
-  return { r: 160, g: 160, b: 185 };
-}
-
-function rgbaStr({ r, g, b }: { r: number; g: number; b: number }, alpha: number): string {
-  return `rgba(${Math.max(0, Math.min(255, Math.round(r)))}, ${Math.max(
-    0,
-    Math.min(255, Math.round(g))
-  )}, ${Math.max(0, Math.min(255, Math.round(b)))}, ${alpha})`;
-}
-
-interface AuroraRipple {
-  x: number;
-  y: number;
-  radius: number;
-  maxRadius: number;
-  alpha: number;
-}
+const AURORA_BAR_CONFIGS = [
+  { maxHeightPct: 34, anim: 'eq-bar-1', delayOffset: 0 },
+  { maxHeightPct: 46, anim: 'eq-bar-3', delayOffset: 110 },
+  { maxHeightPct: 58, anim: 'eq-bar-2', delayOffset: 220 },
+  { maxHeightPct: 72, anim: 'eq-bar-4', delayOffset: 80 },
+  { maxHeightPct: 84, anim: 'eq-bar-5', delayOffset: 190 },
+  { maxHeightPct: 68, anim: 'eq-bar-1', delayOffset: 300 },
+  { maxHeightPct: 90, anim: 'eq-bar-3', delayOffset: 140 },
+  { maxHeightPct: 78, anim: 'eq-bar-2', delayOffset: 250 },
+  { maxHeightPct: 96, anim: 'eq-bar-5', delayOffset: 60 },
+  { maxHeightPct: 86, anim: 'eq-bar-4', delayOffset: 170 },
+  { maxHeightPct: 100, anim: 'eq-bar-1', delayOffset: 280 },
+  { maxHeightPct: 94, anim: 'eq-bar-2', delayOffset: 90 },
+  { maxHeightPct: 100, anim: 'eq-bar-5', delayOffset: 200 },
+  { maxHeightPct: 88, anim: 'eq-bar-3', delayOffset: 310 },
+  { maxHeightPct: 96, anim: 'eq-bar-4', delayOffset: 120 },
+  { maxHeightPct: 78, anim: 'eq-bar-1', delayOffset: 230 },
+  { maxHeightPct: 90, anim: 'eq-bar-2', delayOffset: 70 },
+  { maxHeightPct: 68, anim: 'eq-bar-5', delayOffset: 180 },
+  { maxHeightPct: 84, anim: 'eq-bar-3', delayOffset: 290 },
+  { maxHeightPct: 72, anim: 'eq-bar-4', delayOffset: 100 },
+  { maxHeightPct: 58, anim: 'eq-bar-1', delayOffset: 210 },
+  { maxHeightPct: 46, anim: 'eq-bar-2', delayOffset: 130 },
+  { maxHeightPct: 34, anim: 'eq-bar-5', delayOffset: 240 },
+] as const;
 
 function SmoothLiquidAuroraWave({
   trackId,
@@ -156,7 +148,6 @@ function SmoothLiquidAuroraWave({
   paused = false,
   effect,
   glowColor,
-  onBassBeat,
 }: {
   trackId: string;
   isPlaying: boolean;
@@ -164,443 +155,76 @@ function SmoothLiquidAuroraWave({
   paused?: boolean;
   effect: SoundEffectMode;
   glowColor: string;
-  onBassBeat?: (intensity: number) => void;
 }) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const phaseRef = useRef(0);
-  const orbSpringRef = useRef({ scale: 1, vel: 0 });
-  const pointerOffsetRef = useRef({ x: 0, y: 0, active: false });
-  const ripplesRef = useRef<AuroraRipple[]>([]);
-  const smoothedBandsRef = useRef([0.25, 0.25, 0.25]);
-  const bassPulseRef = useRef(1);
-  const blinkTimerRef = useRef(0);
-  const lastRippleAtRef = useRef(0);
-  const wasLoadingRef = useRef(isLoading);
-  const prevTrackIdRef = useRef(trackId);
-  const burstEnergyRef = useRef(0);
-  const onBassBeatRef = useRef(onBassBeat);
-  useEffect(() => {
-    onBassBeatRef.current = onBassBeat;
-  }, [onBassBeat]);
+  const activeAnimating = isPlaying && !isLoading && !paused;
+  const durationSec =
+    effect === 'sped_up'
+      ? 0.44
+      : effect === 'slowed_reverb'
+      ? 1.05
+      : effect === 'bass_boost'
+      ? 0.54
+      : 0.72;
 
-  const triggerRippleAndHaptic = (clientX: number, clientY: number, vibrateMs = 15) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = Math.max(24, Math.min(rect.width - 24, clientX - rect.left));
-    const y = Math.max(16, Math.min(rect.height - 16, clientY - rect.top));
-
-    ripplesRef.current.push(
-      { x, y, radius: 10, maxRadius: 86, alpha: 0.78 },
-      { x, y, radius: 4, maxRadius: 56, alpha: 0.55 }
-    );
-    if (ripplesRef.current.length > 10) {
-      ripplesRef.current = ripplesRef.current.slice(-10);
-    }
-
-    orbSpringRef.current.vel += 0.24;
-
-    if (vibrateMs > 0 && typeof window !== 'undefined' && navigator.vibrate) {
+  const triggerHapticTap = () => {
+    if (typeof window !== 'undefined' && navigator.vibrate) {
       try {
-        navigator.vibrate(vibrateMs);
+        navigator.vibrate(12);
       } catch {
         // ignore unsupported vibrate environments
       }
     }
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const dx = Math.max(-44, Math.min(44, e.clientX - rect.left - rect.width / 2));
-    const dy = Math.max(-14, Math.min(14, e.clientY - rect.top - rect.height / 2));
-    pointerOffsetRef.current = { x: dx * 0.45, y: dy * 0.45, active: true };
-    triggerRippleAndHaptic(e.clientX, e.clientY, 15);
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!pointerOffsetRef.current.active) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const dx = Math.max(-48, Math.min(48, e.clientX - rect.left - rect.width / 2));
-    const dy = Math.max(-16, Math.min(16, e.clientY - rect.top - rect.height / 2));
-    pointerOffsetRef.current.x = dx * 0.45;
-    pointerOffsetRef.current.y = dy * 0.45;
-
-    const now = performance.now();
-    if (now - lastRippleAtRef.current > 110) {
-      lastRippleAtRef.current = now;
-      triggerRippleAndHaptic(e.clientX, e.clientY, 0);
-    }
-  };
-
-  const handlePointerUp = () => {
-    pointerOffsetRef.current.active = false;
-  };
-
-  useEffect(() => {
-    // Pulse Jelly Wave gently whenever a new song enters
-    if (prevTrackIdRef.current !== trackId) {
-      prevTrackIdRef.current = trackId;
-      burstEnergyRef.current = 0.85;
-      orbSpringRef.current.vel += 0.26;
-      ripplesRef.current.push(
-        { x: 190, y: 46, radius: 10, maxRadius: 135, alpha: 0.65 },
-        { x: 190, y: 46, radius: 4, maxRadius: 85, alpha: 0.45 }
-      );
-      if (ripplesRef.current.length > 10) {
-        ripplesRef.current = ripplesRef.current.slice(-10);
-      }
-    }
-  }, [trackId]);
-
-  useEffect(() => {
-    // When loading finishes and first beat drops, burst outward with luminous energy!
-    if (wasLoadingRef.current && !isLoading && isPlaying) {
-      burstEnergyRef.current = 1;
-      orbSpringRef.current.vel += 0.34;
-      ripplesRef.current.push(
-        { x: 190, y: 46, radius: 14, maxRadius: 150, alpha: 0.85 },
-        { x: 190, y: 46, radius: 6, maxRadius: 98, alpha: 0.68 }
-      );
-    }
-    wasLoadingRef.current = isLoading;
-  }, [isLoading, isPlaying]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    let rafId = 0;
-    const cssWidth = 380;
-    const cssHeight = 92;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = cssWidth * dpr;
-    canvas.height = cssHeight * dpr;
-
-    const baseRgb = parseHexRgb(glowColor);
-    const silkHighlight = {
-      r: Math.min(255, baseRgb.r * 0.65 + 115),
-      g: Math.min(255, baseRgb.g * 0.65 + 115),
-      b: Math.min(255, baseRgb.b * 0.65 + 125),
-    };
-    const auroraAccent = {
-      r: Math.min(255, baseRgb.b * 0.45 + baseRgb.r * 0.55 + 45),
-      g: Math.min(255, baseRgb.r * 0.35 + baseRgb.g * 0.65 + 55),
-      b: Math.min(255, baseRgb.g * 0.35 + baseRgb.b * 0.65 + 90),
-    };
-
-    let orbOffsetX = 0;
-    let orbOffsetY = 0;
-
-    const drawSmoothSilkWave = (
-      amplitude: number,
-      frequency: number,
-      phaseShift: number,
-      verticalBias: number,
-      topColor: string,
-      bottomColor: string
-    ) => {
-      const steps = 42;
-      const centerY = cssHeight * 0.52 + verticalBias;
-      const pts: Array<{ x: number; y: number }> = [];
-
-      for (let i = 0; i <= steps; i++) {
-        const norm = i / steps;
-        const x = norm * cssWidth;
-        const edgeFade = Math.pow(Math.sin(norm * Math.PI), 1.35);
-        const harmonic =
-          Math.sin(norm * Math.PI * frequency + phaseShift) * 0.68 +
-          Math.sin(norm * Math.PI * (frequency * 1.65) - phaseShift * 0.72) * 0.32;
-        const y = centerY + harmonic * amplitude * edgeFade;
-        pts.push({ x, y });
-      }
-
-      ctx.beginPath();
-      ctx.moveTo(0, cssHeight);
-      ctx.lineTo(pts[0].x, pts[0].y);
-
-      for (let i = 0; i < pts.length - 1; i++) {
-        const midX = (pts[i].x + pts[i + 1].x) * 0.5;
-        const midY = (pts[i].y + pts[i + 1].y) * 0.5;
-        ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
-      }
-
-      const last = pts[pts.length - 1];
-      ctx.lineTo(last.x, last.y);
-      ctx.lineTo(cssWidth, cssHeight);
-      ctx.closePath();
-
-      const grad = ctx.createLinearGradient(0, centerY - amplitude - 10, 0, cssHeight);
-      grad.addColorStop(0, topColor);
-      grad.addColorStop(0.55, bottomColor);
-      grad.addColorStop(1, 'rgba(10, 10, 12, 0)');
-      ctx.fillStyle = grad;
-      ctx.fill();
-
-      // Luminous top silk edge contour
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 0; i < pts.length - 1; i++) {
-        const midX = (pts[i].x + pts[i + 1].x) * 0.5;
-        const midY = (pts[i].y + pts[i + 1].y) * 0.5;
-        ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
-      }
-      ctx.lineTo(last.x, last.y);
-      ctx.strokeStyle = topColor;
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-    };
-
-    const tick = () => {
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      ctx.clearRect(0, 0, cssWidth, cssHeight);
-
-      const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      const speedMult = isLoading
-        ? 0.42
-        : effect === 'sped_up'
-        ? 1.38
-        : effect === 'slowed_reverb'
-        ? 0.55
-        : effect === 'bass_boost'
-        ? 1.08
-        : 0.92;
-      phaseRef.current += isPlaying || isLoading ? speedMult * 0.042 : 0.01;
-      const t = phaseRef.current;
-
-      burstEnergyRef.current *= 0.92;
-      const burst = burstEnergyRef.current;
-
-      const realLevels = soundclubEngine.getSpectrumLevels(24);
-      let lowTarget = 0.14;
-      let midTarget = 0.12;
-      let highTarget = 0.1;
-
-      if (isLoading) {
-        // Calm graceful undulating water surface while buffering audio
-        lowTarget = 0.14 + Math.sin(t * 1.4) * 0.04;
-        midTarget = 0.12 + Math.cos(t * 1.1) * 0.035;
-        highTarget = 0.1 + Math.sin(t * 1.7 + 1.0) * 0.03;
-      } else if (!reducedMotion && isPlaying && realLevels.length >= 24) {
-        lowTarget = realLevels.slice(0, 6).reduce((a, b) => a + b, 0) / 6;
-        midTarget = realLevels.slice(6, 15).reduce((a, b) => a + b, 0) / 9;
-        highTarget = realLevels.slice(15, 24).reduce((a, b) => a + b, 0) / 9;
-      } else if (isPlaying) {
-        const beat = Math.pow(Math.max(0, Math.sin(t * 2.7)), 2);
-        lowTarget = 0.36 + beat * 0.44;
-        midTarget = 0.28 + (Math.sin(t * 1.9 + 1.1) * 0.5 + 0.5) * 0.34;
-        highTarget = 0.22 + (Math.cos(t * 2.4 + 0.5) * 0.5 + 0.5) * 0.28;
-      }
-
-      const bands = smoothedBandsRef.current;
-      bands[0] += (lowTarget - bands[0]) * 0.14;
-      bands[1] += (midTarget - bands[1]) * 0.16;
-      bands[2] += (highTarget - bands[2]) * 0.18;
-
-      const bassIntensity = isLoading
-        ? 0.08 + Math.sin(t * 2.0) * 0.04
-        : isPlaying
-        ? Math.min(1.15, bands[0] * (effect === 'bass_boost' ? 1.25 : 1.0) + burst * 0.45)
-        : 0;
-      bassPulseRef.current += (1 + bassIntensity * 0.045 - bassPulseRef.current) * 0.2;
-      onBassBeatRef.current?.(bassPulseRef.current);
-
-      // 1. Three Flowing Translucent Silk Layers with additive 'lighter' blending
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-
-      const ampBoost = isLoading ? 0.46 : isPlaying ? 1 + burst * 0.55 : 0.38;
-      drawSmoothSilkWave(
-        (14 + bands[0] * 24) * ampBoost,
-        isLoading ? 1.6 : 2.1,
-        t * 1.35,
-        4,
-        rgbaStr(baseRgb, isLoading ? 0.34 : isPlaying ? 0.52 : 0.22),
-        rgbaStr(baseRgb, isLoading ? 0.12 : 0.14)
-      );
-      drawSmoothSilkWave(
-        (11 + bands[1] * 20) * ampBoost,
-        isLoading ? 2.2 : 3.0,
-        -t * 1.75 + 1.8,
-        0,
-        rgbaStr(auroraAccent, isLoading ? 0.3 : isPlaying ? 0.44 : 0.18),
-        rgbaStr(auroraAccent, 0.12)
-      );
-      drawSmoothSilkWave(
-        (8 + bands[2] * 17) * ampBoost,
-        isLoading ? 2.6 : 3.8,
-        t * 2.15 + 3.4,
-        -3,
-        rgbaStr(silkHighlight, isLoading ? 0.26 : isPlaying ? 0.38 : 0.15),
-        rgbaStr(silkHighlight, 0.08)
-      );
-
-      // 2. Interactive Tap/Drag & First-Beat Aurora Ripple Bursts
-      const nextRipples: AuroraRipple[] = [];
-      for (const rp of ripplesRef.current) {
-        rp.radius += (rp.maxRadius - rp.radius) * 0.11 + 1.2;
-        rp.alpha *= 0.91;
-        if (rp.alpha > 0.02 && rp.radius < rp.maxRadius) {
-          ctx.beginPath();
-          ctx.arc(rp.x, rp.y, rp.radius, 0, Math.PI * 2);
-          ctx.strokeStyle = rgbaStr(silkHighlight, rp.alpha);
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          nextRipples.push(rp);
-        }
-      }
-      ripplesRef.current = nextRipples;
-      ctx.restore();
-
-      // 3. Elastic Spring Physics for Center Floating Glass Beat-Orb
-      const targetScale = 1 + bassIntensity * 0.22;
-      const spring = orbSpringRef.current;
-      const force = (targetScale - spring.scale) * 0.22;
-      spring.vel = (spring.vel + force) * 0.74;
-      spring.scale = Math.max(0.88, Math.min(1.45, spring.scale + spring.vel));
-
-      const targetOffX = pointerOffsetRef.current.active ? pointerOffsetRef.current.x : 0;
-      const targetOffY = pointerOffsetRef.current.active ? pointerOffsetRef.current.y : 0;
-      orbOffsetX += (targetOffX - orbOffsetX) * 0.18;
-      orbOffsetY += (targetOffY - orbOffsetY) * 0.18;
-
-      const orbX = cssWidth * 0.5 + orbOffsetX;
-      const orbY = cssHeight * 0.5 + Math.sin(t * 2.1) * 2.6 + orbOffsetY;
-      const orbRadius = 18.5 * spring.scale;
-
-      // Ambient outer aura behind glass orb
-      const auraGrad = ctx.createRadialGradient(orbX, orbY, orbRadius * 0.4, orbX, orbY, orbRadius * 2.1);
-      auraGrad.addColorStop(0, rgbaStr(silkHighlight, isPlaying ? 0.38 : 0.18));
-      auraGrad.addColorStop(0.6, rgbaStr(baseRgb, isPlaying ? 0.18 : 0.08));
-      auraGrad.addColorStop(1, 'rgba(10, 10, 12, 0)');
-      ctx.fillStyle = auraGrad;
-      ctx.beginPath();
-      ctx.arc(orbX, orbY, orbRadius * 2.1, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Frosted translucent glass sphere body
-      ctx.save();
-      const glassGrad = ctx.createRadialGradient(
-        orbX - orbRadius * 0.32,
-        orbY - orbRadius * 0.35,
-        orbRadius * 0.12,
-        orbX,
-        orbY,
-        orbRadius
-      );
-      glassGrad.addColorStop(0, 'rgba(255, 255, 255, 0.52)');
-      glassGrad.addColorStop(0.45, rgbaStr(silkHighlight, 0.28));
-      glassGrad.addColorStop(0.85, rgbaStr(baseRgb, 0.22));
-      glassGrad.addColorStop(1, 'rgba(255, 255, 255, 0.14)');
-
-      ctx.shadowBlur = 18;
-      ctx.shadowColor = rgbaStr(baseRgb, 0.55);
-      ctx.beginPath();
-      ctx.arc(orbX, orbY, orbRadius, 0, Math.PI * 2);
-      ctx.fillStyle = glassGrad;
-      ctx.fill();
-
-      // Crisp specular glass rim
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.58)';
-      ctx.lineWidth = 1.25;
-      ctx.stroke();
-
-      // Top-left frosted crescent sheen
-      ctx.beginPath();
-      ctx.arc(orbX, orbY, orbRadius * 0.76, Math.PI * 1.12, Math.PI * 1.68);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-      ctx.lineWidth = 1.6;
-      ctx.lineCap = 'round';
-      ctx.stroke();
-
-      // Minimalist softly blinking glowing eyes inside glass orb
-      blinkTimerRef.current += 1;
-      const blinkCycle = blinkTimerRef.current % 210;
-      const isBlinking = blinkCycle > 198;
-      const eyeOffsetX = 5.4 * Math.min(1.15, spring.scale);
-      const eyeY = orbY - 0.5;
-
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
-      ctx.lineCap = 'round';
-
-      if (isLoading || !isPlaying || effect === 'slowed_reverb') {
-        // Gentle curved resting/dreamy eyes
-        ctx.lineWidth = 1.7;
-        ctx.beginPath();
-        ctx.arc(orbX - eyeOffsetX, eyeY + 1, 2.5, Math.PI * 1.15, Math.PI * 1.85);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(orbX + eyeOffsetX, eyeY + 1, 2.5, Math.PI * 1.15, Math.PI * 1.85);
-        ctx.stroke();
-      } else if (isBlinking) {
-        // Smooth blink line
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.moveTo(orbX - eyeOffsetX - 2.2, eyeY);
-        ctx.lineTo(orbX - eyeOffsetX + 2.2, eyeY);
-        ctx.moveTo(orbX + eyeOffsetX - 2.2, eyeY);
-        ctx.lineTo(orbX + eyeOffsetX + 2.2, eyeY);
-        ctx.stroke();
-      } else {
-        // Minimalist luminous pill eyes
-        const eyeHeight = effect === 'sped_up' ? 5.2 : 4.2;
-        const eyeWidth = effect === 'bass_boost' ? 3.2 : 2.6;
-        const drawPillEye = (cx: number, cy: number) => {
-          ctx.beginPath();
-          ctx.roundRect(cx - eyeWidth / 2, cy - eyeHeight / 2, eyeWidth, eyeHeight, eyeWidth / 2);
-          ctx.fill();
-        };
-        drawPillEye(orbX - eyeOffsetX, eyeY);
-        drawPillEye(orbX + eyeOffsetX, eyeY);
-      }
-
-      ctx.restore();
-      ctx.restore();
-    };
-
-    const redraw = () => {
-      if (document.visibilityState === 'hidden') return;
-      tick();
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        redraw();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    redraw();
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [trackId, isPlaying, isLoading, paused, effect, glowColor]);
-
   return (
     <div className="w-full flex flex-col items-center justify-center py-0.5 select-none">
-      <canvas
-        ref={canvasRef}
+      <div
+        key={trackId}
         role="button"
         tabIndex={0}
-        aria-label="Smooth Liquid Aurora Visualizer - Sentuh atau geser orb cahaya"
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        onPointerLeave={handlePointerUp}
+        aria-label="Smooth Liquid Aurora Equalizer"
+        onClick={triggerHapticTap}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
-            const rect = e.currentTarget.getBoundingClientRect();
-            triggerRippleAndHaptic(rect.left + rect.width / 2, rect.top + rect.height / 2, 15);
+            triggerHapticTap();
           }
         }}
-        className="w-full max-w-[380px] h-[92px] mx-auto cursor-pointer touch-none"
-      />
+        className="relative w-full max-w-[340px] h-[72px] mx-auto px-4 flex items-center justify-center gap-[5px] cursor-pointer active:scale-[0.98] transition-transform duration-150"
+      >
+        {/* Subtle static ambient aura glow behind GPU waveform bars */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-8 inset-y-2 rounded-full blur-2xl transition-opacity duration-300"
+          style={{
+            background: `radial-gradient(ellipse at center, ${glowColor}55 0%, transparent 72%)`,
+            opacity: activeAnimating ? 0.85 : 0.25,
+          }}
+        />
+        {AURORA_BAR_CONFIGS.map((bar, idx) => {
+          const isCenterPeak = idx >= 9 && idx <= 13;
+          return (
+            <span
+              key={idx}
+              aria-hidden="true"
+              className="relative w-[3.5px] rounded-full origin-center transition-opacity duration-200"
+              style={{
+                height: `${Math.round(bar.maxHeightPct * 0.56)}px`,
+                background: isCenterPeak
+                  ? `linear-gradient(to top, ${glowColor}, #FFFFFF)`
+                  : `linear-gradient(to top, ${glowColor}CC, #F4F4F5)`,
+                opacity: activeAnimating ? (isCenterPeak ? 0.96 : 0.82) : 0.32,
+                willChange: 'transform',
+                animationName: bar.anim,
+                animationDuration: `${(durationSec + (idx % 3) * 0.08).toFixed(2)}s`,
+                animationTimingFunction: 'ease-in-out',
+                animationIterationCount: 'infinite',
+                animationDelay: `${bar.delayOffset}ms`,
+                animationPlayState: activeAnimating ? 'running' : 'paused',
+              }}
+            />
+          );
+        })}
+      </div>
       <div className="h-4 flex items-center justify-center">
         <AnimatePresence>
           {isLoading && (

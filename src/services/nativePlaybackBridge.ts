@@ -61,6 +61,7 @@ interface MusicPlaybackPluginInterface {
     url: string;
     backupUrls?: string[];
     headers?: Record<string, string>;
+    userAgent?: string;
     title: string;
     artist: string;
     album: string;
@@ -122,7 +123,7 @@ interface SoundwayBackgroundPluginInterface {
 const MusicPlayback = registerPlugin<MusicPlaybackPluginInterface>('MusicPlayback');
 const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground');
 
-const NATIVE_FAILOVER_WATCHDOG_MS = 1800;
+const NATIVE_FAILOVER_WATCHDOG_MS = 8000;
 const HTML5_LOAD_TIMEOUT_MS = 4500;
 const HTML5_STALL_WATCHDOG_MS = 2800;
 const USER_TOGGLE_GUARD_MS = 450;
@@ -319,7 +320,7 @@ function ensureFallbackHtmlAudio(): HTMLAudioElement | null {
     audio.preload = 'auto';
     audio.muted = false;
     audio.volume = 1.0;
-    // Never set crossOrigin on failover HTML5 audio so JioSaavn/SoundCloud/YouTube/Bilibili CDN streams always load cleanly
+    // Never set crossOrigin on failover HTML5 audio so JioSaavn/SoundCloud/YouTube CDN streams always load cleanly
     audio.removeAttribute('crossorigin');
     fallbackAudioEl = audio;
   }
@@ -688,7 +689,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       ) {
         return;
       }
-      // Native MediaPlayer stalled/muted for 1800ms -> immediately failover same URL to unlocked HTMLAudioElement
+      // Native MediaPlayer stalled/muted for 8000ms -> failover same URL to unlocked HTMLAudioElement
       recordCandidateDiagnostic(
         idx,
         targetUrl,
@@ -699,11 +700,15 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
     }, NATIVE_FAILOVER_WATCHDOG_MS);
   }
 
+  const targetUserAgent =
+    targetHeaders?.['User-Agent'] || targetHeaders?.['user-agent'] || '';
+
   try {
     await MusicPlayback.play({
       url: targetUrl,
       backupUrls: [],
       ...(targetHeaders ? { headers: targetHeaders } : {}),
+      ...(targetUserAgent ? { userAgent: targetUserAgent } : {}),
       title: track.title || 'Soundway',
       artist: track.artist || 'Pemutar Musik',
       album: track.album || 'Soundway',
@@ -762,6 +767,7 @@ export async function playNativeStream(options: {
 
   activeEngine = 'native';
   nativeConfirmedPlaying = false;
+  lastUserToggleAt = 0;
   diagnosticReasons = [];
   hasSyncedTrackInSession = true;
   lastLyricSent = '';

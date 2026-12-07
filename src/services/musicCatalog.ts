@@ -69,10 +69,10 @@ const INVIDIOUS_INSTANCES = [
   'https://yewtu.be',
 ];
 
-const PARALLEL_RACE_TIMEOUT_MS = 3800;
+const PARALLEL_RACE_TIMEOUT_MS = 6000;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 3 * 60 * 60 * 1000;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_clean';
+const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_final';
 
 interface CachedStreamEntry {
   streamUrl: string;
@@ -3835,7 +3835,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       : undefined
   );
 
-  // 2. Client-side Multi-Source First-Winner Parallel Race (YouTube IOS HLS/TV, Bilibili, Invidious Pool, Piped, JioSaavn)
+  // 2. Client-side Multi-Source First-Winner Parallel Race (YouTube ANDROID_VR/IOS, SoundCloud v2, Healthy Invidious/Piped)
   let resolvedStreamHeaders: Record<string, string> | undefined;
   let resolvedStreamHeadersByUrl: Record<string, Record<string, string>> | undefined;
   let resolvedSkipSegments: Array<{ start: number; end: number }> | undefined;

@@ -414,7 +414,8 @@ export default function App() {
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
         HOME_VIRAL_CACHE_KEY,
-        'soundway_stream_cache_v466_clean',
+        'soundway_stream_cache_v466_final',
+        'soundway_yt_vr_visitor_data_v1',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {

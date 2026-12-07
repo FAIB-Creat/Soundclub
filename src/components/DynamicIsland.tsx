@@ -68,7 +68,7 @@ function FluidSpectrumWaveform({
       : effect === 'bass_boost'
       ? '0.52s'
       : '0.66s';
-  const eqAnimNames = ['eq-bar-1', 'eq-bar-2', 'eq-bar-3', 'eq-bar-2', 'eq-bar-1'];
+  const eqAnimNames = ['eq-bar-1', 'eq-bar-2', 'eq-bar-3', 'eq-bar-4', 'eq-bar-5'];
 
   return (
     <span
@@ -85,9 +85,9 @@ function FluidSpectrumWaveform({
                 ? '#FFFFFF'
                 : `linear-gradient(to top, ${glowColor}, #F4F4F5)`,
             boxShadow: activeAnimating ? `0 0 8px ${glowColor}C0` : 'none',
-            opacity: activeAnimating ? 0.96 : 0.38,
-            transform: activeAnimating ? undefined : 'scaleY(0.28)',
-            animationName: activeAnimating ? eqAnimNames[idx % eqAnimNames.length] : 'none',
+            opacity: activeAnimating ? 0.96 : 0.36,
+            willChange: 'transform',
+            animationName: eqAnimNames[idx % eqAnimNames.length],
             animationDuration: speedClass,
             animationTimingFunction: 'ease-in-out',
             animationIterationCount: 'infinite',

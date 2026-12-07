@@ -65,7 +65,7 @@ function LiveMicroEqualizer({
       : effect === 'bass_boost'
       ? '0.52s'
       : '0.68s';
-  const eqAnimNames = ['eq-bar-1', 'eq-bar-2', 'eq-bar-3', 'eq-bar-2'];
+  const eqAnimNames = ['eq-bar-1', 'eq-bar-2', 'eq-bar-3', 'eq-bar-4'];
 
   return (
     <span
@@ -78,9 +78,9 @@ function LiveMicroEqualizer({
           className="w-[2px] h-full rounded-full origin-bottom transition-opacity duration-200"
           style={{
             background: `linear-gradient(to top, ${glowColor}, #F4F4F5)`,
-            opacity: activeAnimating ? 0.95 : 0.38,
-            transform: activeAnimating ? undefined : 'scaleY(0.28)',
-            animationName: activeAnimating ? eqAnimNames[idx % eqAnimNames.length] : 'none',
+            opacity: activeAnimating ? 0.95 : 0.36,
+            willChange: 'transform',
+            animationName: eqAnimNames[idx % eqAnimNames.length],
             animationDuration: speedClass,
             animationTimingFunction: 'ease-in-out',
             animationIterationCount: 'infinite',

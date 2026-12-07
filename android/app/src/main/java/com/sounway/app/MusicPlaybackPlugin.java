@@ -112,6 +112,10 @@ public class MusicPlaybackPlugin extends Plugin {
         if (headersObj != null) {
             intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
         }
+        String userAgent = call.getString("userAgent", "");
+        if (userAgent != null && !userAgent.trim().isEmpty()) {
+            intent.putExtra(MusicPlaybackService.EXTRA_USER_AGENT, userAgent.trim());
+        }
 
         startServiceSafely(context, intent);
         call.resolve();

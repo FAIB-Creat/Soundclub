@@ -98,6 +98,7 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_STREAM_URL = "streamUrl";
     public static final String EXTRA_BACKUP_URLS = "backupUrls";
     public static final String EXTRA_HEADERS = "streamHeaders";
+    public static final String EXTRA_USER_AGENT = "userAgent";
     public static final String EXTRA_IS_PLAYING = "isPlaying";
     public static final String EXTRA_POSITION_MS = "positionMs";
     public static final String EXTRA_DURATION_MS = "durationMs";
@@ -204,7 +205,7 @@ public class MusicPlaybackService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
 
-    private static final long PREPARE_TIMEOUT_MS = 6000L;
+    private static final long PREPARE_TIMEOUT_MS = 8000L;
 
     private MediaPlayer nativePlayer;
     private boolean nativePlayerPrepared = false;
@@ -219,6 +220,7 @@ public class MusicPlaybackService extends Service {
     private String currentStreamUrl = "";
     private final List<String> streamCandidates = new ArrayList<>();
     private final Map<String, String> currentStreamHeaders = new HashMap<>();
+    private String currentStreamUserAgent = "";
     private int currentCandidateIndex = 0;
 
     private String currentLyricLine = "";
@@ -554,6 +556,8 @@ public class MusicPlaybackService extends Service {
         String streamUrl = intent.getStringExtra(EXTRA_STREAM_URL);
         ArrayList<String> backupUrls = intent.getStringArrayListExtra(EXTRA_BACKUP_URLS);
         applyStreamHeadersJson(intent.getStringExtra(EXTRA_HEADERS));
+        String explicitUa = intent.getStringExtra(EXTRA_USER_AGENT);
+        currentStreamUserAgent = explicitUa != null ? explicitUa.trim() : "";
         long positionMs = Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L));
         long durationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
         float speed = intent.getFloatExtra(EXTRA_SPEED, 1.0f);
@@ -1137,9 +1141,9 @@ public class MusicPlaybackService extends Service {
                 headers.put("Referer", "https://soundcloud.com/");
             } else if (streamUrl.contains("music.163.com") || streamUrl.contains("126.net")) {
                 headers.put("Referer", "https://music.163.com/");
-            } else if (streamUrl.contains("bilivideo.") || streamUrl.contains("bilibili.com")) {
-                headers.put("Referer", "https://www.bilibili.com/");
-                headers.put("Origin", "https://www.bilibili.com");
+            }
+            if (currentCandidateIndex == 0 && currentStreamUserAgent != null && !currentStreamUserAgent.isEmpty()) {
+                headers.put("User-Agent", currentStreamUserAgent);
             }
             if (!currentStreamHeaders.isEmpty() && currentCandidateIndex == 0) {
                 headers.putAll(currentStreamHeaders);
@@ -1255,7 +1259,7 @@ public class MusicPlaybackService extends Service {
                     isLoading = false;
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
-                    emitStateToBridge("ERROR", "MediaPlayer prepare timeout (6000ms)");
+                    emitStateToBridge("ERROR", "MediaPlayer prepare timeout (8000ms)");
                 }
             };
             mainHandler.postDelayed(prepareTimeoutRunnable, PREPARE_TIMEOUT_MS);
