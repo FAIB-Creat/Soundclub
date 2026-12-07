@@ -28,7 +28,13 @@ import {
 function isPreviewAudioUrl(url: string): boolean {
   if (!url) return false;
   const lower = url.toLowerCase();
-  return lower.includes('itunes.apple.com') || lower.includes('audio-ssl.itunes.apple.com');
+  return (
+    lower.includes('itunes.apple.com') ||
+    lower.includes('audio-ssl.itunes.apple.com') ||
+    lower.includes('dzcdn.net') ||
+    lower.includes('cdnt-preview') ||
+    lower.includes('cdns-preview')
+  );
 }
 
 const STORAGE_8D_KEY = 'soundway_8d_enabled';
@@ -2606,17 +2612,16 @@ class SoundclubAudioEngine {
   }
 
   private buildCandidateUrls(track: Track): string[] {
-    const rawList = [
+    const rawFiltered = [
       track.streamUrl,
       ...(track.fallbackUrls || []),
-    ].filter(
-      (u): u is string =>
-        Boolean(u) &&
-        !isPreviewAudioUrl(u) &&
-        !u.includes('dzcdn.net') &&
-        !u.includes('cdnt-preview') &&
-        !u.includes('cdns-preview')
-    );
+    ].filter((u): u is string => Boolean(u));
+
+    // Prioritize full-track streams first, followed by Deezer/iTunes guaranteed backups
+    const rawList = [
+      ...rawFiltered.filter((u) => !isPreviewAudioUrl(u)),
+      ...rawFiltered.filter((u) => isPreviewAudioUrl(u)),
+    ];
 
     const uniqueRaw = Array.from(new Set(rawList));
     const urls: string[] = [];
@@ -3641,18 +3646,17 @@ class SoundclubAudioEngine {
     this.ytCandidateIndex = 0;
 
     if (isNativeAndroidPlatform()) {
-      const nativeUrls = Array.from(
+      const rawNativeUrls = Array.from(
         new Set(
           [track.streamUrl, ...(track.fallbackUrls || [])].filter(
-            (u): u is string =>
-              Boolean(u) &&
-              /^https?:\/\//i.test(u) &&
-              !u.includes('dzcdn.net') &&
-              !u.includes('cdnt-preview') &&
-              !u.includes('cdns-preview')
+            (u): u is string => Boolean(u) && /^https?:\/\//i.test(u)
           )
         )
       );
+      const nativeUrls = [
+        ...rawNativeUrls.filter((u) => !isPreviewAudioUrl(u)),
+        ...rawNativeUrls.filter((u) => isPreviewAudioUrl(u)),
+      ];
       if (nativeUrls.length === 0 && this.backupStreamResolver) {
         const backup = await this.backupStreamResolver(track).catch(() => null);
         if (token !== this.activePlaybackToken) return;

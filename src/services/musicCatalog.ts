@@ -3700,8 +3700,18 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
           officialDuration = Math.round(json.officialDuration);
         }
         if (Array.isArray(json.urls)) {
+          const fullUrls: string[] = [];
+          const previewFallbacks: string[] = [];
           for (const u of json.urls) {
-            if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) {
+            if (!u) continue;
+            if (isPreviewAudioUrl(u)) {
+              if (!previewFallbacks.includes(u)) previewFallbacks.push(u);
+            } else if (!fullUrls.includes(u)) {
+              fullUrls.push(u);
+            }
+          }
+          for (const u of [...fullUrls, ...previewFallbacks]) {
+            if (!collectedUrls.includes(u)) {
               collectedUrls.push(u);
             }
           }
@@ -3737,8 +3747,13 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       : undefined
   );
 
-  // 2. Client-side Piped/Invidious Parallel Race ONLY on native/static origins without /api/full-stream
+  // 2. Client-side 4-Path Parallel Race (YouTube InnerTube ANDROID, Deezer, iTunes ID, JioSaavn/Audius, Piped) on native/static origins
+  let multiSourceClientPromise: ReturnType<typeof resolveAudioStreamMultiSource> | null = null;
   if (collectedUrls.length === 0 && !isWebServerOrigin()) {
+    multiSourceClientPromise = resolveAudioStreamMultiSource(
+      `${track.title} ${track.artist}`.trim(),
+      collectedVideoIds[0] || (track.source === 'piped' ? track.pipedVideoId : undefined)
+    ).catch(() => null);
     if (officialDuration <= 20) {
       officialDuration = await resolveOfficialStudioDurationClient(track);
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -4004,19 +4019,53 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       }
     }
 
+    const mergedClientUrls: string[] = [];
+    const appendCandidateUrl = (u?: string) => {
+      if (u && !mergedClientUrls.includes(u)) mergedClientUrls.push(u);
+    };
+
+    const multiResolved = multiSourceClientPromise
+      ? await multiSourceClientPromise.catch(() => null)
+      : null;
+
+    if (multiResolved?.url && !isPreviewAudioUrl(multiResolved.url)) {
+      appendCandidateUrl(multiResolved.url);
+    }
     if (chosenMeta && chosenMeta.urls.length > 0) {
       for (const u of chosenMeta.urls) {
-        if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
+        if (!isPreviewAudioUrl(u)) appendCandidateUrl(u);
       }
       if (chosenMeta.duration >= 50) resolvedDuration = chosenMeta.duration;
     }
+    if (multiResolved?.url) {
+      appendCandidateUrl(multiResolved.url);
+      for (const b of multiResolved.backupUrls) {
+        appendCandidateUrl(b);
+      }
+      if (!resolvedDuration && multiResolved.durationSec) {
+        resolvedDuration = multiResolved.durationSec;
+      }
+    }
+    if (chosenMeta && chosenMeta.urls.length > 0) {
+      for (const u of chosenMeta.urls) {
+        appendCandidateUrl(u);
+      }
+    }
+
+    // Keep full-track streams first and place Deezer/iTunes previews at the end as guaranteed backup
+    const fullTrackUrls = mergedClientUrls.filter((u) => !isPreviewAudioUrl(u));
+    const previewBackupUrls = mergedClientUrls.filter((u) => isPreviewAudioUrl(u));
+    for (const u of [...fullTrackUrls, ...previewBackupUrls]) {
+      if (!collectedUrls.includes(u)) collectedUrls.push(u);
+    }
   }
 
-  // 2.5 Guaranteed CapacitorHttp multi-source fallback (Audius, JioSaavn, iTunes ID) if still unresolved
+  // 2.5 Guaranteed CapacitorHttp multi-source fallback (YouTube InnerTube ANDROID, Deezer, iTunes ID, JioSaavn, Audius) if still unresolved
   if (collectedUrls.length === 0 && !signal?.aborted) {
     try {
       const fallbackResolved = await resolveAudioStreamMultiSource(
-        `${track.title} ${track.artist}`.trim()
+        `${track.title} ${track.artist}`.trim(),
+        collectedVideoIds[0] || (track.source === 'piped' ? track.pipedVideoId : undefined)
       );
       if (fallbackResolved?.url) {
         collectedUrls.push(fallbackResolved.url);
@@ -4134,6 +4183,11 @@ export async function resolveFreshBackupStreams(
   const verifiedVideoIds: string[] = [];
   let resolvedDuration = officialDuration || track.duration;
 
+  const multiSourcePromise = resolveAudioStreamMultiSource(
+    `${track.title} ${track.artist}`.trim(),
+    candidateVideoIds[0]
+  ).catch(() => null);
+
   if (candidateVideoIds.length > 0) {
     const backupCtrl = new AbortController();
     const timer = setTimeout(() => backupCtrl.abort(), PARALLEL_RACE_TIMEOUT_MS);
@@ -4164,6 +4218,25 @@ export async function resolveFreshBackupStreams(
       clearTimeout(timer);
       backupCtrl.abort();
     }
+  }
+
+  const multiBackup = await multiSourcePromise;
+  if (multiBackup?.url) {
+    for (const u of [multiBackup.url, ...multiBackup.backupUrls]) {
+      if (u && !collectedUrls.includes(u)) {
+        collectedUrls.push(u);
+      }
+    }
+    if (multiBackup.durationSec && !resolvedDuration) {
+      resolvedDuration = multiBackup.durationSec;
+    }
+  }
+
+  // Always order full-track streams first and Deezer/iTunes backups after
+  if (collectedUrls.length > 1) {
+    const fullFirst = collectedUrls.filter((u) => !isPreviewAudioUrl(u));
+    const previewAfter = collectedUrls.filter((u) => isPreviewAudioUrl(u));
+    collectedUrls.splice(0, collectedUrls.length, ...fullFirst, ...previewAfter);
   }
 
   if (collectedUrls.length === 0) {

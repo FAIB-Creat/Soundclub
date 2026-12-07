@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import type { Track } from '../types/music';
+import { syncMediaSessionMetadata, syncMediaSessionPosition } from './mediaSessionService';
 
 export interface NativeMediaActionEvent {
   action: 'play' | 'pause' | 'next' | 'prev' | 'seekTo' | 'stop' | 'ended';
@@ -99,6 +100,9 @@ interface SoundwayBackgroundPluginInterface {
 const MusicPlayback = registerPlugin<MusicPlaybackPluginInterface>('MusicPlayback');
 const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground');
 
+const NATIVE_FAILOVER_WATCHDOG_MS = 2500;
+const HTML5_LOAD_TIMEOUT_MS = 4500;
+
 export function isNativeAndroidPlatform(): boolean {
   try {
     return Boolean(Capacitor?.isNativePlatform?.() && Capacitor.getPlatform() === 'android');
@@ -112,6 +116,250 @@ let lastPosSyncAt = 0;
 let hasSyncedTrackInSession = false;
 let lastLyricSent = '';
 
+// --- Dual-Engine Failover State (Native MusicPlayback <-> HTML5 <audio>) ---
+type BridgeEngineMode = 'native' | 'html5';
+
+let bridgeSessionSeq = 0;
+let activeEngine: BridgeEngineMode = 'native';
+let nativeConfirmedPlaying = false;
+let failoverWatchdogTimer: number | null = null;
+let htmlLoadTimeoutTimer: number | null = null;
+let candidateUrls: string[] = [];
+let candidateIndex = 0;
+let sessionTrack: Track | null = null;
+let sessionDurationSec = 0;
+let sessionPositionSec = 0;
+let sessionVolume = 0.8;
+let sessionPlaybackSpeed = 1;
+let fallbackAudioEl: HTMLAudioElement | null = null;
+let nativeBridgeListenerAttached = false;
+
+const playbackStateSubscribers = new Set<(event: NativePlaybackStateEvent) => void>();
+
+function emitPlaybackStateEvent(event: NativePlaybackStateEvent): void {
+  playbackStateSubscribers.forEach((cb) => {
+    try {
+      cb(event);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+function clearFailoverWatchdog(): void {
+  if (failoverWatchdogTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(failoverWatchdogTimer);
+    failoverWatchdogTimer = null;
+  }
+}
+
+function clearHtmlLoadTimeout(): void {
+  if (htmlLoadTimeoutTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(htmlLoadTimeoutTimer);
+    htmlLoadTimeoutTimer = null;
+  }
+}
+
+function stopFallbackHtmlAudio(): void {
+  clearHtmlLoadTimeout();
+  if (!fallbackAudioEl) return;
+  try {
+    fallbackAudioEl.pause();
+    fallbackAudioEl.removeAttribute('src');
+    fallbackAudioEl.load();
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function ensureFallbackHtmlAudio(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!fallbackAudioEl) {
+    const audio = new Audio();
+    audio.preload = 'auto';
+    // Never set crossOrigin on failover HTML5 audio so Deezer/iTunes/CDN streams always load cleanly
+    audio.removeAttribute('crossorigin');
+    fallbackAudioEl = audio;
+  }
+  return fallbackAudioEl;
+}
+
+function ensureNativeListenerAttached(): void {
+  if (nativeBridgeListenerAttached || !isNativeAndroidPlatform()) return;
+  nativeBridgeListenerAttached = true;
+  void MusicPlayback.addListener('playbackState', (event) => {
+    if (!event) return;
+    // Ignore native events if HTML5 failover already took over for this track
+    if (activeEngine !== 'native') {
+      return;
+    }
+
+    if (event.state === 'PLAYING') {
+      nativeConfirmedPlaying = true;
+      clearFailoverWatchdog();
+      emitPlaybackStateEvent(event);
+      return;
+    }
+
+    if (event.state === 'PAUSED' || event.state === 'ENDED') {
+      clearFailoverWatchdog();
+      emitPlaybackStateEvent(event);
+      return;
+    }
+
+    if (event.state === 'ERROR') {
+      clearFailoverWatchdog();
+      // Silently trigger HTML5 <audio> failover before surfacing any error
+      const seq = bridgeSessionSeq;
+      if (candidateUrls.length > 0) {
+        activateHtml5Failover(seq, 0);
+        return;
+      }
+      emitPlaybackStateEvent(event);
+      return;
+    }
+
+    emitPlaybackStateEvent(event);
+  }).catch(() => {
+    nativeBridgeListenerAttached = false;
+  });
+}
+
+function tryHtml5CandidateAt(seq: number, idx: number): void {
+  if (seq !== bridgeSessionSeq || activeEngine !== 'html5') return;
+  clearHtmlLoadTimeout();
+
+  if (idx >= candidateUrls.length) {
+    emitPlaybackStateEvent({
+      state: 'ERROR',
+      positionMs: 0,
+      durationMs: Math.round(sessionDurationSec * 1000),
+      error: 'Gagal memuat stream audio',
+    });
+    return;
+  }
+
+  const audio = ensureFallbackHtmlAudio();
+  if (!audio) {
+    emitPlaybackStateEvent({
+      state: 'ERROR',
+      positionMs: 0,
+      durationMs: Math.round(sessionDurationSec * 1000),
+      error: 'Audio failover tidak tersedia',
+    });
+    return;
+  }
+
+  candidateIndex = idx;
+  const targetUrl = candidateUrls[idx];
+
+  const handleFailure = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    clearHtmlLoadTimeout();
+    tryHtml5CandidateAt(seq, idx + 1);
+  };
+
+  audio.onloadedmetadata = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    if (Number.isFinite(audio.duration) && audio.duration > 1) {
+      sessionDurationSec = audio.duration;
+    }
+    if (sessionPositionSec > 0.5 && sessionPositionSec < (audio.duration || Infinity) - 1) {
+      try {
+        audio.currentTime = sessionPositionSec;
+      } catch {
+        // ignore seek before ready
+      }
+    }
+  };
+
+  audio.onplaying = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    clearHtmlLoadTimeout();
+    const durMs = Math.round(
+      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
+    );
+    const posMs = Math.round((audio.currentTime || 0) * 1000);
+    if (sessionTrack) {
+      syncMediaSessionMetadata(sessionTrack, true);
+      syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
+    }
+    emitPlaybackStateEvent({
+      state: 'PLAYING',
+      positionMs: posMs,
+      durationMs: durMs,
+      streamUrl: targetUrl,
+    });
+  };
+
+  audio.onpause = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    if (audio.ended) return;
+    const durMs = Math.round(
+      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
+    );
+    const posMs = Math.round((audio.currentTime || 0) * 1000);
+    if (sessionTrack) {
+      syncMediaSessionMetadata(sessionTrack, false);
+      syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
+    }
+    emitPlaybackStateEvent({
+      state: 'PAUSED',
+      positionMs: posMs,
+      durationMs: durMs,
+      streamUrl: targetUrl,
+    });
+  };
+
+  audio.onended = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    clearHtmlLoadTimeout();
+    const durMs = Math.round(
+      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
+    );
+    emitPlaybackStateEvent({
+      state: 'ENDED',
+      positionMs: durMs,
+      durationMs: durMs,
+      streamUrl: targetUrl,
+    });
+  };
+
+  audio.onerror = handleFailure;
+
+  try {
+    audio.pause();
+    audio.volume = Math.max(0, Math.min(1, sessionVolume));
+    audio.playbackRate = sessionPlaybackSpeed > 0 ? sessionPlaybackSpeed : 1;
+    audio.src = targetUrl;
+    audio.load();
+    htmlLoadTimeoutTimer = window.setTimeout(handleFailure, HTML5_LOAD_TIMEOUT_MS);
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        // Wait for onerror or load timeout if buffering; if immediate reject, advance
+        if (audio.error) {
+          handleFailure();
+        }
+      });
+    }
+  } catch {
+    handleFailure();
+  }
+}
+
+function activateHtml5Failover(seq: number, startIdx = 0): void {
+  if (seq !== bridgeSessionSeq) return;
+  if (activeEngine === 'html5') return;
+  clearFailoverWatchdog();
+  activeEngine = 'html5';
+  void MusicPlayback.stop().catch(() => {});
+  if (sessionTrack) {
+    syncMediaSessionMetadata(sessionTrack, true);
+  }
+  tryHtml5CandidateAt(seq, startIdx);
+}
+
 export async function playNativeStream(options: {
   url: string;
   backupUrls?: string[];
@@ -124,58 +372,150 @@ export async function playNativeStream(options: {
   nextStreamUrl?: string;
 }): Promise<void> {
   if (!isNativeAndroidPlatform()) return;
+  ensureNativeListenerAttached();
+
+  const mySeq = ++bridgeSessionSeq;
+  clearFailoverWatchdog();
+  stopFallbackHtmlAudio();
+
+  activeEngine = 'native';
+  nativeConfirmedPlaying = false;
   hasSyncedTrackInSession = true;
   lastLyricSent = '';
+
   const { track } = options;
-  await MusicPlayback.play({
-    url: options.url,
-    backupUrls: options.backupUrls || [],
-    title: track.title || 'Soundway',
-    artist: track.artist || 'Pemutar Musik',
-    album: track.album || 'Soundway',
-    artworkUrl: track.artworkUrl || '',
-    positionMs: Math.max(0, Math.round((options.positionSec || 0) * 1000)),
-    durationMs: Math.max(0, Math.round((options.durationSec || track.duration || 0) * 1000)),
-    playbackSpeed:
-      typeof options.playbackSpeed === 'number' && options.playbackSpeed > 0
-        ? options.playbackSpeed
-        : 1,
-    volume: typeof options.volume === 'number' ? Math.max(0, Math.min(1, options.volume)) : 0.8,
-    nextTitle: options.nextTrack?.title || '',
-    nextArtist: options.nextTrack?.artist || '',
-    nextArtworkUrl: options.nextTrack?.artworkUrl || '',
-    nextStreamUrl: options.nextStreamUrl || '',
-    nextDurationMs: options.nextTrack?.duration
-      ? Math.round(options.nextTrack.duration * 1000)
-      : 0,
-  });
+  sessionTrack = track;
+  sessionDurationSec = Math.max(0, options.durationSec || track.duration || 0);
+  sessionPositionSec = Math.max(0, options.positionSec || 0);
+  sessionPlaybackSpeed =
+    typeof options.playbackSpeed === 'number' && options.playbackSpeed > 0
+      ? options.playbackSpeed
+      : 1;
+  sessionVolume =
+    typeof options.volume === 'number' ? Math.max(0, Math.min(1, options.volume)) : 0.8;
+
+  const uniqueCandidates: string[] = [];
+  for (const u of [options.url, ...(options.backupUrls || [])]) {
+    if (u && /^https?:\/\//i.test(u) && !uniqueCandidates.includes(u)) {
+      uniqueCandidates.push(u);
+    }
+  }
+  candidateUrls = uniqueCandidates;
+  candidateIndex = 0;
+
+  if (typeof window !== 'undefined' && candidateUrls.length > 0) {
+    failoverWatchdogTimer = window.setTimeout(() => {
+      if (mySeq !== bridgeSessionSeq || nativeConfirmedPlaying || activeEngine !== 'native') {
+        return;
+      }
+      // Native MediaPlayer failed to reach PLAYING within 2.5s -> silent HTML5 failover
+      activateHtml5Failover(mySeq, 0);
+    }, NATIVE_FAILOVER_WATCHDOG_MS);
+  }
+
+  try {
+    await MusicPlayback.play({
+      url: options.url,
+      backupUrls: options.backupUrls || [],
+      title: track.title || 'Soundway',
+      artist: track.artist || 'Pemutar Musik',
+      album: track.album || 'Soundway',
+      artworkUrl: track.artworkUrl || '',
+      positionMs: Math.max(0, Math.round((options.positionSec || 0) * 1000)),
+      durationMs: Math.max(0, Math.round((options.durationSec || track.duration || 0) * 1000)),
+      playbackSpeed: sessionPlaybackSpeed,
+      volume: sessionVolume,
+      nextTitle: options.nextTrack?.title || '',
+      nextArtist: options.nextTrack?.artist || '',
+      nextArtworkUrl: options.nextTrack?.artworkUrl || '',
+      nextStreamUrl: options.nextStreamUrl || '',
+      nextDurationMs: options.nextTrack?.duration
+        ? Math.round(options.nextTrack.duration * 1000)
+        : 0,
+    });
+  } catch {
+    // Immediate plugin error -> silent failover to HTML5 <audio> without showing toast
+    if (mySeq === bridgeSessionSeq && candidateUrls.length > 0) {
+      activateHtml5Failover(mySeq, 0);
+    }
+  }
 }
 
 export function pauseNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
+  clearFailoverWatchdog();
+  if (activeEngine === 'html5' && fallbackAudioEl) {
+    try {
+      fallbackAudioEl.pause();
+    } catch {
+      // ignore
+    }
+    return;
+  }
   void MusicPlayback.pause().catch(() => {});
 }
 
 export function resumeNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
+  if (activeEngine === 'html5' && fallbackAudioEl) {
+    void fallbackAudioEl.play().catch(() => {});
+    return;
+  }
   void MusicPlayback.resume().catch(() => {});
 }
 
 export function seekNativeStream(positionSec: number): void {
   if (!isNativeAndroidPlatform()) return;
-  void MusicPlayback.seekTo({ positionMs: Math.max(0, Math.round(positionSec * 1000)) }).catch(
+  const clamped = Math.max(0, positionSec);
+  if (activeEngine === 'html5' && fallbackAudioEl) {
+    try {
+      fallbackAudioEl.currentTime = clamped;
+      sessionPositionSec = clamped;
+      if (sessionTrack) {
+        syncMediaSessionPosition(
+          Number.isFinite(fallbackAudioEl.duration) && fallbackAudioEl.duration > 1
+            ? fallbackAudioEl.duration
+            : sessionDurationSec,
+          clamped,
+          sessionPlaybackSpeed
+        );
+      }
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  void MusicPlayback.seekTo({ positionMs: Math.max(0, Math.round(clamped * 1000)) }).catch(
     () => {}
   );
 }
 
 export function setNativeVolume(volume: number): void {
   if (!isNativeAndroidPlatform()) return;
-  void MusicPlayback.setVolume({ volume: Math.max(0, Math.min(1, volume)) }).catch(() => {});
+  sessionVolume = Math.max(0, Math.min(1, volume));
+  if (activeEngine === 'html5' && fallbackAudioEl) {
+    try {
+      fallbackAudioEl.volume = sessionVolume;
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  void MusicPlayback.setVolume({ volume: sessionVolume }).catch(() => {});
 }
 
 export function setNativePlaybackSpeed(speed: number): void {
   if (!isNativeAndroidPlatform()) return;
-  void MusicPlayback.setPlaybackSpeed({ speed }).catch(() => {});
+  sessionPlaybackSpeed = speed > 0 ? speed : 1;
+  if (activeEngine === 'html5' && fallbackAudioEl) {
+    try {
+      fallbackAudioEl.playbackRate = sessionPlaybackSpeed;
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  void MusicPlayback.setPlaybackSpeed({ speed: sessionPlaybackSpeed }).catch(() => {});
 }
 
 export function syncNativeLyricLine(lyric: string): void {
@@ -276,6 +616,11 @@ export function syncNativePlaybackState(
 
 export function stopNativePlaybackService(): void {
   if (!isNativeAndroidPlatform()) return;
+  bridgeSessionSeq += 1;
+  clearFailoverWatchdog();
+  stopFallbackHtmlAudio();
+  activeEngine = 'native';
+  nativeConfirmedPlaying = false;
   lastSyncSig = '';
   lastLyricSent = '';
   hasSyncedTrackInSession = false;
@@ -285,6 +630,21 @@ export function stopNativePlaybackService(): void {
 
 export async function getNativeTakeoverSnapshot(): Promise<NativeTakeoverSnapshot | null> {
   if (!isNativeAndroidPlatform()) return null;
+  if (activeEngine === 'html5' && fallbackAudioEl) {
+    return {
+      state: fallbackAudioEl.paused ? 'PAUSED' : 'PLAYING',
+      takeoverActive: true,
+      isPlaying: !fallbackAudioEl.paused,
+      positionMs: Math.round((fallbackAudioEl.currentTime || 0) * 1000),
+      durationMs: Math.round(
+        (Number.isFinite(fallbackAudioEl.duration) && fallbackAudioEl.duration > 1
+          ? fallbackAudioEl.duration
+          : sessionDurationSec) * 1000
+      ),
+      title: sessionTrack?.title,
+      artist: sessionTrack?.artist,
+    };
+  }
   try {
     return await MusicPlayback.getState();
   } catch {
@@ -300,26 +660,10 @@ export function registerNativePlaybackStateListener(
   onState: (event: NativePlaybackStateEvent) => void
 ): () => void {
   if (!isNativeAndroidPlatform()) return () => {};
-  let disposed = false;
-  let handle: PluginListenerHandle | null = null;
-  void MusicPlayback.addListener('playbackState', (event) => {
-    if (!disposed && event) onState(event);
-  })
-    .then((listenerHandle) => {
-      if (disposed) {
-        void listenerHandle.remove().catch(() => {});
-      } else {
-        handle = listenerHandle;
-      }
-    })
-    .catch(() => {});
-
+  ensureNativeListenerAttached();
+  playbackStateSubscribers.add(onState);
   return () => {
-    disposed = true;
-    if (handle) {
-      void handle.remove().catch(() => {});
-      handle = null;
-    }
+    playbackStateSubscribers.delete(onState);
   };
 }
 

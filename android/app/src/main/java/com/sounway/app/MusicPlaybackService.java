@@ -19,7 +19,6 @@ import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
-import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -46,9 +45,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -89,9 +86,6 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_NEXT_ARTWORK_URL = "nextArtworkUrl";
     public static final String EXTRA_NEXT_STREAM_URL = "nextStreamUrl";
     public static final String EXTRA_NEXT_DURATION_MS = "nextDurationMs";
-
-    private static final String ANDROID_UA =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
     public interface ActionListener {
         void onMediaAction(String action, long seekPositionMs);
@@ -757,10 +751,7 @@ public class MusicPlaybackService extends Service {
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
             }
 
-            Map<String, String> headers = new HashMap<>();
-            headers.put("User-Agent", ANDROID_UA);
-            headers.put("Referer", "https://www.youtube.com/");
-            mp.setDataSource(getApplicationContext(), Uri.parse(streamUrl), headers);
+            mp.setDataSource(streamUrl);
 
             mp.setOnPreparedListener(player -> {
                 if (player != nativePlayer) return;

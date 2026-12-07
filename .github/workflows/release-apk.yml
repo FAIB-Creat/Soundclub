@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag versi rilis (contoh: v4.6.4)'
+        description: 'Tag versi rilis (contoh: v4.6.6)'
         required: true
-        default: 'v4.6.4'
+        default: 'v4.6.6'
 
 permissions:
   contents: write
@@ -41,7 +41,12 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install dependencies
-        run: npm install --legacy-peer-deps
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
 
       - name: Build web bundle
         env:
@@ -102,11 +107,11 @@ jobs:
           echo "SOUNDWAY_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
           echo "SOUNDWAY_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
 
-      - name: Build signed release APK via Gradle
+      - name: Build debug & signed release APK via Gradle
         run: |
           chmod +x android/gradlew
           cd android
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleDebug assembleRelease --no-daemon
 
       - name: Clean up temporary release keystore
         if: always()
