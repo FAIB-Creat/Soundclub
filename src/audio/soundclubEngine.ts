@@ -804,10 +804,19 @@ class SoundclubAudioEngine {
         Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.state.duration;
       const dur = this.getEffectiveTrackDuration(rawDur);
       if (
+        Number.isFinite(el.duration) &&
+        el.duration > 0 &&
+        el.duration <= 60
+      ) {
+        this.lastStreamErrorReason = `Stream preview ditolak (${Math.round(el.duration)}s <= 60s)`;
+        this.handleStreamError(slot.activeToken, slot.resumeAtSec);
+        return;
+      }
+      if (
         !el.paused &&
         (this.wantsPlay || this.userIntentPlay) &&
         !this.hasStartedPlaybackForToken &&
-        cur > slot.resumeAtSec + 0.15
+        cur >= slot.resumeAtSec + 0.2
       ) {
         this.hasStartedPlaybackForToken = true;
         this.introSeekResolvedForToken = true;
@@ -868,10 +877,10 @@ class SoundclubAudioEngine {
       if (
         Number.isFinite(el.duration) &&
         el.duration > 0 &&
-        el.duration < 75
+        el.duration <= 60
       ) {
         slot.awaitingMetadataIntroCheck = false;
-        this.lastStreamErrorReason = `Stream preview ditolak (${Math.round(el.duration)}s < 75s)`;
+        this.lastStreamErrorReason = `Stream preview ditolak (${Math.round(el.duration)}s <= 60s)`;
         this.handleStreamError(slot.activeToken, slot.resumeAtSec);
         return;
       }
@@ -913,7 +922,7 @@ class SoundclubAudioEngine {
         el.play()
           .then(() => {
             if (!isSlotCurrent()) return;
-            if (this.hasStartedPlaybackForToken || (el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+            if (this.hasStartedPlaybackForToken || (el.currentTime || 0) >= slot.resumeAtSec + 0.2) {
               this.hasStartedPlaybackForToken = true;
               this.state.isPlaying = true;
               this.state.isLoading = false;
@@ -955,7 +964,7 @@ class SoundclubAudioEngine {
       }
       el.muted = false;
       this.enforceSlotVolumeLock(slot);
-      if (this.hasStartedPlaybackForToken || (el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+      if (this.hasStartedPlaybackForToken || (el.currentTime || 0) >= slot.resumeAtSec + 0.2) {
         this.hasStartedPlaybackForToken = true;
         this.state.isPlaying = true;
         this.emit();
@@ -978,7 +987,7 @@ class SoundclubAudioEngine {
       } else {
         this.enforceSlotVolumeLock(slot);
       }
-      if (this.hasStartedPlaybackForToken || (el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+      if (this.hasStartedPlaybackForToken || (el.currentTime || 0) >= slot.resumeAtSec + 0.2) {
         this.clearStallWatchdog();
         this.hasStartedPlaybackForToken = true;
         this.introSeekResolvedForToken = true;
@@ -3405,6 +3414,14 @@ class SoundclubAudioEngine {
         this.emit();
         break;
       case 'PLAYING': {
+        if (event.durationMs > 1000 && event.durationMs <= 60_000) {
+          this.stopNativeProgressTicker();
+          this.nativeLastTickPerfMs = 0;
+          this.state.isLoading = true;
+          this.state.isPlaying = false;
+          this.emit();
+          break;
+        }
         const nextPlaying = typeof event.isPlaying === 'boolean' ? event.isPlaying : true;
         const wasPlaying = this.state.isPlaying;
         const wasLoading = this.state.isLoading;
@@ -3963,7 +3980,7 @@ class SoundclubAudioEngine {
           this.stopAndResetSlot(slot);
           return;
         }
-        if ((el.currentTime || 0) > slot.resumeAtSec + 0.15) {
+        if ((el.currentTime || 0) >= slot.resumeAtSec + 0.2) {
           this.hasStartedPlaybackForToken = true;
           this.state.isPlaying = true;
           this.state.isLoading = false;

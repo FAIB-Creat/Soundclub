@@ -1,10 +1,12 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 
 export type ResolvedAudioSource =
-  | 'youtube_innertube'
+  | 'jiosaavn'
   | 'soundcloud'
-  | 'invidious'
-  | 'piped';
+  | 'netease'
+  | 'youtube_innertube'
+  | 'piped'
+  | 'invidious';
 
 export interface SkipSegment {
   start: number;
@@ -31,7 +33,7 @@ export interface ResolveAudioOptions {
   signal?: AbortSignal;
 }
 
-const STEP_B_TIMEOUT_MS = 7000;
+const STEP_B_TIMEOUT_MS = 6500;
 const YOUTUBE_SEARCH_TIMEOUT_MS = 2400;
 const YOUTUBE_PLAYER_TIMEOUT_MS = 2800;
 const PATH_STEP_TIMEOUT_MS = 2600;
@@ -1746,7 +1748,7 @@ async function resolveSoundCloudClientId(): Promise<string | null> {
       html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"'\s>]+\.js/g)
     ).map((m) => m[0]);
 
-    for (const scriptUrl of scriptMatches.slice(-4).reverse()) {
+    for (const scriptUrl of scriptMatches.reverse()) {
       const js = await httpGetText(scriptUrl, 2000);
       if (!js) continue;
       const match = js.match(/client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']/);
@@ -1790,7 +1792,7 @@ async function resolveFromSoundCloud(
     }>(
       `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
         query
-      )}&client_id=${encodeURIComponent(clientId)}&limit=5`,
+      )}&client_id=${encodeURIComponent(clientId)}&limit=6`,
       PATH_STEP_TIMEOUT_MS,
       scHeaders,
       opts?.signal
@@ -2051,19 +2053,305 @@ async function resolveFromPipedPool(
   }
 }
 
+/**
+ * Full-Track Source:
+ * JioSaavn Direct Full-Track API (unencrypted .mp4 / .m4a HTTP 200).
+ */
+async function resolveFromJioSaavn(
+  query: string,
+  opts?: ResolveAudioOptions
+): Promise<ResolvedAudioStream | null> {
+  try {
+    const requestedTitle = opts?.expectedTitle || query;
+    const searchQuery = [opts?.expectedTitle, opts?.expectedArtist]
+      .filter(Boolean)
+      .join(' ')
+      .trim() || query;
+    if (!searchQuery || opts?.signal?.aborted) return null;
+
+    const endpoints = [
+      `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(searchQuery)}&limit=5`,
+      `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(searchQuery)}`,
+    ];
+
+    type SaavnSongItem = {
+      name?: string;
+      title?: string;
+      duration?: number | string;
+      artists?: { primary?: Array<{ name?: string }> };
+      primaryArtists?: string;
+      downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
+    };
+    type SaavnResponse = {
+      data?: { results?: SaavnSongItem[] };
+      results?: SaavnSongItem[];
+    };
+
+    const responses = await Promise.allSettled(
+      endpoints.map((ep) =>
+        httpGetJson<SaavnResponse>(ep, PATH_STEP_TIMEOUT_MS, {}, opts?.signal)
+      )
+    );
+
+    const candidateEntries: Array<{
+      urls: string[];
+      durSec: number;
+      score: number;
+    }> = [];
+
+    for (const r of responses) {
+      if (r.status !== 'fulfilled' || !r.value) continue;
+      const list = Array.isArray(r.value.data?.results)
+        ? r.value.data.results
+        : Array.isArray(r.value.results)
+        ? r.value.results
+        : [];
+      for (const item of list) {
+        const songName = (item.name || item.title || '').trim();
+        const artistName =
+          item.artists?.primary
+            ?.map((a) => a.name)
+            .filter(Boolean)
+            .join(', ') ||
+          item.primaryArtists ||
+          '';
+        const durSec = Math.round(Number(item.duration || 0));
+        if (
+          !songName ||
+          durSec < MIN_FULL_TRACK_DURATION_SEC ||
+          durSec > MAX_FULL_TRACK_DURATION_SEC
+        ) {
+          continue;
+        }
+        if (
+          !isValidStudioMatch(
+            songName,
+            durSec,
+            requestedTitle,
+            opts?.expectedDurationSec,
+            opts?.category,
+            artistName,
+            opts?.expectedArtist
+          )
+        ) {
+          continue;
+        }
+        const officialScore = evaluateOfficialArtistAndCover(
+          songName,
+          artistName,
+          requestedTitle,
+          opts?.expectedArtist,
+          opts?.category
+        );
+        if (officialScore < 0) continue;
+
+        const downloadEntries = (item.downloadUrl || [])
+          .map((d) => {
+            const rawUrl = (d?.url || d?.link || '').trim().replace(/^http:\/\//i, 'https://');
+            const qNum = Number((d?.quality || '').replace(/\D+/g, '')) || 0;
+            return { url: rawUrl, qNum };
+          })
+          .filter(
+            (d) =>
+              d.url.startsWith('https://') &&
+              isAudibleStreamCandidate(undefined, d.url)
+          )
+          .sort((a, b) => b.qNum - a.qNum);
+
+        const urls = Array.from(new Set(downloadEntries.map((d) => d.url))).slice(0, 4);
+        if (urls.length > 0) {
+          candidateEntries.push({ urls, durSec, score: officialScore });
+        }
+      }
+    }
+
+    candidateEntries.sort((a, b) => b.score - a.score);
+    const headers = { 'User-Agent': WEB_USER_AGENT };
+    for (const entry of candidateEntries.slice(0, 3)) {
+      if (isNativeCapacitor() || isNodeRuntime()) {
+        const ok = await verifyStreamReachable(entry.urls[0], headers);
+        if (!ok) continue;
+      }
+      return buildResolvedStream(entry.urls, 'jiosaavn', entry.durSec, headers);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Full-Track Source:
+ * NetEase Cloud Music Public Search + Outer MP3 Stream (with /404 redirect guard).
+ */
+async function verifyNetEaseMp3Reachable(
+  url: string,
+  headers: Record<string, string>
+): Promise<boolean> {
+  const reqHeaders = {
+    Range: 'bytes=0-1024',
+    'User-Agent': WEB_USER_AGENT,
+    Referer: 'https://music.163.com/',
+    ...headers,
+  };
+
+  if (isNativeCapacitor() && typeof CapacitorHttp?.get === 'function') {
+    try {
+      const res = await withTimeout(
+        CapacitorHttp.get({
+          url,
+          headers: reqHeaders,
+          connectTimeout: RANGE_VERIFY_TIMEOUT_MS,
+          readTimeout: RANGE_VERIFY_TIMEOUT_MS,
+        }),
+        RANGE_VERIFY_TIMEOUT_MS
+      );
+      const finalUrl = String((res as { url?: string })?.url || url).toLowerCase();
+      if (finalUrl.includes('/404')) return false;
+      if (res.status !== 200 && res.status !== 206) return false;
+      const ct = getHeaderCaseInsensitive(res.headers as Record<string, string>, 'content-type');
+      return isMediaContentType(ct, finalUrl);
+    } catch {
+      return false;
+    }
+  }
+
+  if (typeof fetch === 'function') {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), RANGE_VERIFY_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: filterBrowserSafeHeaders(reqHeaders),
+        redirect: 'follow',
+        signal: ctrl.signal,
+      });
+      const finalUrl = (res.url || url).toLowerCase();
+      const ct = res.headers.get('content-type') || '';
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+      if (finalUrl.includes('/404')) return false;
+      if (res.status !== 200 && res.status !== 206) return false;
+      return isMediaContentType(ct, finalUrl);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return false;
+}
+
+async function resolveFromNetEase(
+  query: string,
+  opts?: ResolveAudioOptions
+): Promise<ResolvedAudioStream | null> {
+  try {
+    const requestedTitle = opts?.expectedTitle || query;
+    const searchQuery = [opts?.expectedTitle, opts?.expectedArtist]
+      .filter(Boolean)
+      .join(' ')
+      .trim() || query;
+    if (!searchQuery || opts?.signal?.aborted) return null;
+
+    const neHeaders = {
+      'User-Agent': WEB_USER_AGENT,
+      Referer: 'https://music.163.com/',
+    };
+
+    const data = await httpGetJson<{
+      result?: {
+        songs?: Array<{
+          id?: number;
+          name?: string;
+          duration?: number;
+          artists?: Array<{ name?: string }>;
+        }>;
+      };
+    }>(
+      `https://music.163.com/api/search/get/web?s=${encodeURIComponent(
+        searchQuery
+      )}&type=1&limit=5`,
+      PATH_STEP_TIMEOUT_MS,
+      neHeaders,
+      opts?.signal
+    );
+
+    const songs = Array.isArray(data?.result?.songs) ? data.result.songs : [];
+    const ranked = songs
+      .map((song) => {
+        const id = Number(song?.id || 0);
+        const durMs = Number(song?.duration || 0);
+        const durSec = Math.round(durMs / 1000);
+        const artistName = (song?.artists || [])
+          .map((a) => a?.name)
+          .filter(Boolean)
+          .join(', ');
+        if (!id || durMs < MIN_FULL_TRACK_DURATION_MS || durMs > MAX_FULL_TRACK_DURATION_MS) {
+          return null;
+        }
+        if (
+          !isValidStudioMatch(
+            song.name || '',
+            durSec,
+            requestedTitle,
+            opts?.expectedDurationSec,
+            opts?.category,
+            artistName,
+            opts?.expectedArtist
+          )
+        ) {
+          return null;
+        }
+        const score = evaluateOfficialArtistAndCover(
+          song.name || '',
+          artistName,
+          requestedTitle,
+          opts?.expectedArtist,
+          opts?.category
+        );
+        if (score < 0) return null;
+        return {
+          url: `https://music.163.com/song/media/outer/url?id=${id}.mp3`,
+          durSec,
+          score,
+        };
+      })
+      .filter((x): x is { url: string; durSec: number; score: number } => Boolean(x))
+      .sort((a, b) => b.score - a.score);
+
+    for (const cand of ranked.slice(0, 3)) {
+      const ok = await verifyNetEaseMp3Reachable(cand.url, neHeaders);
+      if (ok) {
+        return buildResolvedStream([cand.url], 'netease', cand.durSec, neHeaders);
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 const SOURCE_PRIORITY: Record<ResolvedAudioSource, number> = {
-  youtube_innertube: 1,
+  jiosaavn: 1,
   soundcloud: 2,
-  invidious: 3,
+  youtube_innertube: 3,
   piped: 4,
+  invidious: 5,
+  netease: 6,
 };
 
 /**
- * Full-Track Multi-Source Audio Resolver (NO 30s previews, NO Bilibili, NO audius.co;
- * strict >=70s studio filter; 7000ms Promise.any race):
- *   1) YouTube InnerTube IOS (hlsManifestUrl/itag=18), ANDROID_VR (itag=140/18), TVHTML5_SIMPLY_EMBEDDED_PLAYER (itag=18)
- *   2) Healthy Piped / Invidious Proxied Audio (`pipedapi.kavin.rocks`, `api.piped.private.coffee`, `inv.nadeko.net`, `invidious.nerdvpn.de`)
- *   3) SoundCloud Public v2 API (MP3 / HLS full track)
+ * Full-Track Multi-Source Audio Resolver (`Promise.allSettled`, 6500ms timeout, returning ranked `candidateUrls[]`):
+ *   1) JioSaavn Direct Full-Track API (saavn.sumit.co + jiosaavn-api-privatecvc2.vercel.app)
+ *   2) SoundCloud Public v2 API (full asset bundle scan -> progressive MP3 / HLS)
+ *   3) NetEase Cloud Music Full-Track MP3 (with /404 redirect rejection)
+ *   4) Healthy Piped / Invidious Proxied Audio (`pipedapi.kavin.rocks`, `api.piped.private.coffee`, `inv.nadeko.net`, `invidious.nerdvpn.de`)
+ *   5) YouTube InnerTube IOS / ANDROID_VR / TVHTML5
  */
 export async function resolveAudioStreamMultiSource(
   query: string,
@@ -2074,10 +2362,11 @@ export async function resolveAudioStreamMultiSource(
     const trimmed = (query || '').trim();
     if (!trimmed || options?.signal?.aborted) return null;
 
-    const runFullTrackSource = async (
-      fn: () => Promise<ResolvedAudioStream | null>,
-      label: string
-    ): Promise<ResolvedAudioStream> => {
+    const settledSources: ResolvedAudioStream[] = [];
+
+    const collectSource = async (
+      fn: () => Promise<ResolvedAudioStream | null>
+    ): Promise<void> => {
       try {
         const res = await fn();
         if (
@@ -2086,58 +2375,48 @@ export async function resolveAudioStreamMultiSource(
           !isPreviewAudioHostOrUrl(res.primaryUrl) &&
           (!res.durationSec || res.durationSec >= MIN_FULL_TRACK_DURATION_SEC)
         ) {
-          return res;
+          settledSources.push(res);
         }
-        throw new Error(`${label} returned no >=70s full-track stream`);
-      } catch (err) {
-        throw err instanceof Error ? err : new Error(`${label} failed`);
+      } catch {
+        // isolated per-source failure
       }
     };
 
-    const resolveFromHealthyProxyPool = async (): Promise<ResolvedAudioStream | null> => {
-      return await Promise.any([
-        resolveFromInvidiousProxiedPool(trimmed, preferredVideoId, options).then((res) => {
-          if (!res) throw new Error('Invidious pool empty');
-          return res;
-        }),
-        resolveFromPipedPool(trimmed, preferredVideoId, options).then((res) => {
-          if (!res) throw new Error('Piped pool empty');
-          return res;
-        }),
-      ]).catch(() => null);
-    };
-
-    const fullTrackTasks = [
-      runFullTrackSource(
-        () => resolveFromYouTubeInnerTube(trimmed, preferredVideoId, options),
-        'youtube_vr_ios'
-      ),
-      runFullTrackSource(() => resolveFromSoundCloud(trimmed, options), 'soundcloud'),
-      runFullTrackSource(resolveFromHealthyProxyPool, 'invidious_piped_pool'),
+    const tasks = [
+      collectSource(() => resolveFromJioSaavn(trimmed, options)),
+      collectSource(() => resolveFromSoundCloud(trimmed, options)),
+      collectSource(() => resolveFromNetEase(trimmed, options)),
+      collectSource(() => resolveFromPipedPool(trimmed, preferredVideoId, options)),
+      collectSource(() => resolveFromInvidiousProxiedPool(trimmed, preferredVideoId, options)),
+      collectSource(() => resolveFromYouTubeInnerTube(trimmed, preferredVideoId, options)),
     ];
 
-    let firstWinner: ResolvedAudioStream | null = null;
-    try {
-      firstWinner = await withTimeout(
-        Promise.any(fullTrackTasks),
-        STEP_B_TIMEOUT_MS,
-        options?.signal
-      );
-    } catch {
-      firstWinner = null;
-    }
+    await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise<void>((resolve) => {
+        if (options?.signal?.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          options?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, STEP_B_TIMEOUT_MS);
+        options?.signal?.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
 
-    if (!firstWinner || options?.signal?.aborted) {
+    if (options?.signal?.aborted || settledSources.length === 0) {
       return null;
     }
 
-    const orderedFull = [firstWinner].sort(
+    const orderedFull = [...settledSources].sort(
       (a, b) => (SOURCE_PRIORITY[a.source] ?? 99) - (SOURCE_PRIORITY[b.source] ?? 99)
     );
-
-    if (orderedFull.length === 0) {
-      return null;
-    }
 
     const candidateUrls: string[] = [];
     const headersByUrl: Record<string, Record<string, string>> = {};

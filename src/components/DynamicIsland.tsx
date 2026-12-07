@@ -121,6 +121,7 @@ export const DynamicIsland = memo(function DynamicIsland({
   const [activeLineIdx, setActiveLineIdx] = useState(-1);
   const [isLineGap, setIsLineGap] = useState(false);
   const [liveCollapsedLyric, setLiveCollapsedLyric] = useState('');
+  const [hasPlaybackAdvanced, setHasPlaybackAdvanced] = useState(false);
 
   const compactPillRef = useRef<HTMLDivElement | null>(null);
   const shrinkTimerRef = useRef<number | null>(null);
@@ -161,12 +162,38 @@ export const DynamicIsland = memo(function DynamicIsland({
   );
 
   useEffect(() => {
-    if (!currentTrack || !showActiveLyrics || cleanSyncedLines.length === 0) {
+    setHasPlaybackAdvanced(false);
+  }, [currentTrack?.id]);
+
+  useEffect(() => {
+    if (!currentTrack || !isPlaying || isLoading) {
+      setHasPlaybackAdvanced(false);
+      return;
+    }
+    const clock = soundclubEngine.getLiveLyricsClock();
+    setHasPlaybackAdvanced(clock.time > 0.2);
+    return soundclubEngine.subscribeProgress(({ currentTime }) => {
+      const advanced = currentTime > 0.2;
+      setHasPlaybackAdvanced((prev) => (prev === advanced ? prev : advanced));
+    });
+  }, [currentTrack, isPlaying, isLoading]);
+
+  const canDisplayLyrics =
+    Boolean(currentTrack) && isPlaying && !isLoading && hasPlaybackAdvanced;
+
+  useEffect(() => {
+    if (!currentTrack || !showActiveLyrics || !canDisplayLyrics || cleanSyncedLines.length === 0) {
       setLiveCollapsedLyric('');
+      setLiveCollapsedActiveWordIdx(-1);
       return;
     }
 
     const updateCollapsedLyric = (timeSec: number, durSec: number) => {
+      if (timeSec <= 0.2) {
+        setLiveCollapsedLyric('');
+        setLiveCollapsedActiveWordIdx(-1);
+        return;
+      }
       const totalDur = durSec > 20 ? durSec : trackDuration > 20 ? trackDuration : currentTrack.duration;
       const calibrated = Math.max(0, timeSec);
       const timeline = evaluateLyricsTimeline(
@@ -209,15 +236,19 @@ export const DynamicIsland = memo(function DynamicIsland({
   }, [
     currentTrack,
     showActiveLyrics,
+    canDisplayLyrics,
     cleanSyncedLines,
     trackDuration,
   ]);
 
-  const effectiveCollapsedLyric = liveCollapsedLyric || activeLyricText;
+  const effectiveCollapsedLyric = canDisplayLyrics ? liveCollapsedLyric || activeLyricText : '';
 
   const cleanFallbackLyric = useMemo(
-    () => filterMandarinPlainLyrics(effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist),
-    [effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist]
+    () =>
+      canDisplayLyrics
+        ? filterMandarinPlainLyrics(effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist)
+        : '',
+    [canDisplayLyrics, effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist]
   );
 
   const collapsedWordTokens = useMemo(() => {
@@ -264,9 +295,11 @@ export const DynamicIsland = memo(function DynamicIsland({
     karaokeTrackerRef.current = createInitialKaraokeTrackerState();
     activeLineIdxRef.current = -1;
     isLineGapRef.current = false;
+    setLiveCollapsedLyric('');
     setLiveCollapsedActiveWordIdx(-1);
     setActiveLineIdx(-1);
     setIsLineGap(false);
+    setHasPlaybackAdvanced(false);
     wakeAndResetShrinkTimer();
   }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, wakeAndResetShrinkTimer]);
 
@@ -310,7 +343,7 @@ export const DynamicIsland = memo(function DynamicIsland({
 
   // 60fps Hardware-Clock Calibrated & Vocal-Band Synced 2-Line Live Lyrics Stage inside Expanded Island
   useEffect(() => {
-    if (!expanded || !currentTrack || cleanSyncedLines.length === 0) {
+    if (!expanded || !currentTrack || !canDisplayLyrics || cleanSyncedLines.length === 0) {
       syncSweepRef.current = null;
       return;
     }
@@ -473,6 +506,7 @@ export const DynamicIsland = memo(function DynamicIsland({
   }, [
     expanded,
     isPlaying,
+    canDisplayLyrics,
     currentTrack,
     cleanSyncedLines,
     wordMetaPerLine,
@@ -652,6 +686,7 @@ export const DynamicIsland = memo(function DynamicIsland({
 
   const hasLiveLyricPreview =
     Boolean(showActiveLyrics) &&
+    canDisplayLyrics &&
     Boolean(cleanFallbackLyric.trim()) &&
     Boolean(currentTrack) &&
     !twsBannerActive;
@@ -1037,7 +1072,25 @@ export const DynamicIsland = memo(function DynamicIsland({
                 aria-live="polite"
                 className="rounded-2xl bg-white/[0.04] border border-white/[0.08] px-3.5 py-2.5 min-h-[60px] flex flex-col justify-center gap-1"
               >
-                {currentTrack && primaryLine ? (
+                {currentTrack && isLoading ? (
+                  <div className="flex flex-col justify-center gap-0.5">
+                    <p className="text-xs font-medium text-white/85 leading-snug">
+                      Menyiapkan audio...
+                    </p>
+                    <p className="text-[11px] text-white/45 leading-snug truncate">
+                      {currentTrack.artist}
+                    </p>
+                  </div>
+                ) : currentTrack && (!isPlaying || !hasPlaybackAdvanced) ? (
+                  <div className="flex flex-col justify-center gap-0.5">
+                    <p className="text-xs font-medium text-white/80 leading-snug truncate">
+                      {currentTrack.artist}
+                    </p>
+                    <p className="text-[11px] text-white/40 leading-snug">
+                      Ketuk Putar untuk melanjutkan
+                    </p>
+                  </div>
+                ) : canDisplayLyrics && currentTrack && primaryLine ? (
                   <>
                     <div
                       className={`text-[13.5px] font-semibold leading-snug transition-all duration-300 ${
@@ -1096,7 +1149,7 @@ export const DynamicIsland = memo(function DynamicIsland({
                       </p>
                     )}
                   </>
-                ) : currentTrack && cleanFallbackLyric ? (
+                ) : canDisplayLyrics && currentTrack && cleanFallbackLyric ? (
                   <>
                     <p className="text-[13.5px] font-semibold text-white leading-snug line-clamp-2">
                       {cleanFallbackLyric}
@@ -1106,9 +1159,7 @@ export const DynamicIsland = memo(function DynamicIsland({
                   <div className="flex flex-col justify-center gap-0.5">
                     <p className="text-xs font-medium text-white/75 leading-snug">
                       {currentTrack
-                        ? isLoading
-                          ? 'Menyiapkan lirik lagu...'
-                          : 'Lirik real-time belum tersedia untuk lagu ini'
+                        ? 'Lirik real-time belum tersedia untuk lagu ini'
                         : 'Ketuk lagu untuk menampilkan lirik live'}
                     </p>
                     <p className="text-[11px] text-white/40 leading-snug">

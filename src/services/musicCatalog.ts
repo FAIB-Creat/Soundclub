@@ -68,7 +68,7 @@ const INVIDIOUS_INSTANCES = [
 const PARALLEL_RACE_TIMEOUT_MS = 7000;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 3 * 60 * 60 * 1000;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_audible';
+const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_verified';
 
 const VIDEO_ONLY_ITAG_RE =
   /(?:[?&]itag=)(133|134|135|136|137|138|160|242|243|244|245|246|247|248|271|278|298|299|302|303|308|313|315|394|395|396|397|398|399|400|401|402|571|694|695|696|697|698|699|700|701|702)(?:&|$)/i;
@@ -3792,8 +3792,8 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       const cleanQuery = [track.artist, track.title].filter(Boolean).join(' ').trim() || query;
       if (!cleanQuery || raceSig?.aborted || signal?.aborted) return null;
       const saavnEndpoints = [
-        `https://saavn.dev/api/search/songs?query=${encodeURIComponent(cleanQuery)}&limit=5`,
-        `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(cleanQuery)}&limit=5`,
+        `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(cleanQuery)}&limit=5`,
+        `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(cleanQuery)}`,
       ];
       try {
         return await raceParallelEndpoints(
@@ -3802,17 +3802,30 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
               data?: {
                 results?: Array<{
                   name?: string;
+                  title?: string;
                   duration?: number | string;
                   artists?: { primary?: Array<{ name?: string }> };
                   primaryArtists?: string;
                   downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
                 }>;
               };
+              results?: Array<{
+                name?: string;
+                title?: string;
+                duration?: number | string;
+                artists?: { primary?: Array<{ name?: string }> };
+                primaryArtists?: string;
+                downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
+              }>;
             }>(endpoint, PARALLEL_RACE_TIMEOUT_MS, epSig);
             if (!res.ok || !res.data) throw new Error('JioSaavn unavailable');
-            const list = Array.isArray(res.data.data?.results) ? res.data.data.results : [];
+            const list = Array.isArray(res.data.data?.results)
+              ? res.data.data.results
+              : Array.isArray(res.data.results)
+              ? res.data.results
+              : [];
             for (const item of list) {
-              const songName = (item.name || '').trim();
+              const songName = (item.name || item.title || '').trim();
               const artistName =
                 item.artists?.primary?.map((a) => a.name).filter(Boolean).join(', ') ||
                 item.primaryArtists ||
@@ -3921,16 +3934,63 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       return res;
     })();
 
-    let chosenMeta: ClientRaceWinner | null = null;
+    const settledWinners: ClientRaceWinner[] = [];
+    const wrapRaceTask = async (task: Promise<ClientRaceWinner>) => {
+      try {
+        const w = await task;
+        if (w && w.urls.length > 0) settledWinners.push(w);
+      } catch {
+        // ignore per-source failure
+      }
+    };
+
     try {
-      // First-winner wins immediately — cancel all slower losers on resolve
-      chosenMeta = await Promise.any([multiSourceTask, tier1PipedTask, jioSaavnTask]);
-    } catch {
-      chosenMeta = null;
+      await Promise.race([
+        Promise.allSettled([
+          wrapRaceTask(multiSourceTask),
+          wrapRaceTask(jioSaavnTask),
+          wrapRaceTask(tier1PipedTask),
+        ]),
+        new Promise<void>((resolve) => {
+          raceCtrl.signal.addEventListener('abort', () => resolve(), { once: true });
+        }),
+      ]);
     } finally {
       clearTimeout(raceTimer);
       signal?.removeEventListener('abort', onOuterAbort);
       raceCtrl.abort();
+    }
+
+    let chosenMeta: ClientRaceWinner | null = null;
+    if (settledWinners.length > 0) {
+      const mergedUrls: string[] = [];
+      const mergedHeadersByUrl: Record<string, Record<string, string>> = {};
+      let mergedDuration = 0;
+      let mergedSkipSegments: Array<{ start: number; end: number }> | undefined;
+      for (const w of settledWinners) {
+        if (w.duration >= 70 && !mergedDuration) mergedDuration = w.duration;
+        if (w.skipSegments?.length && !mergedSkipSegments) mergedSkipSegments = w.skipSegments;
+        for (const u of w.urls) {
+          if (u && !isNonAudioStreamCandidate(undefined, u) && !mergedUrls.includes(u)) {
+            mergedUrls.push(u);
+            const hdr = w.headersByUrl?.[u] || w.headers;
+            if (hdr) mergedHeadersByUrl[u] = hdr;
+          }
+        }
+      }
+      if (mergedUrls.length > 0) {
+        chosenMeta = {
+          urls: mergedUrls,
+          duration: mergedDuration || officialDuration || track.duration,
+          ...(Object.keys(mergedHeadersByUrl).length > 0
+            ? {
+                headersByUrl: mergedHeadersByUrl,
+                headers: mergedHeadersByUrl[mergedUrls[0]],
+              }
+            : {}),
+          ...(mergedSkipSegments ? { skipSegments: mergedSkipSegments } : {}),
+        };
+      }
     }
 
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');

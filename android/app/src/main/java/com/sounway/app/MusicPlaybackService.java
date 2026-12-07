@@ -89,6 +89,7 @@ public class MusicPlaybackService extends Service {
     public static final int NOTIFICATION_ID = 4631;
 
     public static final String ACTION_SYNC = "com.sounway.app.action.SYNC";
+    public static final String ACTION_UPDATE_METADATA = "com.sounway.app.action.UPDATE_METADATA";
     public static final String ACTION_RESTORE = "com.sounway.app.action.RESTORE";
     public static final String ACTION_PLAY_NATIVE = "com.sounway.app.action.PLAY_NATIVE";
     public static final String ACTION_PLAY = "com.sounway.app.action.PLAY";
@@ -252,8 +253,8 @@ public class MusicPlaybackService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
 
-    private static final long PREPARE_TIMEOUT_MS = 4500L;
-    private static final long ADVANCE_TIMEOUT_MS = 2500L;
+    private static final long PREPARE_TIMEOUT_MS = 7000L;
+    private static final long ADVANCE_TIMEOUT_MS = 7000L;
 
     private MediaPlayer nativePlayer;
     private boolean nativePlayerPrepared = false;
@@ -371,13 +372,15 @@ public class MusicPlaybackService extends Service {
                     if (dur > 0) currentDurationMs = dur;
 
                     if (!nativeAdvanceConfirmed) {
-                        if (pos > playbackBaselinePosMs + 150L) {
+                        if (pos >= playbackBaselinePosMs + 200L
+                                && (currentDurationMs <= 0L || currentDurationMs > 60_000L)) {
                             nativeAdvanceConfirmed = true;
                             cancelAdvanceTimeout();
                             isLoading = false;
                             isPlaying = true;
                             lastPositionMs = pos;
                             lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+                            acquireLocks();
                             updateMediaSessionAndNotification();
                             updateOutsideAppOverlay();
                             emitStateToBridge("PLAYING", null);
@@ -407,10 +410,10 @@ public class MusicPlaybackService extends Service {
                 nativePlayer.setVolume(vol, vol);
                 if (playbackWanted && nativePlayerPrepared && !nativePlayer.isPlaying()) {
                     nativePlayer.start();
-                    acquireLocks();
                     startPositionTicker();
                     if (nativeAdvanceConfirmed) {
                         isPlaying = true;
+                        acquireLocks();
                         updateMediaSessionAndNotification();
                         updateOutsideAppOverlay();
                         emitStateToBridge("PLAYING", null);
@@ -591,6 +594,8 @@ public class MusicPlaybackService extends Service {
         String action = intent.getAction();
         if (ACTION_PLAY_NATIVE.equals(action)) {
             applyPlayNativeIntent(intent);
+        } else if (ACTION_UPDATE_METADATA.equals(action)) {
+            applyUpdateMetadataIntent(intent);
         } else if (ACTION_SYNC.equals(action)) {
             applySyncIntent(intent);
         } else if (ACTION_RESTORE.equals(action)) {
@@ -767,6 +772,50 @@ public class MusicPlaybackService extends Service {
         updateOutsideAppOverlay();
     }
 
+    private void applyUpdateMetadataIntent(Intent intent) {
+        long sessionId = intent.getLongExtra(EXTRA_SESSION_ID, 0L);
+        if (sessionId > 0L) {
+            activePlaySessionId = sessionId;
+        }
+        if (takeoverActive || nativePlayer != null) {
+            stopNativeTakeoverPlayer();
+        }
+        String title = intent.getStringExtra(EXTRA_TITLE);
+        String artist = intent.getStringExtra(EXTRA_ARTIST);
+        String album = intent.getStringExtra(EXTRA_ALBUM);
+        String artworkUrl = intent.getStringExtra(EXTRA_ARTWORK_URL);
+        boolean playing = intent.getBooleanExtra(EXTRA_IS_PLAYING, false);
+        long durationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
+
+        currentTitle = title != null && !title.isEmpty() ? title : "Soundway";
+        currentArtist = artist != null && !artist.isEmpty() ? artist : "Pemutar Musik";
+        currentAlbum = album != null && !album.isEmpty() ? album : "Soundway";
+        currentArtworkUrl = artworkUrl != null ? artworkUrl : "";
+        currentStreamUrl = "";
+        streamCandidates.clear();
+        currentCandidateIndex = 0;
+        currentDurationMs = durationMs;
+        isPlaying = playing;
+        isLoading = !playing;
+        playbackWanted = playing;
+        lastPositionMs = 0L;
+        lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+        currentLyricLine = "";
+        nextLyricLine = "";
+        currentLyricWord = "";
+
+        if (!isPlaying) {
+            releaseLocks();
+        }
+        persistCurrentTrackState();
+        if (!foregroundStarted) {
+            ensureForegroundStarted();
+        }
+        loadArtworkAsyncIfNeeded(currentArtworkUrl);
+        updateMediaSessionAndNotification();
+        updateOutsideAppOverlay();
+    }
+
     private void applySyncIntent(Intent intent) {
         long sessionId = intent.getLongExtra(EXTRA_SESSION_ID, 0L);
         if (sessionId > 0L) {
@@ -940,7 +989,6 @@ public class MusicPlaybackService extends Service {
         playbackWanted = true;
         if (takeoverActive && nativePlayer != null && nativePlayerPrepared) {
             requestAudioFocus();
-            acquireLocks();
             try {
                 nativePlayer.setVolume(1.0f, 1.0f);
                 if (currentVolume > 0.01f && currentVolume < 0.99f) {
@@ -951,6 +999,7 @@ public class MusicPlaybackService extends Service {
                     isPlaying = true;
                     isLoading = false;
                     lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+                    acquireLocks();
                     startPositionTicker();
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
@@ -959,6 +1008,7 @@ public class MusicPlaybackService extends Service {
                     playbackBaselinePosMs = safeGetNativePosition();
                     isPlaying = false;
                     isLoading = true;
+                    releaseLocks();
                     startPositionTicker();
                     scheduleAdvanceTimeout(nativePlayerSeq, nativePlayer, playbackBaselinePosMs);
                     updateMediaSessionAndNotification();
@@ -1291,7 +1341,7 @@ public class MusicPlaybackService extends Service {
                 isLoading = false;
                 updateMediaSessionAndNotification();
                 updateOutsideAppOverlay();
-                emitStateToBridge("ERROR", "MediaPlayer stalled >2500ms without advancing");
+                emitStateToBridge("ERROR", "MediaPlayer stalled >7000ms without advancing");
             }
         };
         mainHandler.postDelayed(advanceTimeoutRunnable, ADVANCE_TIMEOUT_MS);
@@ -1384,8 +1434,21 @@ public class MusicPlaybackService extends Service {
             mp.setOnPreparedListener(player -> {
                 if (seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) return;
                 cancelPrepareTimeout();
-                nativePlayerPrepared = true;
                 int dur = player.getDuration();
+                if (dur > 0 && dur <= 60_000) {
+                    nativePlayerPrepared = false;
+                    releaseLocks();
+                    releaseNativePlayerOnly();
+                    if (!tryNextBackupStream(startPositionMs)) {
+                        isPlaying = false;
+                        isLoading = false;
+                        updateMediaSessionAndNotification();
+                        updateOutsideAppOverlay();
+                        emitStateToBridge("ERROR", "Rejected short preview stream (" + Math.round(dur / 1000f) + "s)");
+                    }
+                    return;
+                }
+                nativePlayerPrepared = true;
                 if (dur > 0) {
                     currentDurationMs = dur;
                 }
@@ -1416,11 +1479,10 @@ public class MusicPlaybackService extends Service {
 
                 if (playbackWanted && (focusGranted || requestAudioFocus())) {
                     player.start();
-                    // Do NOT report isPlaying = true until currentTime advances > 150ms
+                    // Do NOT report isPlaying = true or acquire WakeLock until currentTime advances >= 200ms
                     nativeAdvanceConfirmed = false;
                     isLoading = true;
                     isPlaying = false;
-                    acquireLocks();
                     startPositionTicker();
                     scheduleAdvanceTimeout(seq, player, playbackBaselinePosMs);
                 } else if (playbackWanted) {
@@ -1428,7 +1490,6 @@ public class MusicPlaybackService extends Service {
                     nativeAdvanceConfirmed = false;
                     isLoading = true;
                     isPlaying = false;
-                    acquireLocks();
                     startPositionTicker();
                     scheduleAdvanceTimeout(seq, player, playbackBaselinePosMs);
                 } else {
@@ -1496,7 +1557,7 @@ public class MusicPlaybackService extends Service {
                     isLoading = false;
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
-                    emitStateToBridge("ERROR", "MediaPlayer prepare timeout (4500ms)");
+                    emitStateToBridge("ERROR", "MediaPlayer prepare timeout (7000ms)");
                 }
             };
             mainHandler.postDelayed(prepareTimeoutRunnable, PREPARE_TIMEOUT_MS);
@@ -1708,10 +1769,17 @@ public class MusicPlaybackService extends Service {
         }
     }
 
+    private boolean shouldShowLyricsInUi() {
+        return isPlaying && !isLoading && estimatedPositionMs() > 200L;
+    }
+
     private void updateMediaSession(boolean includeMetadata) {
         if (mediaSession == null) return;
         if (includeMetadata) {
-            String displaySubtitle = !currentLyricLine.isEmpty() ? currentLyricLine : currentArtist;
+            boolean showLyricsNow = shouldShowLyricsInUi();
+            String displaySubtitle = isLoading
+                ? "Menyiapkan audio..."
+                : (showLyricsNow && !currentLyricLine.isEmpty() ? currentLyricLine : currentArtist);
             MediaMetadataCompat.Builder metaBuilder = new MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist)
@@ -1761,10 +1829,11 @@ public class MusicPlaybackService extends Service {
         PendingIntent stopIntent = servicePendingIntent(ACTION_STOP, 104);
 
         boolean hasNativeIsland = DeviceIslandDetector.hasNativeSystemIsland(this);
-        String subtitleText = !currentLyricLine.isEmpty()
-            ? currentLyricLine
-            : currentArtist;
-        String subHeader = hasNativeIsland && !currentLyricLine.isEmpty()
+        boolean showLyricsNow = shouldShowLyricsInUi();
+        String subtitleText = isLoading
+            ? "Menyiapkan audio..."
+            : (showLyricsNow && !currentLyricLine.isEmpty() ? currentLyricLine : currentArtist);
+        String subHeader = hasNativeIsland && showLyricsNow && !currentLyricLine.isEmpty()
             ? currentArtist
             : currentAlbum;
 
@@ -2093,9 +2162,26 @@ public class MusicPlaybackService extends Service {
             expandedPlayBtn.invalidate();
         }
         if (expandedCurrentLyricView != null && expandedNextLyricView != null) {
-            boolean hasCurrent = currentLyricLine != null && !currentLyricLine.isEmpty();
-            boolean hasNext = nextLyricLine != null && !nextLyricLine.isEmpty();
-            if (!hasCurrent && !hasNext) {
+            boolean showLyricsNow = shouldShowLyricsInUi();
+            boolean hasCurrent = showLyricsNow && currentLyricLine != null && !currentLyricLine.isEmpty();
+            boolean hasNext = showLyricsNow && nextLyricLine != null && !nextLyricLine.isEmpty();
+            if (isLoading) {
+                expandedCurrentLyricView.setText("Menyiapkan audio...");
+                expandedCurrentLyricView.setTextColor(Color.parseColor("#A0A0A8"));
+                expandedCurrentLyricView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                expandedCurrentLyricView.setTypeface(Typeface.DEFAULT);
+                expandedNextLyricView.setText(currentArtist);
+                expandedNextLyricView.setTextColor(Color.parseColor("#71717A"));
+                expandedNextLyricView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            } else if (!showLyricsNow) {
+                expandedCurrentLyricView.setText(currentArtist);
+                expandedCurrentLyricView.setTextColor(Color.parseColor("#A0A0A8"));
+                expandedCurrentLyricView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                expandedCurrentLyricView.setTypeface(Typeface.DEFAULT);
+                expandedNextLyricView.setText("Ketuk Putar untuk melanjutkan");
+                expandedNextLyricView.setTextColor(Color.parseColor("#71717A"));
+                expandedNextLyricView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            } else if (!hasCurrent && !hasNext) {
                 expandedCurrentLyricView.setText("Lirik tersinkron belum tersedia");
                 expandedCurrentLyricView.setTextColor(Color.parseColor("#A0A0A8"));
                 expandedCurrentLyricView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
@@ -2985,6 +3071,8 @@ public class MusicPlaybackService extends Service {
         if (artworkUrl == null || artworkUrl.trim().isEmpty()) {
             loadedArtworkUrl = "";
             cachedArtworkBitmap = defaultLauncherBitmap;
+            updateMediaSessionAndNotification();
+            updateOutsideAppOverlay();
             return;
         }
         final String targetUrl = artworkUrl.trim();
@@ -2992,6 +3080,9 @@ public class MusicPlaybackService extends Service {
             return;
         }
         loadedArtworkUrl = targetUrl;
+        cachedArtworkBitmap = defaultLauncherBitmap;
+        updateMediaSessionAndNotification();
+        updateOutsideAppOverlay();
         artworkExecutor.execute(() -> {
             Bitmap downloaded = downloadBitmap(targetUrl);
             if (downloaded == null) return;

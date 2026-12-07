@@ -63,6 +63,15 @@ export interface NativeIslandCapability {
 
 interface MusicPlaybackPluginInterface {
   syncPlaybackState(options: NativePlaybackSyncPayload): Promise<void>;
+  updateMetadata(options: {
+    title: string;
+    artist: string;
+    album: string;
+    artworkUrl: string;
+    isPlaying: boolean;
+    durationMs: number;
+    playSessionId?: number;
+  }): Promise<void>;
   play(options: {
     url: string;
     backupUrls?: string[];
@@ -134,9 +143,9 @@ interface SoundwayBackgroundPluginInterface {
 const MusicPlayback = registerPlugin<MusicPlaybackPluginInterface>('MusicPlayback');
 const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground');
 
-const NATIVE_FAILOVER_WATCHDOG_MS = 2500;
-const HTML5_LOAD_TIMEOUT_MS = 2500;
-const HTML5_STALL_WATCHDOG_MS = 2500;
+const NATIVE_FAILOVER_WATCHDOG_MS = 7000;
+const HTML5_LOAD_TIMEOUT_MS = 4500;
+const HTML5_STALL_WATCHDOG_MS = 3500;
 const USER_TOGGLE_GUARD_MS = 450;
 const SILENT_UNLOCK_WAV =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -437,7 +446,23 @@ function ensureNativeListenerAttached(): void {
     }
 
     if (event.state === 'PLAYING') {
-      if ((event.positionMs || 0) > nativeBaselinePosMs + 150) {
+      const idx = candidateIndex;
+      if (event.durationMs > 0 && event.durationMs <= 60_000) {
+        clearFailoverWatchdog();
+        const failedUrl = candidateUrls[idx] || event.streamUrl || '';
+        recordCandidateDiagnostic(
+          idx,
+          failedUrl,
+          'native',
+          `Rejected <=60s preview stream (${Math.round(event.durationMs / 1000)}s)`
+        );
+        if (lockedEngine !== 'native' && candidateUrls.length > 0 && idx < candidateUrls.length) {
+          void MusicPlayback.pause().catch(() => {});
+          void startNativeCandidateAt(bridgeSessionSeq, idx + 1);
+        }
+        return;
+      }
+      if ((event.positionMs || 0) >= nativeBaselinePosMs + 200) {
         nativeConfirmedPlaying = true;
         lockedEngine = 'native';
         clearFailoverWatchdog();
@@ -558,8 +583,8 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
 
   audio.onloadedmetadata = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
-    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration < 75) {
-      handleFailure(`Rejected <75s preview stream (${Math.round(audio.duration)}s)`);
+    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration <= 60) {
+      handleFailure(`Rejected <=60s preview stream (${Math.round(audio.duration)}s)`);
       return;
     }
     if (Number.isFinite(audio.duration) && audio.duration > 1) {
@@ -584,10 +609,14 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     ) {
       return;
     }
+    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration <= 60) {
+      handleFailure(`Rejected <=60s preview stream (${Math.round(audio.duration)}s)`);
+      return;
+    }
     const curSec = audio.currentTime || 0;
     const durSec =
       Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec;
-    if (playingFired && !html5ConfirmedPlaying && !audio.paused && curSec > baselineTimeSec + 0.15) {
+    if (playingFired && !html5ConfirmedPlaying && !audio.paused && curSec >= baselineTimeSec + 0.2) {
       html5ConfirmedPlaying = true;
       lockedEngine = 'html5';
       clearHtmlLoadTimeout();
@@ -629,7 +658,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
         1000
     );
 
-    if (html5ConfirmedPlaying || curSec > baselineTimeSec + 0.15) {
+    if (html5ConfirmedPlaying || curSec >= baselineTimeSec + 0.2) {
       html5ConfirmedPlaying = true;
       lockedEngine = 'html5';
       const posMs = Math.round(curSec * 1000);
@@ -652,7 +681,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
       htmlStallWatchdogTimer = window.setTimeout(() => {
         if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
         if (audio.paused || audio.ended || html5ConfirmedPlaying) return;
-        if ((audio.currentTime || 0) <= baselineTimeSec + 0.15) {
+        if ((audio.currentTime || 0) < baselineTimeSec + 0.2) {
           handleFailure(`HTMLAudio stalled ${HTML5_STALL_WATCHDOG_MS}ms without advancing`);
         }
       }, HTML5_STALL_WATCHDOG_MS);
@@ -1141,6 +1170,37 @@ export function moveNativeAppToBackground(): void {
   void MusicPlayback.moveToBackground().catch(() => {
     void SoundwayBackground.moveToBackground().catch(() => {});
   });
+}
+
+export function updateNativeMetadata(options: {
+  track: Track;
+  isPlaying?: boolean;
+  durationSec?: number;
+  playSessionId?: number;
+}): void {
+  lastLyricSent = '';
+  lastSyncSig = '';
+  sessionTrack = options.track;
+  sessionDurationSec = Math.max(
+    0,
+    options.durationSec || options.track.officialDuration || options.track.duration || 0
+  );
+  sessionPositionSec = 0;
+  if (typeof options.playSessionId === 'number' && options.playSessionId > 0) {
+    sessionPlaySessionId = options.playSessionId;
+  }
+  syncMediaSessionMetadata(options.track, Boolean(options.isPlaying));
+  if (!isNativeAndroidPlatform()) return;
+  hasSyncedTrackInSession = true;
+  void MusicPlayback.updateMetadata({
+    title: options.track.title || 'Soundway',
+    artist: options.track.artist || 'Pemutar Musik',
+    album: options.track.album || 'Soundway',
+    artworkUrl: options.track.artworkUrl || '',
+    isPlaying: Boolean(options.isPlaying),
+    durationMs: Math.max(0, Math.round(sessionDurationSec * 1000)),
+    playSessionId: sessionPlaySessionId,
+  }).catch(() => {});
 }
 
 export function syncNativePlaybackState(

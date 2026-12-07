@@ -132,6 +132,26 @@ public class MusicPlaybackPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void updateMetadata(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            call.resolve();
+            return;
+        }
+        Intent intent = new Intent(context, MusicPlaybackService.class);
+        intent.setAction(MusicPlaybackService.ACTION_UPDATE_METADATA);
+        intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, Boolean.TRUE.equals(call.getBoolean("isPlaying", false)));
+        intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
+        intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
+        startServiceSafely(context, intent);
+        call.resolve();
+    }
+
+    @PluginMethod
     public void play(PluginCall call) {
         Context context = getContext();
         if (context == null) {

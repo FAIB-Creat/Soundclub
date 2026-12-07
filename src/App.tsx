@@ -63,6 +63,7 @@ import {
   syncNativeIslandOffsetY,
   syncNativeLyricLine,
   syncNativePlaybackState,
+  updateNativeMetadata,
   type NativeIslandCapability,
 } from './services/nativePlaybackBridge';
 import type {
@@ -375,7 +376,7 @@ export default function App() {
         'soundway_overlay_prompt_dismissed_v1',
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
-        'soundway_stream_cache_v466_audible',
+        'soundway_stream_cache_v466_verified',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -1090,10 +1091,14 @@ export default function App() {
       }
 
       const lines = activeTrackLyricsRef.current;
+      const canShowLyricsNow =
+        engineIsPlayingRef.current &&
+        !engineIsLoadingRef.current &&
+        currentTime > 0.2;
       let activeLyricLine = '';
       let nextLyricLine = '';
       let activeLyricWord = '';
-      if (lines.length > 0) {
+      if (canShowLyricsNow && lines.length > 0) {
         const timeline = evaluateLyricsTimeline(lines, currentTime, effectiveDur);
         if (timeline.mode === 'line' && timeline.activeIndex >= 0) {
           const activeLineObj = lines[timeline.activeIndex];
@@ -1119,6 +1124,8 @@ export default function App() {
           nextLyricLine = lines[upcomingIdx]?.text?.trim() || '';
         }
         syncNativeLyricLine(activeLyricLine, nextLyricLine, activeLyricWord);
+      } else {
+        syncNativeLyricLine('', '', '');
       }
 
       if (effectiveDur > 0) {
@@ -1142,9 +1149,9 @@ export default function App() {
             positionSec: currentTime,
             durationSec: effectiveDur,
             playbackSpeed: clock.playbackRate,
-            lyricLine: activeLyricLine,
-            nextLyricLine,
-            lyricWord: activeLyricWord,
+            lyricLine: canShowLyricsNow ? activeLyricLine : '',
+            nextLyricLine: canShowLyricsNow ? nextLyricLine : '',
+            lyricWord: canShowLyricsNow ? activeLyricWord : '',
             deviceLabel: engineDeviceLabelRef.current,
             playSessionId: playSessionIdRef.current,
             nextTrack,
@@ -1287,20 +1294,45 @@ export default function App() {
         ready: false,
       };
 
-      // Update UI, MediaSession, and Dynamic Island optimistically in <1ms on every tap
+      const optimisticDur = track.officialDuration || track.duration || 0;
+
+      // Update UI, MediaSession, and Dynamic Island atomically & synchronously in <1ms on every tap
       setTrackTransitionDir(options?.direction ?? 1);
       currentTrackRef.current = track;
       setCurrentTrack(track);
+      engineDurationRef.current = optimisticDur;
+      engineIsLoadingRef.current = true;
+      engineIsPlayingRef.current = false;
+      setEngineState((prev) => ({
+        ...prev,
+        currentTime: 0,
+        duration: optimisticDur,
+        isLoading: true,
+        isPlaying: false,
+      }));
+      const immediateCachedLyrics = getCachedLyrics(track.title, track.artist);
+      const immediateLines = immediateCachedLyrics?.syncedLines || [];
+      activeTrackLyricsRef.current = immediateLines;
+      activeMatchedLyricDurationRef.current = immediateCachedLyrics?.matchedDuration;
+      setActiveTrackLyrics(immediateLines);
+      setActiveMatchedLyricDuration(immediateCachedLyrics?.matchedDuration);
+
       soundclubEngine.lockMasterVolume(masterVolumeRef.current);
       if (options?.transitionMode === 'auto_crossfade') {
         soundclubEngine.prepareAutoCrossfade(track, sessionId, resolvedEffect);
       } else {
         soundclubEngine.prepareUiForPendingTrack(track, sessionId, resolvedEffect);
       }
-      const optimisticDur = track.officialDuration || track.duration || 210;
       syncMediaSessionMetadata(track, false);
       syncMediaSessionPosition(optimisticDur, 0, 1);
       if (isNativeAndroidPlatform()) {
+        updateNativeMetadata({
+          track,
+          isPlaying: false,
+          durationSec: optimisticDur,
+          playSessionId: sessionId,
+        });
+        syncNativeLyricLine('', '', '');
         syncNativePlaybackState(track, {
           isPlaying: false,
           streamUrl: '',
@@ -1319,9 +1351,7 @@ export default function App() {
         if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
 
         // Forward cached or live-fetched word-level lyrics boundary times & lock stream duration to lyricTrackDuration
-        const cachedLyrics = getCachedLyrics(track.title, track.artist);
-        setActiveTrackLyrics(cachedLyrics?.syncedLines || []);
-        setActiveMatchedLyricDuration(cachedLyrics?.matchedDuration);
+        const cachedLyrics = immediateCachedLyrics || getCachedLyrics(track.title, track.artist);
         let lockedLyricDuration =
           cachedLyrics?.matchedDuration && cachedLyrics.matchedDuration > 45
             ? cachedLyrics.matchedDuration
