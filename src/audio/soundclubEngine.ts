@@ -17,6 +17,7 @@ import {
   seekNativeStream,
   setNativePlaybackSpeed,
   setNativeVolume,
+  unlockNativeFailoverHtmlAudio,
   type NativePlaybackStateEvent,
 } from '../services/nativePlaybackBridge';
 import {
@@ -491,6 +492,7 @@ class SoundclubAudioEngine {
       ) => Promise<{
         urls: string[];
         headers?: Record<string, string>;
+        headersByUrl?: Record<string, Record<string, string>>;
         videoIds?: string[];
         duration?: number;
       } | null>)
@@ -622,6 +624,7 @@ class SoundclubAudioEngine {
         ) => Promise<{
           urls: string[];
           headers?: Record<string, string>;
+          headersByUrl?: Record<string, Record<string, string>>;
           videoIds?: string[];
           duration?: number;
         } | null>)
@@ -643,6 +646,7 @@ class SoundclubAudioEngine {
     this.userIntentPlay = true;
     this.wantsPlay = true;
     this.startBackgroundKeepAlive();
+    unlockNativeFailoverHtmlAudio();
     if (isNativeAndroidPlatform()) {
       return;
     }
@@ -3673,6 +3677,7 @@ class SoundclubAudioEngine {
               url: freshUrls[0],
               backupUrls: freshUrls.slice(1),
               headers: backup.headers || track.streamHeaders,
+              headersByUrl: backup.headersByUrl || track.streamHeadersByUrl,
               track,
               positionSec: 0,
               durationSec: this.state.duration,
@@ -3698,6 +3703,9 @@ class SoundclubAudioEngine {
     if (typeof expectedToken === 'number' && expectedToken !== this.activePlaybackToken) {
       return;
     }
+
+    // Synchronous WebView HTMLAudio unlock BEFORE any await so async stream URLs never play muted
+    unlockNativeFailoverHtmlAudio();
 
     if (
       typeof expectedToken !== 'number' &&
@@ -3750,11 +3758,13 @@ class SoundclubAudioEngine {
         ...rawNativeUrls.filter((u) => isPreviewAudioUrl(u)),
       ];
       let resolvedNativeHeaders = track.streamHeaders;
+      let resolvedNativeHeadersByUrl = track.streamHeadersByUrl;
       if (nativeUrls.length === 0 && this.backupStreamResolver) {
         const backup = await this.backupStreamResolver(track).catch(() => null);
         if (token !== this.activePlaybackToken) return;
         if (backup?.urls?.length) {
           resolvedNativeHeaders = backup.headers || resolvedNativeHeaders;
+          resolvedNativeHeadersByUrl = backup.headersByUrl || resolvedNativeHeadersByUrl;
           for (const u of backup.urls) {
             if (u && /^https?:\/\//i.test(u) && !nativeUrls.includes(u)) {
               nativeUrls.push(u);
@@ -3779,6 +3789,7 @@ class SoundclubAudioEngine {
             url: nativeUrls[0],
             backupUrls: nativeUrls.slice(1),
             headers: resolvedNativeHeaders,
+            headersByUrl: resolvedNativeHeadersByUrl,
             track,
             positionSec: 0,
             durationSec: this.state.duration,

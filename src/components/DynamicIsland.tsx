@@ -651,11 +651,15 @@ export const DynamicIsland = memo(function DynamicIsland({
     const pushBounds = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width >= 120 && rect.height >= 26) {
+        const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
         syncNativeIslandBounds({
           x: rect.left,
           y: rect.top,
           width: rect.width,
           height: rect.height,
+          topPx: Math.round(rect.top * dpr),
+          widthPx: Math.round(rect.width * dpr),
+          heightPx: Math.round(rect.height * dpr),
         });
       }
     };
@@ -830,8 +834,8 @@ export const DynamicIsland = memo(function DynamicIsland({
         />
       )}
 
-      {/* Center-Locked Top Dynamic Island Container */}
-      <div className="fixed top-[11px] left-1/2 -translate-x-1/2 z-50 flex justify-center w-[calc(100vw-24px)] max-w-[392px] pointer-events-none">
+      {/* Center-Locked Top Dynamic Island Container (cleanly below status bar) */}
+      <div className="fixed top-[6px] left-1/2 -translate-x-1/2 z-50 flex justify-center w-[calc(100vw-24px)] max-w-[392px] pointer-events-none">
         <motion.div
           ref={!expanded ? compactPillRef : undefined}
           layout={!isDragging}
@@ -842,7 +846,7 @@ export const DynamicIsland = memo(function DynamicIsland({
           transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
           style={{
             transformOrigin: 'top center',
-            backgroundColor: expanded ? 'rgba(18, 18, 21, 0.95)' : '#000000',
+            backgroundColor: expanded ? 'rgba(18, 18, 21, 0.95)' : '#0B0B0E',
             transform: isDragging
               ? `translate3d(0px, ${dragOffsetY}px, 0) scale(${dismissPreview ? 0.94 : 1.01})`
               : undefined,
@@ -852,7 +856,7 @@ export const DynamicIsland = memo(function DynamicIsland({
               ? currentTrack
                 ? `${glowColor}38`
                 : 'rgba(255, 255, 255, 0.14)'
-              : '#2A2A30',
+              : 'rgba(255, 255, 255, 0.15)',
             boxShadow: '0 10px 24px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255,255,255,0.08)',
           }}
           className={`pointer-events-auto border overflow-hidden select-none ${
@@ -865,15 +869,15 @@ export const DynamicIsland = memo(function DynamicIsland({
             expanded
               ? 'w-full rounded-[28px] p-4'
               : isCompact
-              ? 'w-[168px] h-[34px] rounded-full px-2 flex items-center cursor-pointer'
+              ? 'w-[176px] h-[34px] rounded-[17px] px-2 flex items-center cursor-pointer'
               : hasLiveLyricPreview
               ? 'w-fit max-w-[290px] sm:max-w-[330px] rounded-[22px] px-3 py-1.5 cursor-pointer'
-              : 'w-[168px] h-[34px] rounded-full px-2 flex items-center cursor-pointer'
+              : 'w-[176px] h-[34px] rounded-[17px] px-2 flex items-center cursor-pointer'
           }`}
         >
           {!expanded ? (
             isCompact || !hasLiveLyricPreview ? (
-              /* Camera-aligned centered compact pill: 22dp art + marquee title + mini 3-bar equalizer */
+              /* Centered 176x34 compact pill: 22dp circular art + 12sp marquee title + 18dp 3-bar equalizer */
               <div
                 role="button"
                 tabIndex={0}
@@ -885,7 +889,7 @@ export const DynamicIsland = memo(function DynamicIsland({
                     setExpanded(true);
                   }
                 }}
-                className="flex items-center justify-between gap-1.5 w-full min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
+                className="flex items-center justify-between w-full min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
               >
                 <span
                   className="w-[22px] h-[22px] rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
@@ -901,9 +905,9 @@ export const DynamicIsland = memo(function DynamicIsland({
                   />
                 </span>
 
-                <div className="min-w-0 flex-1 overflow-hidden">
+                <div className="min-w-0 flex-1 overflow-hidden mx-2">
                   <p
-                    className={`text-[11.5px] font-semibold text-[#FFFFFF] tracking-tight whitespace-nowrap ${
+                    className={`text-[12px] font-semibold text-[#FFFFFF] tracking-tight whitespace-nowrap ${
                       currentTrack.title.length > 14 ? 'soundway-marquee' : 'truncate'
                     }`}
                   >
@@ -911,30 +915,32 @@ export const DynamicIsland = memo(function DynamicIsland({
                   </p>
                 </div>
 
-                {isLoading ? (
-                  <span className="flex items-center gap-1 pr-0.5 shrink-0" aria-hidden="true">
-                    <span
-                      className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                      style={{ animationDelay: '0ms' }}
+                <div className="w-[18px] flex items-center justify-end shrink-0">
+                  {isLoading ? (
+                    <span className="flex items-center gap-0.5 shrink-0" aria-hidden="true">
+                      <span
+                        className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                        style={{ animationDelay: '0ms' }}
+                      />
+                      <span
+                        className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                        style={{ animationDelay: '150ms' }}
+                      />
+                      <span
+                        className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
+                        style={{ animationDelay: '300ms' }}
+                      />
+                    </span>
+                  ) : (
+                    <FluidSpectrumWaveform
+                      isPlaying={isPlaying}
+                      isLoading={isLoading}
+                      effect={effect}
+                      glowColor={glowColor}
+                      barCount={3}
                     />
-                    <span
-                      className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                      style={{ animationDelay: '150ms' }}
-                    />
-                    <span
-                      className="w-1 h-1 rounded-full bg-white/85 micro-wave-dot"
-                      style={{ animationDelay: '300ms' }}
-                    />
-                  </span>
-                ) : (
-                  <FluidSpectrumWaveform
-                    isPlaying={isPlaying}
-                    isLoading={isLoading}
-                    effect={effect}
-                    glowColor={glowColor}
-                    barCount={3}
-                  />
-                )}
+                  )}
+                </div>
               </div>
             ) : (
               /* Centered Compact Pill with locked track.title & optional live lyric preview */

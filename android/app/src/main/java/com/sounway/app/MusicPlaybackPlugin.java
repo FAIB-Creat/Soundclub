@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
@@ -209,15 +210,15 @@ public class MusicPlaybackPlugin extends Plugin {
     public void setIslandOffsetY(PluginCall call) {
         Context ctx = getContext();
         if (ctx != null) {
-            Double rawObj = call.getDouble("offsetDp", 11.0);
-            int rawDp = rawObj != null ? (int) Math.round(rawObj) : 11;
-            int clampedDp = Math.max(4, Math.min(32, rawDp));
+            Double rawObj = call.getDouble("offsetDp", 0.0);
+            int rawDp = rawObj != null ? (int) Math.round(rawObj) : 0;
+            int clampedDp = Math.max(-12, Math.min(20, rawDp));
             SharedPreferences prefs = ctx.getSharedPreferences(
                 SoundwayBootReceiver.PREFS_NAME,
                 Context.MODE_PRIVATE
             );
             prefs.edit()
-                .putInt(SoundwayBootReceiver.KEY_ISLAND_OFFSET_DP, clampedDp)
+                .putInt(SoundwayBootReceiver.KEY_ISLAND_FINE_OFFSET_DP, clampedDp)
                 .apply();
             Intent intent = new Intent(ctx, MusicPlaybackService.class);
             intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_OFFSET);
@@ -232,11 +233,33 @@ public class MusicPlaybackPlugin extends Plugin {
     @PluginMethod
     public void setIslandBounds(PluginCall call) {
         Context ctx = getContext();
-        if (ctx != null) {
-            Double wObj = call.getDouble("width", 168.0);
-            Double hObj = call.getDouble("height", 34.0);
-            int widthDp = Math.max(136, Math.min(210, wObj != null ? (int) Math.round(wObj) : 168));
-            int heightDp = Math.max(28, Math.min(44, hObj != null ? (int) Math.round(hObj) : 34));
+        if (ctx == null) {
+            call.resolve();
+            return;
+        }
+        Double wObj = call.getDouble("width", 176.0);
+        Double hObj = call.getDouble("height", 34.0);
+        Double topPxObj = call.getDouble("topPx", 0.0);
+        Double widthPxObj = call.getDouble("widthPx", 0.0);
+        Double heightPxObj = call.getDouble("heightPx", 0.0);
+        int widthDp = Math.max(150, Math.min(210, wObj != null ? (int) Math.round(wObj) : 176));
+        int heightDp = Math.max(28, Math.min(44, hObj != null ? (int) Math.round(hObj) : 34));
+        int localTopPx = topPxObj != null ? Math.max(0, (int) Math.round(topPxObj)) : 0;
+        int widthPx = widthPxObj != null ? Math.max(0, (int) Math.round(widthPxObj)) : 0;
+        int heightPx = heightPxObj != null ? Math.max(0, (int) Math.round(heightPxObj)) : 0;
+
+        Runnable dispatchBounds = () -> {
+            int webViewScreenTop = 0;
+            try {
+                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                if (webView != null) {
+                    int[] loc = new int[2];
+                    webView.getLocationOnScreen(loc);
+                    webViewScreenTop = Math.max(0, loc[1]);
+                }
+            } catch (Exception ignored) {}
+
+            int screenTopPx = localTopPx > 0 ? webViewScreenTop + localTopPx : 0;
             SharedPreferences prefs = ctx.getSharedPreferences(
                 SoundwayBootReceiver.PREFS_NAME,
                 Context.MODE_PRIVATE
@@ -244,16 +267,28 @@ public class MusicPlaybackPlugin extends Plugin {
             prefs.edit()
                 .putInt("island_width_dp", widthDp)
                 .putInt("island_height_dp", heightDp)
+                .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_TOP_PX, screenTopPx)
+                .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_WIDTH_PX, widthPx)
+                .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_HEIGHT_PX, heightPx)
                 .apply();
             Intent intent = new Intent(ctx, MusicPlaybackService.class);
             intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_BOUNDS);
             intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_WIDTH_DP, widthDp);
             intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_DP, heightDp);
+            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_TOP_PX, screenTopPx);
+            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_WIDTH_PX, widthPx);
+            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_PX, heightPx);
             try {
                 ctx.startService(intent);
             } catch (Exception ignored) {}
+            call.resolve();
+        };
+
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(dispatchBounds);
+        } else {
+            dispatchBounds.run();
         }
-        call.resolve();
     }
 
     @PluginMethod

@@ -2,10 +2,10 @@ import type { CapsuleCornerPosition, CapsuleDisplayMode } from '../types/music';
 
 export const CAPSULE_MODE_STORAGE_KEY = 'soundway_capsule_mode';
 export const CAPSULE_CORNER_STORAGE_KEY = 'soundway_capsule_corner';
-export const CAPSULE_OFFSET_Y_STORAGE_KEY = 'soundway_capsule_offset_y_dp';
-export const DEFAULT_CAPSULE_OFFSET_Y_DP = 11;
-export const MIN_CAPSULE_OFFSET_Y_DP = 4;
-export const MAX_CAPSULE_OFFSET_Y_DP = 32;
+export const CAPSULE_OFFSET_Y_STORAGE_KEY = 'soundway_capsule_fine_offset_dp';
+export const DEFAULT_CAPSULE_OFFSET_Y_DP = 0;
+export const MIN_CAPSULE_OFFSET_Y_DP = -12;
+export const MAX_CAPSULE_OFFSET_Y_DP = 20;
 export const CAPSULE_AUTO_SHRINK_MS = 4000;
 export const CAPSULE_EXPANDED_AUTO_COLLAPSE_MS = 5000;
 

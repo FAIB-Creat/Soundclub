@@ -21,6 +21,10 @@ public class SoundwayBootReceiver extends BroadcastReceiver {
     public static final String KEY_ISLAND_ENABLED = "island_enabled";
     public static final String KEY_CAPSULE_MODE = "capsule_mode";
     public static final String KEY_ISLAND_OFFSET_DP = "island_offset_dp";
+    public static final String KEY_ISLAND_FINE_OFFSET_DP = "island_fine_offset_dp";
+    public static final String KEY_ISLAND_SYNCED_TOP_PX = "island_synced_top_px";
+    public static final String KEY_ISLAND_SYNCED_WIDTH_PX = "island_synced_width_px";
+    public static final String KEY_ISLAND_SYNCED_HEIGHT_PX = "island_synced_height_px";
 
     @Override
     public void onReceive(Context context, Intent intent) {

@@ -87,6 +87,9 @@ interface MusicPlaybackPluginInterface {
     y: number;
     width: number;
     height: number;
+    topPx?: number;
+    widthPx?: number;
+    heightPx?: number;
   }): Promise<void>;
   getState(): Promise<NativeTakeoverSnapshot>;
   getIslandCapability(): Promise<NativeIslandCapability>;
@@ -120,7 +123,10 @@ const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('So
 
 const NATIVE_FAILOVER_WATCHDOG_MS = 2500;
 const HTML5_LOAD_TIMEOUT_MS = 4500;
+const HTML5_STALL_WATCHDOG_MS = 2800;
 const USER_TOGGLE_GUARD_MS = 450;
+const SILENT_UNLOCK_WAV =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 export function isNativeAndroidPlatform(): boolean {
   try {
@@ -146,16 +152,21 @@ type BridgeEngineMode = 'native' | 'html5';
 let bridgeSessionSeq = 0;
 let activeEngine: BridgeEngineMode = 'native';
 let nativeConfirmedPlaying = false;
+let nativeBaselinePosMs = 0;
 let failoverWatchdogTimer: number | null = null;
 let htmlLoadTimeoutTimer: number | null = null;
+let htmlStallWatchdogTimer: number | null = null;
 let candidateUrls: string[] = [];
 let candidateIndex = 0;
+let sessionHeadersByUrl: Record<string, Record<string, string>> = {};
+let sessionDefaultHeaders: Record<string, string> | undefined;
 let sessionTrack: Track | null = null;
 let sessionDurationSec = 0;
 let sessionPositionSec = 0;
 let sessionVolume = 0.8;
 let sessionPlaybackSpeed = 1;
 let fallbackAudioEl: HTMLAudioElement | null = null;
+let htmlAudioUnlocked = false;
 let nativeBridgeListenerAttached = false;
 
 const playbackStateSubscribers = new Set<(event: NativePlaybackStateEvent) => void>();
@@ -219,10 +230,28 @@ function clearHtmlLoadTimeout(): void {
   }
 }
 
+function clearHtmlStallWatchdog(): void {
+  if (htmlStallWatchdogTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(htmlStallWatchdogTimer);
+    htmlStallWatchdogTimer = null;
+  }
+}
+
 function stopFallbackHtmlAudio(): void {
   clearHtmlLoadTimeout();
+  clearHtmlStallWatchdog();
   if (!fallbackAudioEl) return;
   try {
+    fallbackAudioEl.onloadedmetadata = null;
+    fallbackAudioEl.onplaying = null;
+    fallbackAudioEl.onpause = null;
+    fallbackAudioEl.onended = null;
+    fallbackAudioEl.onerror = null;
+    const currentSrc = fallbackAudioEl.getAttribute('src') || '';
+    if (currentSrc.startsWith('data:')) {
+      // Preserve unlocked gesture audio element without wiping src right after unlock
+      return;
+    }
     fallbackAudioEl.pause();
     fallbackAudioEl.removeAttribute('src');
     fallbackAudioEl.load();
@@ -236,11 +265,44 @@ function ensureFallbackHtmlAudio(): HTMLAudioElement | null {
   if (!fallbackAudioEl) {
     const audio = new Audio();
     audio.preload = 'auto';
-    // Never set crossOrigin on failover HTML5 audio so Deezer/iTunes/CDN streams always load cleanly
+    audio.muted = false;
+    audio.volume = 1.0;
+    // Never set crossOrigin on failover HTML5 audio so JioSaavn/SoundCloud/Deezer/iTunes/CDN streams always load cleanly
     audio.removeAttribute('crossorigin');
     fallbackAudioEl = audio;
   }
   return fallbackAudioEl;
+}
+
+/**
+ * MUST be invoked synchronously inside the user's tap handler (before any await)
+ * so Android WebView permanently unlocks audio playback for async streams resolved later.
+ */
+export function unlockNativeFailoverHtmlAudio(): void {
+  const audio = ensureFallbackHtmlAudio();
+  if (!audio) return;
+  if (
+    activeEngine === 'html5' &&
+    audio.getAttribute('src') &&
+    !audio.getAttribute('src')?.startsWith('data:') &&
+    !audio.paused
+  ) {
+    return;
+  }
+  try {
+    audio.muted = false;
+    audio.volume = 1.0;
+    if (!htmlAudioUnlocked || !audio.getAttribute('src')) {
+      audio.src = SILENT_UNLOCK_WAV;
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {});
+      }
+      htmlAudioUnlocked = true;
+    }
+  } catch {
+    // ignore WebView unlock edge errors
+  }
 }
 
 function ensureNativeListenerAttached(): void {
@@ -262,8 +324,11 @@ function ensureNativeListenerAttached(): void {
     }
 
     if (event.state === 'PLAYING') {
-      nativeConfirmedPlaying = true;
-      clearFailoverWatchdog();
+      // Confirm native playback healthy ONLY once positionMs genuinely advances (>= 250ms)
+      if ((event.positionMs || 0) >= nativeBaselinePosMs + 250) {
+        nativeConfirmedPlaying = true;
+        clearFailoverWatchdog();
+      }
       emitPlaybackStateEvent(event);
       return;
     }
@@ -276,10 +341,10 @@ function ensureNativeListenerAttached(): void {
 
     if (event.state === 'ERROR') {
       clearFailoverWatchdog();
-      // Silently trigger HTML5 <audio> failover before surfacing any error
+      // Silently trigger HTML5 <audio> failover on current/remaining candidateUrls before surfacing any error
       const seq = bridgeSessionSeq;
       if (candidateUrls.length > 0) {
-        activateHtml5Failover(seq, 0);
+        activateHtml5Failover(seq, candidateIndex);
         return;
       }
       emitPlaybackStateEvent(event);
@@ -295,6 +360,7 @@ function ensureNativeListenerAttached(): void {
 function tryHtml5CandidateAt(seq: number, idx: number): void {
   if (seq !== bridgeSessionSeq || activeEngine !== 'html5') return;
   clearHtmlLoadTimeout();
+  clearHtmlStallWatchdog();
 
   if (idx >= candidateUrls.length) {
     emitPlaybackStateEvent({
@@ -323,6 +389,7 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
   const handleFailure = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlLoadTimeout();
+    clearHtmlStallWatchdog();
     tryHtml5CandidateAt(seq, idx + 1);
   };
 
@@ -343,10 +410,12 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
   audio.onplaying = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlLoadTimeout();
+    clearHtmlStallWatchdog();
+    const baselineTimeSec = audio.currentTime || 0;
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
     );
-    const posMs = Math.round((audio.currentTime || 0) * 1000);
+    const posMs = Math.round(baselineTimeSec * 1000);
     if (sessionTrack) {
       syncMediaSessionMetadata(sessionTrack, true);
       syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
@@ -357,10 +426,22 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
       durationMs: durMs,
       streamUrl: targetUrl,
     });
+
+    // Silent-stall check for HTML5 audio: verify currentTime advances >= 0.25s within 2.8s
+    if (typeof window !== 'undefined') {
+      htmlStallWatchdogTimer = window.setTimeout(() => {
+        if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+        if (audio.paused || audio.ended) return;
+        if ((audio.currentTime || 0) < baselineTimeSec + 0.25) {
+          handleFailure();
+        }
+      }, HTML5_STALL_WATCHDOG_MS);
+    }
   };
 
   audio.onpause = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    clearHtmlStallWatchdog();
     if (audio.ended) return;
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
@@ -381,6 +462,7 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
   audio.onended = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlLoadTimeout();
+    clearHtmlStallWatchdog();
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
     );
@@ -396,7 +478,8 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
 
   try {
     audio.pause();
-    audio.volume = Math.max(0, Math.min(1, sessionVolume));
+    audio.muted = false;
+    audio.volume = sessionVolume <= 0 ? 0 : Math.max(0.05, Math.min(1, sessionVolume || 1.0));
     audio.playbackRate = sessionPlaybackSpeed > 0 ? sessionPlaybackSpeed : 1;
     audio.src = targetUrl;
     audio.load();
@@ -404,7 +487,6 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(() => {
-        // Wait for onerror or load timeout if buffering; if immediate reject, advance
         if (audio.error) {
           handleFailure();
         }
@@ -431,6 +513,7 @@ export async function playNativeStream(options: {
   url: string;
   backupUrls?: string[];
   headers?: Record<string, string>;
+  headersByUrl?: Record<string, Record<string, string>>;
   track: Track;
   positionSec?: number;
   durationSec?: number;
@@ -455,12 +538,15 @@ export async function playNativeStream(options: {
   sessionTrack = track;
   sessionDurationSec = Math.max(0, options.durationSec || track.duration || 0);
   sessionPositionSec = Math.max(0, options.positionSec || 0);
+  nativeBaselinePosMs = Math.max(0, Math.round(sessionPositionSec * 1000));
   sessionPlaybackSpeed =
     typeof options.playbackSpeed === 'number' && options.playbackSpeed > 0
       ? options.playbackSpeed
       : 1;
   sessionVolume =
     typeof options.volume === 'number' ? Math.max(0, Math.min(1, options.volume)) : 0.8;
+  sessionDefaultHeaders = options.headers;
+  sessionHeadersByUrl = options.headersByUrl || {};
 
   const uniqueCandidates: string[] = [];
   for (const u of [options.url, ...(options.backupUrls || [])]) {
@@ -476,21 +562,24 @@ export async function playNativeStream(options: {
       if (mySeq !== bridgeSessionSeq || nativeConfirmedPlaying || activeEngine !== 'native') {
         return;
       }
-      // Native MediaPlayer failed to reach PLAYING within 2.5s -> silent HTML5 failover
+      // Native MediaPlayer stalled/muted (positionMs did not advance >= 250ms within 2.5s) -> silent HTML5 failover
       activateHtml5Failover(mySeq, 0);
     }, NATIVE_FAILOVER_WATCHDOG_MS);
   }
 
+  const primaryUrl = candidateUrls[0] || options.url;
+  const primaryHeaders = sessionHeadersByUrl[primaryUrl] || sessionDefaultHeaders;
+
   try {
     await MusicPlayback.play({
-      url: options.url,
-      backupUrls: options.backupUrls || [],
-      ...(options.headers ? { headers: options.headers } : {}),
+      url: primaryUrl,
+      backupUrls: candidateUrls.slice(1),
+      ...(primaryHeaders ? { headers: primaryHeaders } : {}),
       title: track.title || 'Soundway',
       artist: track.artist || 'Pemutar Musik',
       album: track.album || 'Soundway',
       artworkUrl: track.artworkUrl || '',
-      positionMs: Math.max(0, Math.round((options.positionSec || 0) * 1000)),
+      positionMs: nativeBaselinePosMs,
       durationMs: Math.max(0, Math.round((options.durationSec || track.duration || 0) * 1000)),
       playbackSpeed: sessionPlaybackSpeed,
       volume: sessionVolume,
@@ -503,7 +592,7 @@ export async function playNativeStream(options: {
         : 0,
     });
   } catch {
-    // Immediate plugin error -> silent failover to HTML5 <audio> without showing toast
+    // Immediate plugin error -> silent failover to unlocked HTML5 <audio> without showing toast
     if (mySeq === bridgeSessionSeq && candidateUrls.length > 0) {
       activateHtml5Failover(mySeq, 0);
     }
@@ -605,7 +694,7 @@ let lastIslandBoundsSig = '';
 
 export function syncNativeIslandOffsetY(offsetDp: number): void {
   if (!isNativeAndroidPlatform()) return;
-  const clamped = Math.max(4, Math.min(32, Math.round(Number.isFinite(offsetDp) ? offsetDp : 11)));
+  const clamped = Math.max(-12, Math.min(20, Math.round(Number.isFinite(offsetDp) ? offsetDp : 0)));
   void MusicPlayback.setIslandOffsetY({ offsetDp: clamped }).catch(() => {});
 }
 
@@ -614,16 +703,32 @@ export function syncNativeIslandBounds(bounds: {
   y: number;
   width: number;
   height: number;
+  topPx?: number;
+  widthPx?: number;
+  heightPx?: number;
 }): void {
   if (!isNativeAndroidPlatform()) return;
-  const width = Math.max(136, Math.min(210, Math.round(bounds.width || 168)));
+  const width = Math.max(150, Math.min(210, Math.round(bounds.width || 176)));
   const height = Math.max(28, Math.min(44, Math.round(bounds.height || 34)));
   const x = Math.round(bounds.x || 0);
-  const y = Math.round(bounds.y || 11);
-  const sig = `${x}|${y}|${width}|${height}`;
+  const y = Math.round(bounds.y || 6);
+  const topPx = typeof bounds.topPx === 'number' && Number.isFinite(bounds.topPx) ? Math.round(bounds.topPx) : 0;
+  const widthPx =
+    typeof bounds.widthPx === 'number' && Number.isFinite(bounds.widthPx) ? Math.round(bounds.widthPx) : 0;
+  const heightPx =
+    typeof bounds.heightPx === 'number' && Number.isFinite(bounds.heightPx) ? Math.round(bounds.heightPx) : 0;
+  const sig = `${x}|${y}|${width}|${height}|${topPx}|${widthPx}|${heightPx}`;
   if (sig === lastIslandBoundsSig) return;
   lastIslandBoundsSig = sig;
-  void MusicPlayback.setIslandBounds({ x, y, width, height }).catch(() => {});
+  void MusicPlayback.setIslandBounds({
+    x,
+    y,
+    width,
+    height,
+    topPx,
+    widthPx,
+    heightPx,
+  }).catch(() => {});
 }
 
 export async function getNativeIslandCapability(): Promise<NativeIslandCapability | null> {

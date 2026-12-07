@@ -571,47 +571,47 @@ export function PlayerSettingsSheet({
                               Posisi Vertikal Dynamic Island (Luar Aplikasi)
                             </p>
                             <p className="text-[11px] text-[#A1A1AA] mt-0.5 leading-snug">
-                              Sejajarkan kapsul luar aplikasi tepat di kamera depan
+                              Menyelaraskan posisi vertikal kapsul tepat di bawah status bar
                             </p>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
-                            {islandOffsetDp !== 11 && (
+                            {islandOffsetDp !== 0 && (
                               <button
                                 type="button"
-                                onClick={() => onChangeIslandOffsetDp(11)}
+                                onClick={() => onChangeIslandOffsetDp(0)}
                                 className="px-2 py-1 rounded-lg bg-white/[0.06] text-[10px] font-semibold text-[#D4D4D8] hover:bg-white/[0.12] transition-colors"
                               >
                                 Default
                               </button>
                             )}
                             <span className="text-xs font-mono font-semibold tabular-nums text-[#F4F4F5]">
-                              {islandOffsetDp}dp
+                              {islandOffsetDp > 0 ? `+${islandOffsetDp}dp` : `${islandOffsetDp}dp`}
                             </span>
                           </div>
                         </div>
 
                         <input
                           type="range"
-                          min={4}
-                          max={32}
+                          min={-12}
+                          max={20}
                           step={1}
                           value={islandOffsetDp}
                           onChange={(e) => onChangeIslandOffsetDp(Number(e.target.value))}
                           aria-label="Posisi Vertikal Dynamic Island"
                           style={{
                             background: `linear-gradient(to right, #F4F4F5 ${Math.round(
-                              ((islandOffsetDp - 4) / 28) * 100
+                              ((islandOffsetDp + 12) / 32) * 100
                             )}%, rgba(255,255,255,0.12) ${Math.round(
-                              ((islandOffsetDp - 4) / 28) * 100
+                              ((islandOffsetDp + 12) / 32) * 100
                             )}%)`,
                           }}
                           className="w-full h-1.5 rounded-full soundway-slider"
                         />
 
                         <div className="flex items-center justify-between text-[10px] font-mono text-[#71717A]">
-                          <span>4dp (Atas)</span>
-                          <span>11dp (Kamera)</span>
-                          <span>32dp (Bawah)</span>
+                          <span>-12dp (Naik)</span>
+                          <span>0dp (Bawah Status Bar)</span>
+                          <span>+20dp (Turun)</span>
                         </div>
                       </div>
                     )}
