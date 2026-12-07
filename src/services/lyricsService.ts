@@ -1400,7 +1400,7 @@ export function isStrictLyricRecordMatch(
   const hasExpectedDuration =
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
   if (hasExpectedDuration && typeof record.duration === 'number' && record.duration > 0) {
-    if (Math.abs(record.duration - (expectedDuration as number)) > 10) {
+    if (Math.abs(record.duration - (expectedDuration as number)) > 4) {
       return false;
     }
   }

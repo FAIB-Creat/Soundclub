@@ -111,7 +111,8 @@ export function scoreStrictTrackMatch(
   expectedTitle: string,
   expectedArtist: string,
   candTitle: string,
-  candArtist: string
+  candArtist: string,
+  category?: string
 ): number {
   const expTitleClean = expectedTitle.trim();
   const candTitleClean = candTitle.trim();
@@ -146,7 +147,7 @@ export function scoreStrictTrackMatch(
   }
 
   // 2. Reject mismatched rendition/version modifiers (cover, karaoke, remix, koplo, etc.)
-  // unless the user's requested title/artist explicitly asks for that modifier.
+  // unless the user's requested title/artist or category (Jedag-Jedug) asks for that modifier.
   const expectedModifierSet = new Set([
     ...tokenizeWords(expectedTitle),
     ...tokenizeWords(expectedArtist),
@@ -156,11 +157,17 @@ export function scoreStrictTrackMatch(
     ...tokenizeWords(candArtist),
   ];
 
+  const catLower = (category || '').toLowerCase();
+  const isCategoryRemix =
+    catLower.includes('jedag') || catLower.includes('dj_remix') || catLower.includes('remix');
   const isExpectedRemixOrDj =
-    expectedModifierSet.has('remix') || expectedModifierSet.has('dj');
+    expectedModifierSet.has('remix') || expectedModifierSet.has('dj') || isCategoryRemix;
 
   for (const kw of VERSION_MODIFIER_KEYWORDS) {
-    if (isExpectedRemixOrDj && (kw === 'bass' || kw === 'edit' || kw === 'dj' || kw === 'remix')) {
+    if (
+      isExpectedRemixOrDj &&
+      (kw === 'bass' || kw === 'edit' || kw === 'dj' || kw === 'remix' || kw === 'rmx' || kw === 'koplo')
+    ) {
       continue;
     }
     if (!expectedModifierSet.has(kw) && candModifierTokens.includes(kw)) {
@@ -240,7 +247,7 @@ export function isStrictTrackMatch(
   return scoreStrictTrackMatch(expectedTitle, expectedArtist, candTitle, candArtist) >= 0;
 }
 
-export const HARD_MAX_DURATION_DIFF_SEC = 4;
+export const HARD_MAX_DURATION_DIFF_SEC = 35;
 
 const COMPILATION_OR_MULTI_SONG_PATTERNS: Array<{ re: RegExp; keyRe: RegExp }> = [
   { re: /\bfull\s*album\b/i, keyRe: /\bfull\s*album\b/i },
@@ -329,7 +336,8 @@ export function isExcludedNonStudioStreamCandidate(
   expectedTitle: string,
   expectedArtist: string,
   candTitle: string,
-  candUploader: string
+  candUploader: string,
+  category?: string
 ): boolean {
   if (
     isCompilationOrMultiSongCandidate(
@@ -346,13 +354,16 @@ export function isExcludedNonStudioStreamCandidate(
   const candLower = candTitle.toLowerCase();
   const uploaderLower = candUploader.toLowerCase();
   const candCombined = `${candLower} ${uploaderLower}`;
+  const catLower = (category || '').toLowerCase();
+  const isJedagCategory =
+    catLower.includes('jedag') || catLower.includes('dj_remix') || catLower.includes('remix');
 
   const requestedVideo =
     /\b(music video|official video|official music video|video klip|mv|short film|teaser)\b/i.test(
       expectedCombined
     ) || /\bm\s*\/\s*v\b/i.test(expectedCombined);
   const requestedLive = /\blive\b/i.test(expectedCombined);
-  const requestedRemix = /\b(remix|dj|rmx)\b/i.test(expectedCombined);
+  const requestedRemix = isJedagCategory || /\b(remix|dj|rmx|koplo|jedag)\b/i.test(expectedCombined);
   const requestedCover = /\bcover\b/i.test(expectedCombined);
 
   if (
@@ -371,7 +382,7 @@ export function isExcludedNonStudioStreamCandidate(
   if (!requestedLive && /\blive\b/i.test(candCombined)) {
     return true;
   }
-  if (!requestedRemix && /\b(remix|rmx)\b/i.test(candCombined)) {
+  if (!requestedRemix && /\b(remix|rmx|koplo)\b/i.test(candCombined)) {
     return true;
   }
   if (!requestedCover && /\bcover\b/i.test(candCombined)) {
@@ -501,20 +512,22 @@ export function selectStudioAudioCandidates(
   expectedTitle: string,
   expectedArtist: string,
   expectedDuration = 0,
-  maxDurationDiffSec = 1.5
+  maxDurationDiffSec = 10,
+  category?: string
 ): RankedStudioCandidate[] {
   const effectiveMaxDiff = Math.min(maxDurationDiffSec, HARD_MAX_DURATION_DIFF_SEC);
   const studioPool: RankedStudioCandidate[] = [];
 
   for (const item of rawItems) {
     if (!item.vid || !item.title) continue;
-    if (item.rawDuration > 0 && item.rawDuration < 50) continue;
+    if (item.rawDuration > 0 && item.rawDuration < 70) continue;
 
     const baseScore = scoreStrictTrackMatch(
       expectedTitle,
       expectedArtist,
       item.title,
-      item.uploader
+      item.uploader,
+      category
     );
     if (baseScore < 0) continue;
 
@@ -523,13 +536,14 @@ export function selectStudioAudioCandidates(
         expectedTitle,
         expectedArtist,
         item.title,
-        item.uploader
+        item.uploader,
+        category
       )
     ) {
       continue;
     }
 
-    // Strict Studio Duration Matching: NEVER allow deviation > effectiveMaxDiff (<= 4s hard ceiling)
+    // Studio Duration Matching within effectiveMaxDiff (<= 35s ceiling, preferring closer matches)
     let durationBonus = 0;
     if (expectedDuration > 20) {
       if (item.rawDuration > 0) {
@@ -538,15 +552,14 @@ export function selectStudioAudioCandidates(
           continue;
         }
         durationBonus =
-          diff <= 0.5
+          diff <= 1.5
             ? 70
-            : diff <= 1.5
+            : diff <= 4
             ? 55
-            : diff <= 2.5
+            : diff <= 10
             ? 35
-            : Math.max(8, Math.round(25 - diff * 4));
+            : Math.max(4, Math.round(25 - diff));
       } else {
-        // Penalize unverified 0s durations so candidates with verified duration rank first
         durationBonus = -25;
       }
     }
@@ -559,7 +572,7 @@ export function selectStudioAudioCandidates(
 
     studioPool.push({
       videoId: item.vid,
-      duration: item.rawDuration >= 50 ? Math.round(item.rawDuration) : 0,
+      duration: item.rawDuration >= 70 ? Math.round(item.rawDuration) : 0,
       score: baseScore + affinity + durationBonus,
     });
   }

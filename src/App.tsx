@@ -260,6 +260,7 @@ function readStoredLiked(): Track[] {
 }
 
 const HOME_VIRAL_CACHE_KEY = 'soundway_home_tracks_cache_v1';
+const HOME_MOOD_CACHE_PREFIX = 'soundway_home_mood_cache_v1_';
 const HOME_VIRAL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 function readFreshHomeViralCache(): { tracks: Track[]; expiresAt: number } | null {
@@ -290,6 +291,45 @@ function writeHomeViralCache(tracks: Track[]): void {
   try {
     localStorage.setItem(
       HOME_VIRAL_CACHE_KEY,
+      JSON.stringify({ timestamp: Date.now(), tracks })
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function readFreshHomeMoodCache(mood: MoodCategory): Track[] | null {
+  if (mood === 'Viral TikTok') {
+    return readFreshHomeViralCache()?.tracks || null;
+  }
+  try {
+    const raw = localStorage.getItem(`${HOME_MOOD_CACHE_PREFIX}${mood}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { timestamp?: number; tracks?: Track[] };
+    if (
+      parsed &&
+      typeof parsed.timestamp === 'number' &&
+      Date.now() - parsed.timestamp < HOME_VIRAL_CACHE_TTL_MS &&
+      Array.isArray(parsed.tracks) &&
+      parsed.tracks.length >= 6
+    ) {
+      return parsed.tracks;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeHomeMoodCache(mood: MoodCategory, tracks: Track[]): void {
+  if (tracks.length < 6) return;
+  if (mood === 'Viral TikTok') {
+    writeHomeViralCache(tracks);
+    return;
+  }
+  try {
+    localStorage.setItem(
+      `${HOME_MOOD_CACHE_PREFIX}${mood}`,
       JSON.stringify({ timestamp: Date.now(), tracks })
     );
   } catch {
@@ -414,8 +454,7 @@ export default function App() {
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
         HOME_VIRAL_CACHE_KEY,
-        'soundway_stream_cache_v466_final',
-        'soundway_yt_vr_visitor_data_v1',
+        'soundway_stream_cache_v466_ok',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -425,6 +464,7 @@ export default function App() {
           (key.startsWith('soundclub_') ||
             (key.startsWith('soundway_') &&
               !preservedUserKeys.has(key) &&
+              !key.startsWith(HOME_MOOD_CACHE_PREFIX) &&
               !key.startsWith('soundway_user_taste') &&
               !key.startsWith('soundway_lyrics_')))
         ) {
@@ -534,12 +574,12 @@ export default function App() {
     };
   }, [applyMultiPlatformCharts, syncQueue]);
 
-  // Fetch mood chart for Speed Dial 3x3 when switching mood filter tabs
+  // Fetch mood chart for Speed Dial 3x3 when switching mood filter tabs (6h persistent cache per tab)
   useEffect(() => {
     let active = true;
+    const cachedMoodTracks = readFreshHomeMoodCache(selectedMood);
     if (selectedMood === 'Viral TikTok') {
-      const fresh = readFreshHomeViralCache();
-      const stableViral = fresh?.tracks || youtubeTrendingTracks;
+      const stableViral = cachedMoodTracks || youtubeTrendingTracks;
       if (stableViral.length >= 6) {
         setHomeTracks(stableViral);
         if (!currentTrackRef.current && queueRef.current.length === 0) {
@@ -551,7 +591,18 @@ export default function App() {
           active = false;
         };
       }
+    } else if (cachedMoodTracks && cachedMoodTracks.length >= 6) {
+      setHomeTracks(cachedMoodTracks);
+      if (!currentTrackRef.current && queueRef.current.length === 0) {
+        currentQueueIndexRef.current = 0;
+        syncQueue(cachedMoodTracks);
+      }
+      setIsHomeLoading(false);
+      return () => {
+        active = false;
+      };
     }
+
     const instantStarter = STARTER_TRACKS_BY_MOOD[selectedMood] || [];
     if (instantStarter.length > 0) {
       setHomeTracks(instantStarter);
@@ -563,8 +614,8 @@ export default function App() {
       .then((tracks) => {
         if (active && tracks.length > 0) {
           setHomeTracks(tracks);
+          writeHomeMoodCache(selectedMood, tracks);
           if (selectedMood === 'Viral TikTok') {
-            writeHomeViralCache(tracks);
             setYoutubeTrendingTracks(tracks);
           }
           if (!currentTrackRef.current) {

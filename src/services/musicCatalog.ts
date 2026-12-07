@@ -55,24 +55,20 @@ export const HOME_ERA_OPTIONS: HomeEraOption[] = [
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
-  'https://pipedapi.adminforge.de',
-  'https://api.piped.yt',
   'https://api.piped.private.coffee',
-  'https://pipedapi.moomoo.me',
+  'https://pipedapi.adminforge.de',
 ];
 
 const INVIDIOUS_INSTANCES = [
-  'https://invidious.fdn.fr',
-  'https://vid.puffyan.us',
   'https://inv.nadeko.net',
   'https://invidious.nerdvpn.de',
   'https://yewtu.be',
 ];
 
-const PARALLEL_RACE_TIMEOUT_MS = 6000;
+const PARALLEL_RACE_TIMEOUT_MS = 7000;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 3 * 60 * 60 * 1000;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_final';
+const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_ok';
 
 interface CachedStreamEntry {
   streamUrl: string;
@@ -153,7 +149,7 @@ function hydrateStreamCacheFromStorage(): void {
       ) {
         continue;
       }
-      if (typeof entry.duration === 'number' && entry.duration > 0 && entry.duration < 75) {
+      if (typeof entry.duration === 'number' && entry.duration > 0 && entry.duration < 70) {
         continue;
       }
       const cleanFallbacks = Array.isArray(entry.fallbackUrls)
@@ -980,7 +976,7 @@ async function enrichChartCandidatesWithItunesCovers(
         const bestMatch = itunesMatches
           .map((it) => ({
             it,
-            score: scoreStrictTrackMatch(cand.title, cand.artist, it.title, it.artist),
+            score: scoreStrictTrackMatch(cand.title, cand.artist, it.title, it.artist, mood),
           }))
           .filter((entry) => entry.score >= 0 && isCleanQualityTrack(entry.it))
           .sort((a, b) => b.score - a.score)[0]?.it;
@@ -3889,7 +3885,8 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         track.title,
         track.artist,
         targetDuration,
-        maxDiffSec
+        maxDiffSec,
+        track.mood
       );
       const ids: string[] = [];
       for (const entry of ranked.slice(0, 4)) {
@@ -3905,7 +3902,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     ): Promise<ClientRaceWinner | null> => {
       const batch = vids.slice(0, 3);
       if (batch.length === 0) return null;
-      let bestWithin4s: ClientRaceWinner | null = null;
+      let bestWithinCeiling: ClientRaceWinner | null = null;
       const batchCtrl = new AbortController();
       const onOuterAbort = () => batchCtrl.abort();
       verifySig?.addEventListener('abort', onOuterAbort, { once: true });
@@ -3914,8 +3911,8 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
           batch.map(async (vid) => {
             const candidate = await resolvePipedStreamWithMeta(vid, batchCtrl.signal);
             if (candidate.urls.length === 0) throw new Error('Empty streams');
-            if (candidate.duration > 0 && (candidate.duration < 75 || candidate.duration > 480)) {
-              throw new Error('Duration outside 75-480s full-track window');
+            if (candidate.duration > 0 && (candidate.duration < 70 || candidate.duration > 480)) {
+              throw new Error('Duration outside 70-480s full-track window');
             }
             if (
               !isStrictVerifiedStreamDuration(
@@ -3924,15 +3921,15 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
                 HARD_MAX_DURATION_DIFF_SEC
               )
             ) {
-              throw new Error('Duration outside ±4s ceiling');
+              throw new Error('Duration outside ±35s ceiling');
             }
             if (
-              !bestWithin4s ||
+              !bestWithinCeiling ||
               (targetDuration > 20 &&
                 Math.abs(candidate.duration - targetDuration) <
-                  Math.abs(bestWithin4s.duration - targetDuration))
+                  Math.abs(bestWithinCeiling.duration - targetDuration))
             ) {
-              bestWithin4s = candidate;
+              bestWithinCeiling = candidate;
             }
             if (
               !isStrictVerifiedStreamDuration(
@@ -3948,7 +3945,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         );
       } catch {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-        return bestWithin4s;
+        return bestWithinCeiling;
       } finally {
         verifySig?.removeEventListener('abort', onOuterAbort);
         batchCtrl.abort();
@@ -3987,11 +3984,11 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
                 item.primaryArtists ||
                 '';
               const durSec = Math.round(Number(item.duration || 0));
-              if (!songName || durSec < 75 || durSec > 480) continue;
-              if (!isValidStudioMatch(songName, durSec, track.title, targetDuration)) {
+              if (!songName || durSec < 70 || durSec > 480) continue;
+              if (!isValidStudioMatch(songName, durSec, track.title, targetDuration, track.mood)) {
                 continue;
               }
-              if (scoreStrictTrackMatch(track.title, track.artist, songName, artistName) < 12) {
+              if (scoreStrictTrackMatch(track.title, track.artist, songName, artistName, track.mood) < 12) {
                 continue;
               }
               if (
@@ -4042,13 +4039,13 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       if (tierIds.length === 0) {
         tierIds = await runClientSearchTier(
           [studioQueries[0] || query, studioQueries[1] || ''],
-          1.5,
+          12,
           raceCtrl.signal
         );
       }
       if (raceCtrl.signal.aborted || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       if (tierIds.length === 0) throw new Error('No tier1 video candidates');
-      const res = await verifyClientCandidateStreams(tierIds, 1.5, raceCtrl.signal);
+      const res = await verifyClientCandidateStreams(tierIds, 8, raceCtrl.signal);
       if (!res || res.urls.length === 0) throw new Error('No tier1 Piped/Invidious stream');
       return res;
     })();
@@ -4060,6 +4057,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         {
           expectedTitle: track.title,
           expectedDurationSec: targetDuration,
+          category: track.mood,
           signal: raceCtrl.signal,
         }
       );
@@ -4127,7 +4125,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
           collectedUrls.push(u);
         }
       }
-      if (chosenMeta.duration >= 75) {
+      if (chosenMeta.duration >= 70) {
         resolvedDuration = chosenMeta.duration;
       }
       if (chosenMeta.headersByUrl) {
@@ -4143,7 +4141,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     }
   }
 
-  // 2.5 Guaranteed CapacitorHttp multi-source fallback if still unresolved (full-track >= 75s only)
+  // 2.5 Guaranteed CapacitorHttp multi-source fallback if still unresolved (full-track >= 70s only)
   if (collectedUrls.length === 0 && !signal?.aborted) {
     try {
       const targetDurForFallback =
@@ -4158,6 +4156,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         {
           expectedTitle: track.title,
           expectedDurationSec: targetDurForFallback,
+          category: track.mood,
           signal,
         }
       );
@@ -4181,7 +4180,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
           (fallbackResolved?.headers && fallbackPrimary === collectedUrls[0]
             ? fallbackResolved.headers
             : undefined);
-        if (!resolvedDuration && fallbackResolved?.durationSec && fallbackResolved.durationSec >= 75) {
+        if (!resolvedDuration && fallbackResolved?.durationSec && fallbackResolved.durationSec >= 70) {
           resolvedDuration = fallbackResolved.durationSec;
         }
       }
@@ -4313,6 +4312,7 @@ export async function resolveFreshBackupStreams(
     {
       expectedTitle: track.title,
       expectedDurationSec: officialDuration || (track.duration > 20 ? Math.round(track.duration) : 0),
+      category: track.mood,
     }
   ).catch(() => null);
 
@@ -4324,8 +4324,8 @@ export async function resolveFreshBackupStreams(
         candidateVideoIds.slice(0, 3).map(async (vid) => {
           const meta = await resolvePipedStreamWithMeta(vid, backupCtrl.signal);
           if (meta.urls.length === 0) throw new Error('Empty backup stream');
-          if (meta.duration > 0 && (meta.duration < 75 || meta.duration > 480)) {
-            throw new Error('Duration outside 75-480s window');
+          if (meta.duration > 0 && (meta.duration < 70 || meta.duration > 480)) {
+            throw new Error('Duration outside 70-480s window');
           }
           if (
             officialDuration > 20 &&
@@ -4340,7 +4340,7 @@ export async function resolveFreshBackupStreams(
       for (const u of winner.meta.urls) {
         if (u && !isPreviewAudioUrl(u) && !collectedUrls.includes(u)) collectedUrls.push(u);
       }
-      if (winner.meta.duration >= 75 && !resolvedDuration) {
+      if (winner.meta.duration >= 70 && !resolvedDuration) {
         resolvedDuration = winner.meta.duration;
       }
     } catch {
@@ -4363,7 +4363,7 @@ export async function resolveFreshBackupStreams(
         collectedUrls.push(u);
       }
     }
-    if (multiBackup.durationSec && multiBackup.durationSec >= 75 && !resolvedDuration) {
+    if (multiBackup.durationSec && multiBackup.durationSec >= 70 && !resolvedDuration) {
       resolvedDuration = multiBackup.durationSec;
     }
   }

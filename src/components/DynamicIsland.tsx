@@ -14,9 +14,6 @@ import {
   evaluateLyricsTimeline,
   filterMandarinLyricLines,
   filterMandarinPlainLyrics,
-  getLyricSyncOffsetStorageKey,
-  LYRIC_SYNC_OFFSET_EVENT,
-  readLyricSyncOffsetSec,
   resolveLineWordSchedules,
   type SyncedLyricLine,
 } from '../services/lyricsService';
@@ -139,7 +136,7 @@ export const DynamicIsland = memo(function DynamicIsland({
   const activeLineIdxRef = useRef(-1);
   const isLineGapRef = useRef(false);
   const syncSweepRef = useRef<(() => void) | null>(null);
-  const lyricSyncOffsetRef = useRef<number>(readLyricSyncOffsetSec(currentTrack));
+  const [liveCollapsedActiveWordIdx, setLiveCollapsedActiveWordIdx] = useState(-1);
 
   const pointerStateRef = useRef<{
     active: boolean;
@@ -181,16 +178,36 @@ export const DynamicIsland = memo(function DynamicIsland({
         durSec > 20 ? durSec : undefined,
         matchedLyricDuration
       );
+      const calibrated = Math.max(0, timeSec - offset);
       const timeline = evaluateLyricsTimeline(
         cleanSyncedLines,
-        Math.max(0, timeSec - offset + lyricSyncOffsetRef.current),
+        calibrated,
         totalDur
       );
-      const next =
+      const activeLineObj =
         timeline.mode === 'line' && timeline.activeIndex >= 0
-          ? cleanSyncedLines[timeline.activeIndex]?.text?.trim() || ''
-          : '';
+          ? cleanSyncedLines[timeline.activeIndex]
+          : undefined;
+      const next = activeLineObj?.text?.trim() || '';
+      let activeWordIdx = -1;
+      if (activeLineObj) {
+        const meta = buildLineWordTimings(activeLineObj.text, activeLineObj.words);
+        if (meta.words.length > 0) {
+          const schedules = resolveLineWordSchedules(meta, activeLineObj.time, timeline.singDuration);
+          for (let i = 0; i < schedules.length; i++) {
+            const sched = schedules[i];
+            if (calibrated >= sched.startSec && calibrated <= sched.endSec + 0.08) {
+              activeWordIdx = i;
+              break;
+            }
+            if (calibrated > sched.endSec) {
+              activeWordIdx = i;
+            }
+          }
+        }
+      }
       setLiveCollapsedLyric((prev) => (prev === next ? prev : next));
+      setLiveCollapsedActiveWordIdx((prev) => (prev === activeWordIdx ? prev : activeWordIdx));
     };
 
     const clock = soundclubEngine.getLiveLyricsClock();
@@ -213,6 +230,11 @@ export const DynamicIsland = memo(function DynamicIsland({
     () => filterMandarinPlainLyrics(effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist),
     [effectiveCollapsedLyric, currentTrack?.title, currentTrack?.artist]
   );
+
+  const collapsedWordTokens = useMemo(() => {
+    if (!cleanFallbackLyric || liveCollapsedActiveWordIdx < 0) return null;
+    return cleanFallbackLyric.split(/(\s+)/);
+  }, [cleanFallbackLyric, liveCollapsedActiveWordIdx]);
 
   const wordMetaPerLine = useMemo(
     () => cleanSyncedLines.map((line) => buildLineWordTimings(line.text, line.words)),
@@ -256,23 +278,11 @@ export const DynamicIsland = memo(function DynamicIsland({
     smoothedVocalRef.current = 0;
     activeLineIdxRef.current = -1;
     isLineGapRef.current = false;
-    lyricSyncOffsetRef.current = readLyricSyncOffsetSec(currentTrack);
+    setLiveCollapsedActiveWordIdx(-1);
     setActiveLineIdx(-1);
     setIsLineGap(false);
     wakeAndResetShrinkTimer();
   }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, wakeAndResetShrinkTimer]);
-
-  useEffect(() => {
-    const targetKey = getLyricSyncOffsetStorageKey(currentTrack);
-    const handleOffsetChanged = (event: Event) => {
-      const detail = (event as CustomEvent<{ key?: string; offsetSec?: number }>).detail;
-      if (!detail || detail.key !== targetKey) return;
-      lyricSyncOffsetRef.current = typeof detail.offsetSec === 'number' ? detail.offsetSec : 0;
-      syncSweepRef.current?.();
-    };
-    window.addEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
-    return () => window.removeEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
-  }, [currentTrack?.title, currentTrack?.artist]);
 
   // Manage collapsed auto-shrink (4s) & expanded untouched auto-collapse (5s)
   useEffect(() => {
@@ -424,10 +434,7 @@ export const DynamicIsland = memo(function DynamicIsland({
         anchorStatus.locked && autoSyncAnchorRef.current.measuredVocalStartSec !== null
           ? anchorStatus.autoSyncOffset
           : durationOffset;
-      const calibratedTime = Math.max(
-        0,
-        liveTime - effectiveAutoOffset + lyricSyncOffsetRef.current
-      );
+      const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
 
       if (calibratedTime < Math.max(0.35, cleanSyncedLines[0].time - 0.25)) {
         vocalOnsetLockedRef.current = false;
@@ -923,7 +930,33 @@ export const DynamicIsland = memo(function DynamicIsland({
                       ) : (
                         hasLiveLyricPreview && (
                           <p className="text-[11px] text-[#D4D4D8] truncate max-w-[215px] sm:max-w-[245px] leading-tight mt-0.5">
-                            {cleanFallbackLyric}
+                            {collapsedWordTokens ? (
+                              (() => {
+                                let wSlot = 0;
+                                return collapsedWordTokens.map((tok, i) => {
+                                  if (!tok.trim()) return <span key={i}>{tok}</span>;
+                                  const isActiveW = wSlot === liveCollapsedActiveWordIdx;
+                                  const isSungW = wSlot < liveCollapsedActiveWordIdx;
+                                  wSlot++;
+                                  return (
+                                    <span
+                                      key={i}
+                                      className={
+                                        isActiveW
+                                          ? 'text-white font-semibold'
+                                          : isSungW
+                                          ? 'text-white/85'
+                                          : 'text-white/45'
+                                      }
+                                    >
+                                      {tok}
+                                    </span>
+                                  );
+                                });
+                              })()
+                            ) : (
+                              cleanFallbackLyric
+                            )}
                           </p>
                         )
                       )}

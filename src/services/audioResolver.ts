@@ -26,10 +26,11 @@ export interface ResolvedAudioStream {
 export interface ResolveAudioOptions {
   expectedTitle?: string;
   expectedDurationSec?: number | null;
+  category?: string;
   signal?: AbortSignal;
 }
 
-const STEP_B_TIMEOUT_MS = 6000;
+const STEP_B_TIMEOUT_MS = 7000;
 const YOUTUBE_SEARCH_TIMEOUT_MS = 2400;
 const YOUTUBE_PLAYER_TIMEOUT_MS = 2800;
 const PATH_STEP_TIMEOUT_MS = 2600;
@@ -37,15 +38,13 @@ const RANGE_VERIFY_TIMEOUT_MS = 1500;
 const SPONSORBLOCK_TIMEOUT_MS = 900;
 const INVIDIOUS_HEALTH_CACHE_KEY = 'soundway_invidious_health_pool_v1';
 const INVIDIOUS_HEALTH_TTL_MS = 6 * 60 * 60 * 1000;
-const VR_VISITOR_DATA_CACHE_KEY = 'soundway_yt_vr_visitor_data_v1';
-const VR_VISITOR_DATA_TTL_MS = 6 * 60 * 60 * 1000;
-const MIN_FULL_TRACK_DURATION_MS = 75_000;
-const MIN_FULL_TRACK_DURATION_SEC = 75;
+const MIN_FULL_TRACK_DURATION_MS = 70_000;
+const MIN_FULL_TRACK_DURATION_SEC = 70;
 const MAX_FULL_TRACK_DURATION_SEC = 480;
 const MAX_FULL_TRACK_DURATION_MS = 480_000;
-const MAX_DURATION_DELTA_SEC = 20;
+const MAX_DURATION_DELTA_SEC = 35;
 
-const FORBIDDEN_VARIANT_KEYWORDS = [
+const STRICT_FORBIDDEN_VARIANT_KEYWORDS = [
   'cover',
   'karaoke',
   'instrumental',
@@ -54,6 +53,9 @@ const FORBIDDEN_VARIANT_KEYWORDS = [
   'sped up',
   'nightcore',
   '8d',
+] as const;
+
+const CONDITIONAL_VARIANT_KEYWORDS = [
   'live',
   'remix',
   'koplo',
@@ -68,8 +70,6 @@ const INVIDIOUS_PROXIED_INSTANCES = [
 
 let memInvidiousPool: { instances: string[]; expiresAt: number } | null = null;
 let invidiousPoolInFlight: Promise<string[]> | null = null;
-let memVrVisitorData: { visitorData: string; expiresAt: number } | null = null;
-let vrVisitorDataInFlight: Promise<string | undefined> | null = null;
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
@@ -104,6 +104,16 @@ const IOS_CLIENT = {
 
 const IOS_USER_AGENT =
   'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)';
+
+const TV_EMBEDDED_CLIENT = {
+  clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+  clientVersion: '2.0',
+  hl: 'id',
+  gl: 'ID',
+};
+
+const TV_EMBEDDED_USER_AGENT =
+  'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
 
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -429,7 +439,8 @@ export function isValidStudioMatch(
   candidateTitle: string,
   candidateDurationSec: number | null | undefined,
   requestedTitle: string,
-  expectedDurationSec?: number | null
+  expectedDurationSec?: number | null,
+  category?: string
 ): boolean {
   const dur =
     typeof candidateDurationSec === 'number' && Number.isFinite(candidateDurationSec)
@@ -454,11 +465,25 @@ export function isValidStudioMatch(
 
   const candLower = (candidateTitle || '').toLowerCase();
   const reqLower = (requestedTitle || '').toLowerCase();
+  const catLower = (category || '').toLowerCase();
+  const isJedagCategory =
+    catLower.includes('jedag') || catLower.includes('dj_remix') || catLower.includes('remix');
 
-  for (const kw of FORBIDDEN_VARIANT_KEYWORDS) {
+  for (const kw of STRICT_FORBIDDEN_VARIANT_KEYWORDS) {
     const re = new RegExp(`\\b${escapeRegExp(kw)}\\b`, 'i');
     if (re.test(candLower) && !re.test(reqLower)) {
       return false;
+    }
+  }
+
+  for (const kw of CONDITIONAL_VARIANT_KEYWORDS) {
+    const re = new RegExp(`\\b${escapeRegExp(kw)}\\b`, 'i');
+    if (re.test(candLower)) {
+      const allowedByCategory = isJedagCategory && (kw === 'remix' || kw === 'koplo' || kw === 'jedag');
+      const allowedByCatDirect = Boolean(catLower) && re.test(catLower);
+      if (!re.test(reqLower) && !allowedByCategory && !allowedByCatDirect) {
+        return false;
+      }
     }
   }
 
@@ -510,11 +535,22 @@ async function verifyStreamReachable(
     return false;
   }
 
-  const reqHeaders: Record<string, string> = {
-    Range: 'bytes=0-1024',
-    'User-Agent': WEB_USER_AGENT,
-    ...headers,
-  };
+  const isHls = isHlsPlaylistUrl(url);
+  const reqHeaders: Record<string, string> = isHls
+    ? {
+        'User-Agent': WEB_USER_AGENT,
+        Accept: 'application/vnd.apple.mpegurl,application/x-mpegurl,text/plain,*/*',
+        ...headers,
+      }
+    : {
+        Range: 'bytes=0-1024',
+        'User-Agent': WEB_USER_AGENT,
+        ...headers,
+      };
+  if (isHls) {
+    delete reqHeaders.Range;
+    delete reqHeaders.range;
+  }
 
   if (isNativeCapacitor() && typeof CapacitorHttp?.get === 'function') {
     try {
@@ -524,9 +560,17 @@ async function verifyStreamReachable(
           headers: reqHeaders,
           connectTimeout: RANGE_VERIFY_TIMEOUT_MS,
           readTimeout: RANGE_VERIFY_TIMEOUT_MS,
+          ...(isHls ? { responseType: 'text' as const } : {}),
         }),
         RANGE_VERIFY_TIMEOUT_MS
       );
+      if (isHls) {
+        if (res.status !== 200) return false;
+        const ct = getHeaderCaseInsensitive(res.headers as Record<string, string>, 'content-type');
+        const body = typeof res.data === 'string' ? res.data : '';
+        if (body.includes('#EXTM3U')) return true;
+        return !ct.toLowerCase().includes('text/html') && isMediaContentType(ct, url);
+      }
       if (res.status !== 200 && res.status !== 206) return false;
       const ct = getHeaderCaseInsensitive(res.headers as Record<string, string>, 'content-type');
       return isMediaContentType(ct, url);
@@ -547,6 +591,17 @@ async function verifyStreamReachable(
       });
       const ct = res.headers.get('content-type') || '';
       const finalUrl = res.url || url;
+      if (isHls) {
+        if (res.status !== 200) {
+          try {
+            await res.body?.cancel();
+          } catch {}
+          return false;
+        }
+        const body = await res.text().catch(() => '');
+        if (body.includes('#EXTM3U')) return true;
+        return !ct.toLowerCase().includes('text/html') && isMediaContentType(ct, finalUrl);
+      }
       try {
         await res.body?.cancel();
       } catch {
@@ -782,13 +837,14 @@ async function resolveFromSingleInvidiousProxied(
           item?.videoId &&
           /^[a-zA-Z0-9_-]{11}$/.test(item.videoId) &&
           typeof item.lengthSeconds === 'number' &&
-          item.lengthSeconds > MIN_FULL_TRACK_DURATION_SEC &&
+          item.lengthSeconds >= MIN_FULL_TRACK_DURATION_SEC &&
           item.lengthSeconds <= MAX_FULL_TRACK_DURATION_SEC &&
           isValidStudioMatch(
             item.title || '',
             item.lengthSeconds,
             requestedTitle,
-            opts?.expectedDurationSec
+            opts?.expectedDurationSec,
+            opts?.category
           )
       );
       if (match?.videoId) {
@@ -884,6 +940,7 @@ function extractVideoIdsFromInnerTubeSearch(
   payload: unknown,
   requestedTitle: string,
   expectedDurationSec?: number | null,
+  category?: string,
   limit = 4
 ): string[] {
   const ids: string[] = [];
@@ -913,7 +970,7 @@ function extractVideoIdsFromInnerTubeSearch(
       if (
         /^[a-zA-Z0-9_-]{11}$/.test(vid) &&
         !ids.includes(vid) &&
-        isValidStudioMatch(candTitle, parsedLen, requestedTitle, expectedDurationSec)
+        isValidStudioMatch(candTitle, parsedLen, requestedTitle, expectedDurationSec, category)
       ) {
         ids.push(vid);
       }
@@ -957,11 +1014,14 @@ interface InnerTubePlayerResponse {
   };
 }
 
+type InnerTubeClientMode = 'IOS' | 'ANDROID_VR' | 'TVHTML5_SIMPLY_EMBEDDED_PLAYER';
+
 function extractMuxedOrAudioUrlsFromPlayer(
   data: InnerTubePlayerResponse | null,
-  clientMode: 'ANDROID_VR' | 'IOS',
+  clientMode: InnerTubeClientMode,
   requestedTitle: string,
-  expectedDurationSec?: number | null
+  expectedDurationSec?: number | null,
+  category?: string
 ): {
   urls: string[];
   durationSec?: number;
@@ -980,7 +1040,8 @@ function extractMuxedOrAudioUrlsFromPlayer(
       videoTitle,
       hasVideoDur ? videoDurSec : undefined,
       requestedTitle,
-      expectedDurationSec
+      expectedDurationSec,
+      category
     )
   ) {
     return null;
@@ -1004,7 +1065,8 @@ function extractMuxedOrAudioUrlsFromPlayer(
           videoTitle,
           Math.round(approxMs / 1000),
           requestedTitle,
-          expectedDurationSec
+          expectedDurationSec,
+          category
         )
       );
     }
@@ -1048,7 +1110,6 @@ function extractMuxedOrAudioUrlsFromPlayer(
   const hlsUrl = (data.streamingData.hlsManifestUrl || '').trim();
 
   if (clientMode === 'ANDROID_VR') {
-    // ANDROID_VR prioritizes direct adaptive audio (itag=140 audio/mp4, itag=251 audio/webm) and itag=18 MP4
     for (const f of [...validAdaptiveAudio, ...validMuxed]) {
       if (f.url && !urls.includes(f.url)) {
         urls.push(f.url);
@@ -1057,8 +1118,16 @@ function extractMuxedOrAudioUrlsFromPlayer(
     if (hlsUrl && /^https?:\/\//i.test(hlsUrl) && hasVideoDur && videoDurSec >= MIN_FULL_TRACK_DURATION_SEC && !urls.includes(hlsUrl)) {
       urls.push(hlsUrl);
     }
+  } else if (clientMode === 'TVHTML5_SIMPLY_EMBEDDED_PLAYER') {
+    for (const f of [...validMuxed, ...validAdaptiveAudio]) {
+      if (f.url && !urls.includes(f.url)) {
+        urls.push(f.url);
+      }
+    }
+    if (hlsUrl && /^https?:\/\//i.test(hlsUrl) && hasVideoDur && videoDurSec >= MIN_FULL_TRACK_DURATION_SEC && !urls.includes(hlsUrl)) {
+      urls.push(hlsUrl);
+    }
   } else {
-    // IOS prioritizes streamingData.hlsManifestUrl (.m3u8) and itag=18 MP4
     if (hlsUrl && /^https?:\/\//i.test(hlsUrl) && hasVideoDur && videoDurSec >= MIN_FULL_TRACK_DURATION_SEC) {
       urls.push(hlsUrl);
     }
@@ -1082,126 +1151,50 @@ function extractMuxedOrAudioUrlsFromPlayer(
   return { urls, durationSec };
 }
 
-function readCachedVrVisitorData(): string | undefined {
-  if (memVrVisitorData && memVrVisitorData.expiresAt > Date.now()) {
-    return memVrVisitorData.visitorData;
-  }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(VR_VISITOR_DATA_CACHE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { visitorData?: string; expiresAt?: number };
-        if (
-          parsed?.visitorData &&
-          typeof parsed.expiresAt === 'number' &&
-          parsed.expiresAt > Date.now()
-        ) {
-          memVrVisitorData = { visitorData: parsed.visitorData, expiresAt: parsed.expiresAt };
-          return parsed.visitorData;
-        }
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return undefined;
-}
-
-function writeCachedVrVisitorData(visitorData: string): void {
-  const clean = (visitorData || '').trim();
-  if (!clean) return;
-  const expiresAt = Date.now() + VR_VISITOR_DATA_TTL_MS;
-  memVrVisitorData = { visitorData: clean, expiresAt };
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(VR_VISITOR_DATA_CACHE_KEY, JSON.stringify(memVrVisitorData));
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-async function getLiveVrVisitorData(signal?: AbortSignal): Promise<string | undefined> {
-  const cached = readCachedVrVisitorData();
-  if (cached) return cached;
-
-  if (!vrVisitorDataInFlight) {
-    vrVisitorDataInFlight = (async () => {
-      try {
-        const res = await httpPostJson<{
-          visitorData?: string;
-          responseContext?: { visitorData?: string };
-        }>(
-          'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
-          {
-            context: {
-              client: {
-                clientName: ANDROID_VR_CLIENT.clientName,
-                clientVersion: ANDROID_VR_CLIENT.clientVersion,
-                hl: ANDROID_VR_CLIENT.hl,
-                gl: ANDROID_VR_CLIENT.gl,
-              },
-            },
-          },
-          {
-            'User-Agent': ANDROID_VR_USER_AGENT,
-            'X-YouTube-Client-Name': '28',
-            'X-YouTube-Client-Version': ANDROID_VR_CLIENT.clientVersion,
-            'Content-Type': 'application/json',
-          },
-          1800,
-          signal
-        );
-        const vd =
-          (typeof res?.responseContext?.visitorData === 'string' && res.responseContext.visitorData) ||
-          (typeof res?.visitorData === 'string' && res.visitorData) ||
-          '';
-        if (vd) {
-          writeCachedVrVisitorData(vd);
-          return vd;
-        }
-      } catch {
-        // ignore visitor_id error
-      } finally {
-        vrVisitorDataInFlight = null;
-      }
-      return undefined;
-    })();
-  }
-
-  return await vrVisitorDataInFlight;
-}
-
 async function queryInnerTubePlayerClient(
   videoId: string,
-  clientMode: 'ANDROID_VR' | 'IOS',
-  visitorData: string | undefined,
+  clientMode: InnerTubeClientMode,
   opts?: ResolveAudioOptions,
   queryFallback = ''
 ): Promise<ResolvedAudioStream> {
-  const isVr = clientMode === 'ANDROID_VR';
-  const context: Record<string, unknown> = {
-    client: {
-      ...(isVr ? ANDROID_VR_CLIENT : IOS_CLIENT),
-      ...(visitorData ? { visitorData } : {}),
-    },
-  };
+  const context: Record<string, unknown> =
+    clientMode === 'ANDROID_VR'
+      ? { client: { ...ANDROID_VR_CLIENT } }
+      : clientMode === 'TVHTML5_SIMPLY_EMBEDDED_PLAYER'
+      ? {
+          client: { ...TV_EMBEDDED_CLIENT },
+          thirdParty: { embedUrl: 'https://www.youtube.com/' },
+        }
+      : { client: { ...IOS_CLIENT } };
 
-  const apiHeaders: Record<string, string> = isVr
-    ? {
-        'User-Agent': ANDROID_VR_USER_AGENT,
-        'X-YouTube-Client-Name': '28',
-        'X-YouTube-Client-Version': ANDROID_VR_CLIENT.clientVersion,
-        'Content-Type': 'application/json',
-      }
-    : {
-        'User-Agent': IOS_USER_AGENT,
-        'X-YouTube-Client-Name': '5',
-        'X-YouTube-Client-Version': IOS_CLIENT.clientVersion,
-        'Content-Type': 'application/json',
-      };
+  const apiHeaders: Record<string, string> =
+    clientMode === 'ANDROID_VR'
+      ? {
+          'User-Agent': ANDROID_VR_USER_AGENT,
+          'X-YouTube-Client-Name': '28',
+          'X-YouTube-Client-Version': ANDROID_VR_CLIENT.clientVersion,
+          'Content-Type': 'application/json',
+        }
+      : clientMode === 'TVHTML5_SIMPLY_EMBEDDED_PLAYER'
+      ? {
+          'User-Agent': TV_EMBEDDED_USER_AGENT,
+          'X-YouTube-Client-Name': '85',
+          'X-YouTube-Client-Version': TV_EMBEDDED_CLIENT.clientVersion,
+          'Content-Type': 'application/json',
+        }
+      : {
+          'User-Agent': IOS_USER_AGENT,
+          'X-YouTube-Client-Name': '5',
+          'X-YouTube-Client-Version': IOS_CLIENT.clientVersion,
+          'Content-Type': 'application/json',
+        };
 
-  const streamUserAgent = isVr ? ANDROID_VR_USER_AGENT : IOS_USER_AGENT;
+  const streamUserAgent =
+    clientMode === 'ANDROID_VR'
+      ? ANDROID_VR_USER_AGENT
+      : clientMode === 'TVHTML5_SIMPLY_EMBEDDED_PLAYER'
+      ? TV_EMBEDDED_USER_AGENT
+      : IOS_USER_AGENT;
   const streamHeaders: Record<string, string> = {
     'User-Agent': streamUserAgent,
     Referer: 'https://www.youtube.com/',
@@ -1227,7 +1220,8 @@ async function queryInnerTubePlayerClient(
     playerData,
     clientMode,
     opts?.expectedTitle || queryFallback,
-    opts?.expectedDurationSec
+    opts?.expectedDurationSec,
+    opts?.category
   );
   if (!extracted || extracted.urls.length === 0) {
     throw new Error(`InnerTube ${clientMode} returned no studio full-track stream`);
@@ -1247,7 +1241,7 @@ async function queryInnerTubePlayerClient(
   }
 
   if (verifiedUrls.length === 0) {
-    throw new Error(`InnerTube ${clientMode} stream failed 1500ms Range probe`);
+    throw new Error(`InnerTube ${clientMode} stream failed probe`);
   }
 
   return buildResolvedStream(
@@ -1260,89 +1254,31 @@ async function queryInnerTubePlayerClient(
   );
 }
 
-async function resolveVideoIdViaVrAndIos(
+async function resolveVideoIdViaInnerTubeClients(
   videoId: string,
-  visitorData: string | undefined,
   opts?: ResolveAudioOptions,
   queryFallback = ''
 ): Promise<ResolvedAudioStream> {
-  const liveVd = visitorData || (await getLiveVrVisitorData(opts?.signal).catch(() => undefined));
   return await Promise.any([
-    queryInnerTubePlayerClient(videoId, 'ANDROID_VR', liveVd, opts, queryFallback),
-    queryInnerTubePlayerClient(videoId, 'IOS', liveVd, opts, queryFallback),
+    queryInnerTubePlayerClient(videoId, 'IOS', opts, queryFallback),
+    queryInnerTubePlayerClient(videoId, 'ANDROID_VR', opts, queryFallback),
+    queryInnerTubePlayerClient(videoId, 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', opts, queryFallback),
   ]);
 }
 
 async function searchYouTubeInnerTubeVideoIds(
   query: string,
-  visitorData: string | undefined,
   opts?: ResolveAudioOptions
-): Promise<{ videoIds: string[]; visitorData?: string }> {
+): Promise<string[]> {
   const searchQuery = /official audio/i.test(query) ? query : `${query} official audio`;
   const requestedTitle = opts?.expectedTitle || query;
 
   try {
-    const vrSearchPayload = await httpPostJson<{
-      responseContext?: { visitorData?: string };
-      [k: string]: unknown;
-    }>(
+    const iosSearchPayload = await httpPostJson<{ [k: string]: unknown }>(
       'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
       {
         context: {
-          client: {
-            ...ANDROID_VR_CLIENT,
-            ...(visitorData ? { visitorData } : {}),
-          },
-        },
-        query: searchQuery,
-      },
-      {
-        'User-Agent': ANDROID_VR_USER_AGENT,
-        'X-YouTube-Client-Name': '28',
-        'X-YouTube-Client-Version': ANDROID_VR_CLIENT.clientVersion,
-        'Content-Type': 'application/json',
-      },
-      YOUTUBE_SEARCH_TIMEOUT_MS,
-      opts?.signal
-    );
-
-    if (vrSearchPayload) {
-      const respVd =
-        typeof vrSearchPayload.responseContext?.visitorData === 'string'
-          ? vrSearchPayload.responseContext.visitorData
-          : undefined;
-      if (respVd) writeCachedVrVisitorData(respVd);
-      const ids = extractVideoIdsFromInnerTubeSearch(
-        vrSearchPayload,
-        requestedTitle,
-        opts?.expectedDurationSec,
-        4
-      );
-      if (ids.length > 0) {
-        return {
-          videoIds: ids,
-          visitorData: respVd || visitorData,
-        };
-      }
-    }
-  } catch {
-    // Fall back to IOS search below
-  }
-
-  if (opts?.signal?.aborted) return { videoIds: [] };
-
-  try {
-    const iosSearchPayload = await httpPostJson<{
-      responseContext?: { visitorData?: string };
-      [k: string]: unknown;
-    }>(
-      'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
-      {
-        context: {
-          client: {
-            ...IOS_CLIENT,
-            ...(visitorData ? { visitorData } : {}),
-          },
+          client: { ...IOS_CLIENT },
         },
         query: searchQuery,
       },
@@ -1356,21 +1292,51 @@ async function searchYouTubeInnerTubeVideoIds(
       opts?.signal
     );
 
-    if (!iosSearchPayload) return { videoIds: [] };
-    return {
-      videoIds: extractVideoIdsFromInnerTubeSearch(
+    if (iosSearchPayload) {
+      const ids = extractVideoIdsFromInnerTubeSearch(
         iosSearchPayload,
         requestedTitle,
         opts?.expectedDurationSec,
+        opts?.category,
         4
-      ),
-      visitorData:
-        (typeof iosSearchPayload.responseContext?.visitorData === 'string'
-          ? iosSearchPayload.responseContext.visitorData
-          : undefined) || visitorData,
-    };
+      );
+      if (ids.length > 0) return ids;
+    }
   } catch {
-    return { videoIds: [] };
+    // Fall back to ANDROID_VR search below
+  }
+
+  if (opts?.signal?.aborted) return [];
+
+  try {
+    const vrSearchPayload = await httpPostJson<{ [k: string]: unknown }>(
+      'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+      {
+        context: {
+          client: { ...ANDROID_VR_CLIENT },
+        },
+        query: searchQuery,
+      },
+      {
+        'User-Agent': ANDROID_VR_USER_AGENT,
+        'X-YouTube-Client-Name': '28',
+        'X-YouTube-Client-Version': ANDROID_VR_CLIENT.clientVersion,
+        'Content-Type': 'application/json',
+      },
+      YOUTUBE_SEARCH_TIMEOUT_MS,
+      opts?.signal
+    );
+
+    if (!vrSearchPayload) return [];
+    return extractVideoIdsFromInnerTubeSearch(
+      vrSearchPayload,
+      requestedTitle,
+      opts?.expectedDurationSec,
+      opts?.category,
+      4
+    );
+  } catch {
+    return [];
   }
 }
 
@@ -1380,28 +1346,25 @@ async function resolveFromYouTubeInnerTube(
   opts?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream | null> {
   try {
-    const visitorData = await getLiveVrVisitorData(opts?.signal).catch(() => undefined);
-
     if (preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())) {
       try {
-        return await resolveVideoIdViaVrAndIos(preferredVideoId.trim(), visitorData, opts, query);
+        return await resolveVideoIdViaInnerTubeClients(preferredVideoId.trim(), opts, query);
       } catch {
         // Fall through to InnerTube search
       }
     }
 
-    const searchResult = await searchYouTubeInnerTubeVideoIds(query, visitorData, opts);
-    const activeVd = searchResult.visitorData || visitorData;
-    if (searchResult.videoIds.length === 0) return null;
+    const videoIds = await searchYouTubeInnerTubeVideoIds(query, opts);
+    if (videoIds.length === 0) return null;
 
     try {
-      return await resolveVideoIdViaVrAndIos(searchResult.videoIds[0], activeVd, opts, query);
+      return await resolveVideoIdViaInnerTubeClients(videoIds[0], opts, query);
     } catch {
-      if (searchResult.videoIds.length > 1) {
+      if (videoIds.length > 1) {
         return await Promise.any(
-          searchResult.videoIds
+          videoIds
             .slice(1)
-            .map((vid) => resolveVideoIdViaVrAndIos(vid, activeVd, opts, query))
+            .map((vid) => resolveVideoIdViaInnerTubeClients(vid, opts, query))
         );
       }
       return null;
@@ -1527,7 +1490,8 @@ async function resolveFromSoundCloud(
             c.item.title || '',
             c.durSec,
             requestedTitle,
-            opts?.expectedDurationSec
+            opts?.expectedDurationSec,
+            opts?.category
           ) &&
           (queryTokens.length <= 1 ? c.matchedTokens >= 1 : c.matchedTokens >= 1)
       )
@@ -1623,7 +1587,8 @@ async function resolveFromSinglePipedInstance(
             item.title || '',
             item.duration,
             requestedTitle,
-            opts?.expectedDurationSec
+            opts?.expectedDurationSec,
+            opts?.category
           )
       );
       targetVideoId = extractVideoIdFromPipedUrl(candidate?.url);
@@ -1654,7 +1619,8 @@ async function resolveFromSinglePipedInstance(
         streamData?.title || '',
         durationSec,
         requestedTitle,
-        opts?.expectedDurationSec
+        opts?.expectedDurationSec,
+        opts?.category
       )
     ) {
       throw new Error(`Piped stream failed studio duration check on ${baseUrl}`);
@@ -1717,10 +1683,10 @@ const SOURCE_PRIORITY: Record<ResolvedAudioSource, number> = {
 
 /**
  * Full-Track Multi-Source Audio Resolver (NO 30s previews, NO Bilibili, NO audius.co;
- * strict >=75s studio filter; 1500ms Range probe pre-validation; 6000ms Promise.any race):
- *   1) YouTube InnerTube ANDROID_VR & IOS with Live visitorData (adaptive audio itag=140/251, itag=18, hlsManifestUrl)
- *   2) SoundCloud Public v2 API (`progressive` MP3 on cf-media.sndcdn.com)
- *   3) Healthy Invidious / Piped Proxied Audio (`local=true` itag=140/itag=18)
+ * strict >=70s studio filter; 7000ms Promise.any race):
+ *   1) YouTube InnerTube IOS (hlsManifestUrl/itag=18), ANDROID_VR (itag=140/18), TVHTML5_SIMPLY_EMBEDDED_PLAYER (itag=18)
+ *   2) Healthy Piped / Invidious Proxied Audio (`pipedapi.kavin.rocks`, `api.piped.private.coffee`, `inv.nadeko.net`, `invidious.nerdvpn.de`)
+ *   3) SoundCloud Public v2 API (MP3 / HLS full track)
  */
 export async function resolveAudioStreamMultiSource(
   query: string,
@@ -1745,7 +1711,7 @@ export async function resolveAudioStreamMultiSource(
         ) {
           return res;
         }
-        throw new Error(`${label} returned no >=75s full-track stream`);
+        throw new Error(`${label} returned no >=70s full-track stream`);
       } catch (err) {
         throw err instanceof Error ? err : new Error(`${label} failed`);
       }

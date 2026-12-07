@@ -27,12 +27,7 @@ import {
   fetchTrackLyrics,
   getCachedLyrics,
   getCachedTranslation,
-  getLyricSyncOffsetStorageKey,
   isIndonesianLyricsOrTrack,
-  LYRIC_SYNC_OFFSET_EVENT,
-  LYRIC_SYNC_OFFSET_PRESETS,
-  persistLyricSyncOffsetSec,
-  readLyricSyncOffsetSec,
   resolveLineWordSchedules,
   translateLyricsToIndonesian,
   type LyricsResult,
@@ -115,32 +110,6 @@ const EFFECT_CARDS: Array<{
   { id: 'bass_boost', label: 'Bass Boost', caption: 'Sub-Bass 65Hz +7dB • Mode Jedag-Jedug' },
 ];
 
-const AURORA_BAR_CONFIGS = [
-  { maxHeightPct: 34, anim: 'eq-bar-1', delayOffset: 0 },
-  { maxHeightPct: 46, anim: 'eq-bar-3', delayOffset: 110 },
-  { maxHeightPct: 58, anim: 'eq-bar-2', delayOffset: 220 },
-  { maxHeightPct: 72, anim: 'eq-bar-4', delayOffset: 80 },
-  { maxHeightPct: 84, anim: 'eq-bar-5', delayOffset: 190 },
-  { maxHeightPct: 68, anim: 'eq-bar-1', delayOffset: 300 },
-  { maxHeightPct: 90, anim: 'eq-bar-3', delayOffset: 140 },
-  { maxHeightPct: 78, anim: 'eq-bar-2', delayOffset: 250 },
-  { maxHeightPct: 96, anim: 'eq-bar-5', delayOffset: 60 },
-  { maxHeightPct: 86, anim: 'eq-bar-4', delayOffset: 170 },
-  { maxHeightPct: 100, anim: 'eq-bar-1', delayOffset: 280 },
-  { maxHeightPct: 94, anim: 'eq-bar-2', delayOffset: 90 },
-  { maxHeightPct: 100, anim: 'eq-bar-5', delayOffset: 200 },
-  { maxHeightPct: 88, anim: 'eq-bar-3', delayOffset: 310 },
-  { maxHeightPct: 96, anim: 'eq-bar-4', delayOffset: 120 },
-  { maxHeightPct: 78, anim: 'eq-bar-1', delayOffset: 230 },
-  { maxHeightPct: 90, anim: 'eq-bar-2', delayOffset: 70 },
-  { maxHeightPct: 68, anim: 'eq-bar-5', delayOffset: 180 },
-  { maxHeightPct: 84, anim: 'eq-bar-3', delayOffset: 290 },
-  { maxHeightPct: 72, anim: 'eq-bar-4', delayOffset: 100 },
-  { maxHeightPct: 58, anim: 'eq-bar-1', delayOffset: 210 },
-  { maxHeightPct: 46, anim: 'eq-bar-2', delayOffset: 130 },
-  { maxHeightPct: 34, anim: 'eq-bar-5', delayOffset: 240 },
-] as const;
-
 function SmoothLiquidAuroraWave({
   trackId,
   isPlaying,
@@ -157,14 +126,15 @@ function SmoothLiquidAuroraWave({
   glowColor: string;
 }) {
   const activeAnimating = isPlaying && !isLoading && !paused;
-  const durationSec =
+  const speedMultiplier =
     effect === 'sped_up'
-      ? 0.44
+      ? 0.72
       : effect === 'slowed_reverb'
-      ? 1.05
+      ? 1.35
       : effect === 'bass_boost'
-      ? 0.54
-      : 0.72;
+      ? 0.82
+      : 1;
+  const playState = activeAnimating ? 'running' : 'paused';
 
   const triggerHapticTap = () => {
     if (typeof window !== 'undefined' && navigator.vibrate) {
@@ -182,48 +152,98 @@ function SmoothLiquidAuroraWave({
         key={trackId}
         role="button"
         tabIndex={0}
-        aria-label="Smooth Liquid Aurora Equalizer"
+        aria-label="Smooth Liquid Aurora Character"
         onClick={triggerHapticTap}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             triggerHapticTap();
           }
         }}
-        className="relative w-full max-w-[340px] h-[72px] mx-auto px-4 flex items-center justify-center gap-[5px] cursor-pointer active:scale-[0.98] transition-transform duration-150"
+        className="relative w-full max-w-[340px] h-[74px] mx-auto px-4 flex items-center justify-center overflow-hidden cursor-pointer active:scale-[0.98] transition-transform duration-150"
       >
-        {/* Subtle static ambient aura glow behind GPU waveform bars */}
-        <div
+        {/* 3 Layered Translucent Aurora Wave Ribbons (pure GPU transform animations) */}
+        <svg
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-8 inset-y-2 rounded-full blur-2xl transition-opacity duration-300"
+          viewBox="0 0 360 72"
+          preserveAspectRatio="none"
+          className="pointer-events-none absolute inset-0 w-full h-full overflow-visible"
+        >
+          <path
+            d="M-24 44 C 46 20, 124 62, 180 38 C 238 14, 314 58, 384 36 L 384 74 L -24 74 Z"
+            fill={glowColor}
+            fillOpacity={activeAnimating ? 0.18 : 0.08}
+            className="aurora-wave-1"
+            style={{
+              animationDuration: `${(3.4 * speedMultiplier).toFixed(2)}s`,
+              animationPlayState: playState,
+            }}
+          />
+          <path
+            d="M-24 48 C 58 64, 118 22, 182 42 C 250 62, 310 24, 384 44 L 384 74 L -24 74 Z"
+            fill="#FFFFFF"
+            fillOpacity={activeAnimating ? 0.14 : 0.06}
+            className="aurora-wave-2"
+            style={{
+              animationDuration: `${(4.1 * speedMultiplier).toFixed(2)}s`,
+              animationPlayState: playState,
+            }}
+          />
+          <path
+            d="M-24 52 C 62 32, 128 56, 180 45 C 234 34, 304 54, 384 46 L 384 74 L -24 74 Z"
+            fill={glowColor}
+            fillOpacity={activeAnimating ? 0.24 : 0.1}
+            className="aurora-wave-3"
+            style={{
+              animationDuration: `${(4.8 * speedMultiplier).toFixed(2)}s`,
+              animationPlayState: playState,
+            }}
+          />
+        </svg>
+
+        {/* Centered 54px Translucent Glowing Orb Character with Blinking Eyes */}
+        <div
+          className="relative z-10 w-[54px] h-[54px] rounded-full flex items-center justify-center orb-bob"
           style={{
-            background: `radial-gradient(ellipse at center, ${glowColor}55 0%, transparent 72%)`,
-            opacity: activeAnimating ? 0.85 : 0.25,
+            background: `radial-gradient(circle at 32% 28%, rgba(255,255,255,0.46), ${glowColor}88 58%, rgba(18,18,22,0.72) 100%)`,
+            border: '1px solid rgba(255, 255, 255, 0.34)',
+            boxShadow: activeAnimating
+              ? `0 0 22px ${glowColor}80, inset 0 2px 6px rgba(255,255,255,0.42)`
+              : `0 0 10px ${glowColor}35, inset 0 1px 4px rgba(255,255,255,0.22)`,
+            animationDuration: `${(2.1 * speedMultiplier).toFixed(2)}s`,
+            animationPlayState: playState,
           }}
-        />
-        {AURORA_BAR_CONFIGS.map((bar, idx) => {
-          const isCenterPeak = idx >= 9 && idx <= 13;
-          return (
-            <span
-              key={idx}
-              aria-hidden="true"
-              className="relative w-[3.5px] rounded-full origin-center transition-opacity duration-200"
-              style={{
-                height: `${Math.round(bar.maxHeightPct * 0.56)}px`,
-                background: isCenterPeak
-                  ? `linear-gradient(to top, ${glowColor}, #FFFFFF)`
-                  : `linear-gradient(to top, ${glowColor}CC, #F4F4F5)`,
-                opacity: activeAnimating ? (isCenterPeak ? 0.96 : 0.82) : 0.32,
-                willChange: 'transform',
-                animationName: bar.anim,
-                animationDuration: `${(durationSec + (idx % 3) * 0.08).toFixed(2)}s`,
-                animationTimingFunction: 'ease-in-out',
-                animationIterationCount: 'infinite',
-                animationDelay: `${bar.delayOffset}ms`,
-                animationPlayState: activeAnimating ? 'running' : 'paused',
-              }}
-            />
-          );
-        })}
+        >
+          <div
+            className="orb-blink flex items-center justify-center gap-[9px]"
+            style={{ animationPlayState: activeAnimating ? 'running' : 'paused' }}
+          >
+            {activeAnimating ? (
+              <>
+                <svg width="11" height="8" viewBox="0 0 11 8" fill="none" aria-hidden="true">
+                  <path
+                    d="M1.5 6.2C3 2.2 8 2.2 9.5 6.2"
+                    stroke="#FFFFFF"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <svg width="11" height="8" viewBox="0 0 11 8" fill="none" aria-hidden="true">
+                  <path
+                    d="M1.5 6.2C3 2.2 8 2.2 9.5 6.2"
+                    stroke="#FFFFFF"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </>
+            ) : (
+              <>
+                <span className="w-[5.5px] h-[5.5px] rounded-full bg-white/90 shadow-[0_0_6px_rgba(255,255,255,0.65)]" />
+                <span className="w-[5.5px] h-[5.5px] rounded-full bg-white/90 shadow-[0_0_6px_rgba(255,255,255,0.65)]" />
+              </>
+            )}
+          </div>
+        </div>
       </div>
       <div className="h-4 flex items-center justify-center">
         <AnimatePresence>
@@ -581,10 +601,6 @@ export const FullPlayer = memo(function FullPlayer({
   const activeLyricIndexRef = useRef<number>(-1);
   const [isLyricGap, setIsLyricGap] = useState<boolean>(false);
   const isLyricGapRef = useRef<boolean>(false);
-  const [lyricSyncOffsetSec, setLyricSyncOffsetSec] = useState<number>(() =>
-    readLyricSyncOffsetSec(track)
-  );
-  const lyricSyncOffsetRef = useRef<number>(lyricSyncOffsetSec);
 
   useEffect(() => {
     try {
@@ -612,9 +628,6 @@ export const FullPlayer = memo(function FullPlayer({
     prevPaintedLineRef.current = -1;
     activeLyricIndexRef.current = -1;
     isLyricGapRef.current = false;
-    const savedOffset = readLyricSyncOffsetSec(track);
-    lyricSyncOffsetRef.current = savedOffset;
-    setLyricSyncOffsetSec(savedOffset);
     setActiveLyricIndex(-1);
     setIsLyricGap(false);
     setLyricsLoading(false);
@@ -626,30 +639,7 @@ export const FullPlayer = memo(function FullPlayer({
     }
   }, [track.id, track.title, track.artist]);
 
-  useEffect(() => {
-    const targetKey = getLyricSyncOffsetStorageKey(track);
-    const handleOffsetChanged = (event: Event) => {
-      const detail = (event as CustomEvent<{ key?: string; offsetSec?: number }>).detail;
-      if (!detail || detail.key !== targetKey) return;
-      const next = typeof detail.offsetSec === 'number' ? detail.offsetSec : 0;
-      lyricSyncOffsetRef.current = next;
-      setLyricSyncOffsetSec(next);
-    };
-    window.addEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
-    return () => window.removeEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
-  }, [track.title, track.artist]);
-
   const syncWordSweepRef = useRef<(() => void) | null>(null);
-
-  const handleSelectLyricOffset = useCallback(
-    (offsetSec: number) => {
-      const saved = persistLyricSyncOffsetSec(track, offsetSec);
-      lyricSyncOffsetRef.current = saved;
-      setLyricSyncOffsetSec(saved);
-      syncWordSweepRef.current?.();
-    },
-    [track]
-  );
 
   useEffect(() => {
     if (!lyricsOpen) return;
@@ -868,10 +858,7 @@ export const FullPlayer = memo(function FullPlayer({
         anchorStatus.locked && autoSyncAnchorRef.current.measuredVocalStartSec !== null
           ? anchorStatus.autoSyncOffset
           : durationOffset;
-      const calibratedTime = Math.max(
-        0,
-        liveTime - effectiveAutoOffset + lyricSyncOffsetRef.current
-      );
+      const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
 
       if (calibratedTime < Math.max(0.35, lines[0].time - 0.25)) {
         vocalOnsetLockedRef.current = false;
@@ -1247,35 +1234,6 @@ export const FullPlayer = memo(function FullPlayer({
                   </span>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {!lyricsLoading && lyricsData && lyricsData.syncedLines.length > 0 && (
-                      <div
-                        role="group"
-                        aria-label="Penyesuaian sinkronisasi lirik"
-                        className="inline-flex items-center rounded-full bg-white/[0.06] border border-white/10 p-0.5 h-7"
-                      >
-                        {LYRIC_SYNC_OFFSET_PRESETS.map((preset) => {
-                          const active = Math.abs(lyricSyncOffsetSec - preset) < 0.01;
-                          const label =
-                            preset > 0 ? `+${preset.toFixed(1)}s` : `${preset.toFixed(1)}s`;
-                          return (
-                            <button
-                              key={preset}
-                              type="button"
-                              onClick={() => handleSelectLyricOffset(preset)}
-                              aria-pressed={active}
-                              className={`px-2 h-6 rounded-full text-[10px] font-medium tabular-nums transition-colors ${
-                                active
-                                  ? 'bg-white text-black shadow-sm'
-                                  : 'text-white/70 hover:text-white'
-                              }`}
-                            >
-                              {label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
                     {(!lyricsLoading && lyricSourceLines.length > 0 && !isIndonesianLyricsOrTrack(lyricSourceLines, track.title, track.artist, translationData?.sourceLang)) && (
                       <button
                         type="button"

@@ -1,16 +1,23 @@
 package com.sounway.app;
 
+import android.app.AppOpsManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStats;
+import android.app.usage.UsageStatsManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -46,7 +53,9 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewOutlineProvider;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -279,6 +288,27 @@ public class MusicPlaybackService extends Service {
     private TextView expandedNextLyricView;
     private WindowManager.LayoutParams expandedCardLp;
     private boolean expandedAttached = false;
+
+    private static final long GAME_WATCHDOG_INTERVAL_MS = 1000L;
+    private boolean gameWatchdogRunning = false;
+    private boolean overlayHiddenForGame = false;
+    private long lastForegroundPkgPollMs = 0L;
+    private String cachedForegroundPkg = "";
+    private final Map<String, Boolean> packageIsGameCache = new HashMap<>();
+
+    private final Runnable gameWatchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (appInForeground || isScreenOff || "Soundway".equals(currentTitle)) {
+                gameWatchdogRunning = false;
+                return;
+            }
+            updateOutsideAppOverlay();
+            if (gameWatchdogRunning) {
+                mainHandler.postDelayed(this, GAME_WATCHDOG_INTERVAL_MS);
+            }
+        }
+    };
 
     private final Runnable positionTicker = new Runnable() {
         @Override
@@ -754,6 +784,7 @@ public class MusicPlaybackService extends Service {
         currentLyricLine = "";
         nextLyricLine = "";
         stopPositionTicker();
+        stopGameWatchdog();
         stopNativeTakeoverPlayer();
         removeOutsideAppOverlay();
         releaseLocks();
@@ -1568,6 +1599,165 @@ public class MusicPlaybackService extends Service {
         return builder.build();
     }
 
+    private void startGameWatchdogIfNeeded() {
+        if (gameWatchdogRunning) return;
+        gameWatchdogRunning = true;
+        mainHandler.postDelayed(gameWatchdogRunnable, GAME_WATCHDOG_INTERVAL_MS);
+    }
+
+    private void stopGameWatchdog() {
+        gameWatchdogRunning = false;
+        mainHandler.removeCallbacks(gameWatchdogRunnable);
+    }
+
+    private boolean hasUsageStatsPermission() {
+        try {
+            AppOpsManager appOps = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+            if (appOps == null) return false;
+            int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(),
+                    getPackageName()
+                )
+                : checkLegacyUsageOp(appOps);
+            return mode == AppOpsManager.MODE_ALLOWED;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private int checkLegacyUsageOp(AppOpsManager appOps) {
+        return appOps.checkOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            android.os.Process.myUid(),
+            getPackageName()
+        );
+    }
+
+    @Nullable
+    private String resolveForegroundPackageName() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastForegroundPkgPollMs < 850L && !cachedForegroundPkg.isEmpty()) {
+            return cachedForegroundPkg;
+        }
+        lastForegroundPkgPollMs = now;
+        if (!hasUsageStatsPermission()) {
+            return cachedForegroundPkg;
+        }
+        try {
+            UsageStatsManager usm =
+                (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+            if (usm == null) return cachedForegroundPkg;
+            long wallNow = System.currentTimeMillis();
+            UsageEvents events = usm.queryEvents(wallNow - 120_000L, wallNow);
+            UsageEvents.Event event = new UsageEvents.Event();
+            String latestPkg = null;
+            long latestTs = 0L;
+            while (events != null && events.hasNextEvent()) {
+                events.getNextEvent(event);
+                int type = event.getEventType();
+                boolean isForegroundEvent =
+                    type == UsageEvents.Event.MOVE_TO_FOREGROUND
+                        || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            && type == UsageEvents.Event.ACTIVITY_RESUMED);
+                if (isForegroundEvent && event.getTimeStamp() >= latestTs) {
+                    latestTs = event.getTimeStamp();
+                    latestPkg = event.getPackageName();
+                }
+            }
+            if (latestPkg != null && !latestPkg.isEmpty()) {
+                cachedForegroundPkg = latestPkg;
+                return cachedForegroundPkg;
+            }
+            List<UsageStats> stats =
+                usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST, wallNow - 60_000L, wallNow);
+            if (stats != null) {
+                long bestLastUsed = 0L;
+                String bestPkg = null;
+                for (UsageStats st : stats) {
+                    if (st != null && st.getLastTimeUsed() > bestLastUsed) {
+                        bestLastUsed = st.getLastTimeUsed();
+                        bestPkg = st.getPackageName();
+                    }
+                }
+                if (bestPkg != null && !bestPkg.isEmpty()) {
+                    cachedForegroundPkg = bestPkg;
+                }
+            }
+        } catch (Exception ignored) {}
+        return cachedForegroundPkg;
+    }
+
+    private boolean isKnownOrCategorizedGamePackage(@Nullable String pkg) {
+        if (pkg == null || pkg.isEmpty() || pkg.equals(getPackageName())) {
+            return false;
+        }
+        Boolean cached = packageIsGameCache.get(pkg);
+        if (cached != null) {
+            return cached;
+        }
+        boolean isGame = false;
+        String lower = pkg.toLowerCase();
+        if (
+            lower.startsWith("com.mobile.legends")
+                || lower.startsWith("com.tencent.ig")
+                || lower.startsWith("com.dts.freefire")
+                || lower.startsWith("com.mihoyo.")
+                || lower.startsWith("com.hoyoverse.")
+                || lower.startsWith("com.roblox.client")
+                || lower.startsWith("com.supercell.")
+                || lower.startsWith("com.pubg.")
+                || lower.startsWith("com.activision.callofduty")
+                || lower.startsWith("com.mojang.minecraft")
+                || lower.startsWith("com.levelinfinite.")
+                || lower.startsWith("com.riotgames.")
+                || lower.startsWith("com.garena.")
+                || lower.startsWith("com.ea.gp.")
+                || lower.startsWith("com.netease.")
+        ) {
+            isGame = true;
+        } else {
+            try {
+                ApplicationInfo ai = getPackageManager().getApplicationInfo(pkg, 0);
+                if (ai != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        && ai.category == ApplicationInfo.CATEGORY_GAME) {
+                        isGame = true;
+                    } else if ((ai.flags & ApplicationInfo.FLAG_IS_GAME) != 0) {
+                        isGame = true;
+                    }
+                }
+            } catch (PackageManager.NameNotFoundException ignored) {}
+        }
+        packageIsGameCache.put(pkg, isGame);
+        return isGame;
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean shouldHideOverlayForGameOrFullscreen() {
+        try {
+            if (getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowManager != null) {
+            try {
+                WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
+                if (metrics != null
+                    && metrics.getWindowInsets() != null
+                    && !metrics.getWindowInsets().isVisible(WindowInsets.Type.statusBars())) {
+                    return true;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        String fgPkg = resolveForegroundPackageName();
+        return isKnownOrCategorizedGamePackage(fgPkg);
+    }
+
     private void updateOutsideAppOverlay() {
         Runnable applyOverlay = () -> {
             SharedPreferences prefs = getSharedPreferences(
@@ -1586,10 +1776,37 @@ public class MusicPlaybackService extends Service {
                     && !"Soundway".equals(currentTitle);
 
             if (!shouldShowOverlay) {
+                overlayHiddenForGame = false;
+                stopGameWatchdog();
                 removeOutsideAppOverlay();
                 return;
             }
             if (windowManager == null) return;
+
+            startGameWatchdogIfNeeded();
+
+            if (shouldHideOverlayForGameOrFullscreen()) {
+                if (!overlayHiddenForGame) {
+                    overlayHiddenForGame = true;
+                    if (overlayEqView != null) {
+                        overlayEqView.setPlaying(false);
+                    }
+                    if (overlayPillView != null) {
+                        overlayPillView.setVisibility(View.GONE);
+                    }
+                    if (expandedAttached) {
+                        removeExpandedCardOnly();
+                    }
+                }
+                return;
+            }
+
+            if (overlayHiddenForGame) {
+                overlayHiddenForGame = false;
+                if (overlayPillView != null) {
+                    overlayPillView.setVisibility(View.VISIBLE);
+                }
+            }
 
             if (expandedAttached) {
                 syncExpandedCardViews();
@@ -2596,6 +2813,7 @@ public class MusicPlaybackService extends Service {
         isLoading = false;
         playbackWanted = false;
         stopPositionTicker();
+        stopGameWatchdog();
         releaseLocks();
         abandonAudioFocus();
         if (foregroundStarted) {
@@ -2621,6 +2839,7 @@ public class MusicPlaybackService extends Service {
     public void onDestroy() {
         activeInstance = null;
         cancelPrepareTimeout();
+        stopGameWatchdog();
         unregisterScreenStateReceiver();
         stopNativeTakeoverPlayer();
         removeOutsideAppOverlay();
