@@ -2,6 +2,7 @@ import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor
 import { APP_VERSION } from '../version';
 
 interface SoundwayUpdaterPluginBridge {
+  getInstalledVersion(): Promise<{ versionName: string; versionCode?: number }>;
   downloadAndInstallApk(options: {
     url: string;
     fileName: string;
@@ -13,6 +14,20 @@ interface SoundwayUpdaterPluginBridge {
 }
 
 const SoundwayUpdater = registerPlugin<SoundwayUpdaterPluginBridge>('SoundwayUpdater');
+
+export async function getInstalledAppVersion(): Promise<string> {
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    try {
+      const info = await SoundwayUpdater.getInstalledVersion();
+      if (info?.versionName && info.versionName.trim()) {
+        return normalizeVersionString(info.versionName);
+      }
+    } catch {
+      // Fallback to bundled APP_VERSION
+    }
+  }
+  return APP_VERSION;
+}
 
 export const GITHUB_RELEASES_LATEST_URL =
   'https://api.github.com/repos/FAIB-Creat/Sounway/releases/latest';
@@ -81,12 +96,10 @@ function parseSemVerCore(rawVersion: string): {
 export function compareSemVer(versionA: string, versionB: string): number {
   const a = parseSemVerCore(versionA);
   const b = parseSemVerCore(versionB);
-
   for (let i = 0; i < 3; i++) {
     if (a.nums[i] > b.nums[i]) return 1;
     if (a.nums[i] < b.nums[i]) return -1;
   }
-
   if (!a.prerelease && b.prerelease) return 1;
   if (a.prerelease && !b.prerelease) return -1;
   if (a.prerelease && b.prerelease) {
@@ -144,7 +157,7 @@ export async function checkAppUpdate(options?: {
   currentVersion?: string;
   fetchImpl?: typeof fetch;
 }): Promise<AppUpdateCheckResult> {
-  const currentVersion = options?.currentVersion || APP_VERSION;
+  const currentVersion = options?.currentVersion || (await getInstalledAppVersion());
   const fetchFn = options?.fetchImpl || fetch;
 
   const controller = new AbortController();

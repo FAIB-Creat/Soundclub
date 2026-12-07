@@ -7,13 +7,19 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.media.PlaybackParams;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -24,6 +30,14 @@ import android.os.SystemClock;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
@@ -31,6 +45,10 @@ import androidx.media.session.MediaButtonReceiver;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -40,10 +58,17 @@ public class MusicPlaybackService extends Service {
     public static final int NOTIFICATION_ID = 4631;
 
     public static final String ACTION_SYNC = "com.sounway.app.action.SYNC";
+    public static final String ACTION_RESTORE = "com.sounway.app.action.RESTORE";
+    public static final String ACTION_PLAY_NATIVE = "com.sounway.app.action.PLAY_NATIVE";
     public static final String ACTION_PLAY = "com.sounway.app.action.PLAY";
     public static final String ACTION_PAUSE = "com.sounway.app.action.PAUSE";
     public static final String ACTION_NEXT = "com.sounway.app.action.NEXT";
     public static final String ACTION_PREV = "com.sounway.app.action.PREV";
+    public static final String ACTION_SEEK = "com.sounway.app.action.SEEK";
+    public static final String ACTION_SET_VOLUME = "com.sounway.app.action.SET_VOLUME";
+    public static final String ACTION_SET_SPEED = "com.sounway.app.action.SET_SPEED";
+    public static final String ACTION_SET_LYRIC = "com.sounway.app.action.SET_LYRIC";
+    public static final String ACTION_APP_FOREGROUND = "com.sounway.app.action.APP_FOREGROUND";
     public static final String ACTION_STOP = "com.sounway.app.action.STOP";
 
     public static final String EXTRA_TITLE = "title";
@@ -51,56 +76,84 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_ALBUM = "album";
     public static final String EXTRA_ARTWORK_URL = "artworkUrl";
     public static final String EXTRA_STREAM_URL = "streamUrl";
+    public static final String EXTRA_BACKUP_URLS = "backupUrls";
     public static final String EXTRA_IS_PLAYING = "isPlaying";
     public static final String EXTRA_POSITION_MS = "positionMs";
     public static final String EXTRA_DURATION_MS = "durationMs";
     public static final String EXTRA_SPEED = "playbackSpeed";
+    public static final String EXTRA_VOLUME = "volume";
+    public static final String EXTRA_LYRIC_LINE = "lyricLine";
+    public static final String EXTRA_APP_FOREGROUND = "appForeground";
     public static final String EXTRA_NEXT_TITLE = "nextTitle";
     public static final String EXTRA_NEXT_ARTIST = "nextArtist";
     public static final String EXTRA_NEXT_ARTWORK_URL = "nextArtworkUrl";
     public static final String EXTRA_NEXT_STREAM_URL = "nextStreamUrl";
     public static final String EXTRA_NEXT_DURATION_MS = "nextDurationMs";
 
+    private static final String ANDROID_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+
     public interface ActionListener {
         void onMediaAction(String action, long seekPositionMs);
     }
 
-    public static class Snapshot {
+    public interface StateListener {
+        void onPlaybackStateChanged(
+            String stateName,
+            long positionMs,
+            long durationMs,
+            String streamUrl,
+            @Nullable String errorMessage
+        );
+    }
+
+    public static final class Snapshot {
+        public final String stateName;
         public final boolean takeoverActive;
         public final boolean isPlaying;
         public final long positionMs;
         public final long durationMs;
         public final String title;
         public final String artist;
+        public final String lyricLine;
 
         public Snapshot(
+            String stateName,
             boolean takeoverActive,
             boolean isPlaying,
             long positionMs,
             long durationMs,
             String title,
-            String artist
+            String artist,
+            String lyricLine
         ) {
+            this.stateName = stateName;
             this.takeoverActive = takeoverActive;
             this.isPlaying = isPlaying;
             this.positionMs = positionMs;
             this.durationMs = durationMs;
             this.title = title;
             this.artist = artist;
+            this.lyricLine = lyricLine;
         }
     }
 
     private static volatile ActionListener actionListener;
+    private static volatile StateListener stateListener;
     private static volatile MusicPlaybackService activeInstance;
 
     public static void setActionListener(@Nullable ActionListener listener) {
         actionListener = listener;
     }
 
+    public static void setStateListener(@Nullable StateListener listener) {
+        stateListener = listener;
+    }
+
     public static Snapshot getSnapshot() {
         MusicPlaybackService svc = activeInstance;
         if (svc == null) {
-            return new Snapshot(false, false, 0L, 0L, "", "");
+            return new Snapshot("IDLE", false, false, 0L, 0L, "", "", "");
         }
         return svc.buildSnapshot();
     }
@@ -111,6 +164,7 @@ public class MusicPlaybackService extends Service {
     private AudioFocusRequest audioFocusRequest;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+    private WindowManager windowManager;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
@@ -124,12 +178,19 @@ public class MusicPlaybackService extends Service {
     private String currentAlbum = "Soundway";
     private String currentArtworkUrl = "";
     private String currentStreamUrl = "";
+    private final List<String> streamCandidates = new ArrayList<>();
+    private int currentCandidateIndex = 0;
+
+    private String currentLyricLine = "";
     private volatile boolean isPlaying = false;
+    private volatile boolean isLoading = false;
     private volatile boolean playbackWanted = false;
+    private volatile boolean appInForeground = true;
     private long lastPositionMs = 0L;
     private long lastPositionSyncedAtElapsed = 0L;
     private long currentDurationMs = 0L;
     private float currentSpeed = 1.0f;
+    private float currentVolume = 0.8f;
 
     private String nextTitle = "";
     private String nextArtist = "";
@@ -142,21 +203,54 @@ public class MusicPlaybackService extends Service {
     private Bitmap defaultLauncherBitmap = null;
     private boolean foregroundStarted = false;
 
+    // Lightweight outside-app Dynamic Island overlay (only when device has no native OEM island)
+    private View overlayPillView;
+    private ImageView overlayArtView;
+    private TextView overlayTitleView;
+    private TextView overlaySubtitleView;
+    private TextView overlayActionView;
+    private boolean overlayAttached = false;
+
+    private final Runnable positionTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!takeoverActive || !isPlaying || !nativePlayerPrepared || nativePlayer == null) {
+                return;
+            }
+            try {
+                if (nativePlayer.isPlaying()) {
+                    long pos = Math.max(0L, nativePlayer.getCurrentPosition());
+                    long dur = Math.max(currentDurationMs, Math.max(0L, nativePlayer.getDuration()));
+                    lastPositionMs = pos;
+                    lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+                    if (dur > 0) currentDurationMs = dur;
+                    emitStateToBridge("PLAYING", null);
+                }
+            } catch (Exception ignored) {}
+            mainHandler.postDelayed(this, 250L);
+        }
+    };
+
     private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
         if (!takeoverActive || nativePlayer == null) {
             return;
         }
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
             try {
-                nativePlayer.setVolume(0.28f, 0.28f);
+                float duckVol = Math.max(0.1f, currentVolume * 0.3f);
+                nativePlayer.setVolume(duckVol, duckVol);
             } catch (Exception ignored) {}
         } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
             try {
-                nativePlayer.setVolume(1.0f, 1.0f);
+                nativePlayer.setVolume(currentVolume, currentVolume);
                 if (playbackWanted && nativePlayerPrepared && !nativePlayer.isPlaying()) {
                     nativePlayer.start();
                     isPlaying = true;
+                    isLoading = false;
+                    startPositionTicker();
                     updateMediaSessionAndNotification();
+                    updateOutsideAppOverlay();
+                    emitStateToBridge("PLAYING", null);
                 }
             } catch (Exception ignored) {}
         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
@@ -166,7 +260,10 @@ public class MusicPlaybackService extends Service {
                     lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
                     nativePlayer.pause();
                     isPlaying = false;
+                    stopPositionTicker();
                     updateMediaSessionAndNotification();
+                    updateOutsideAppOverlay();
+                    emitStateToBridge("PAUSED", null);
                 }
             } catch (Exception ignored) {}
         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
@@ -180,11 +277,10 @@ public class MusicPlaybackService extends Service {
         activeInstance = this;
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         audioManager = (AudioManager) getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
+        windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         createNotificationChannel();
-
         defaultLauncherBitmap = BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher);
         cachedArtworkBitmap = defaultLauncherBitmap;
-
         initPowerLocks();
         initMediaSession();
     }
@@ -253,21 +349,21 @@ public class MusicPlaybackService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
+            restoreFromPrefsIfEmpty();
             ensureForegroundStarted();
-            if (!isPlaying && !takeoverActive) {
-                stopForegroundAndSelf();
-            } else {
-                updateMediaSessionAndNotification();
-            }
+            updateMediaSessionAndNotification();
             return START_STICKY;
         }
-
         if (mediaSession != null && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
             MediaButtonReceiver.handleIntent(mediaSession, intent);
         }
         String action = intent.getAction();
-        if (ACTION_SYNC.equals(action)) {
+        if (ACTION_PLAY_NATIVE.equals(action)) {
+            applyPlayNativeIntent(intent);
+        } else if (ACTION_SYNC.equals(action)) {
             applySyncIntent(intent);
+        } else if (ACTION_RESTORE.equals(action)) {
+            applyRestoreIntent(intent);
         } else if (ACTION_PLAY.equals(action)) {
             handleUserPlayAction();
         } else if (ACTION_PAUSE.equals(action)) {
@@ -276,14 +372,110 @@ public class MusicPlaybackService extends Service {
             handleUserNextAction();
         } else if (ACTION_PREV.equals(action)) {
             handleUserPrevAction();
+        } else if (ACTION_SEEK.equals(action)) {
+            handleUserSeekAction(Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L)));
+        } else if (ACTION_SET_VOLUME.equals(action)) {
+            float vol = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
+            applyVolume(vol);
+        } else if (ACTION_SET_SPEED.equals(action)) {
+            float speed = intent.getFloatExtra(EXTRA_SPEED, currentSpeed);
+            applySpeed(speed);
+        } else if (ACTION_SET_LYRIC.equals(action)) {
+            String lyric = intent.getStringExtra(EXTRA_LYRIC_LINE);
+            applyLyricLine(lyric != null ? lyric : "");
+        } else if (ACTION_APP_FOREGROUND.equals(action)) {
+            appInForeground = intent.getBooleanExtra(EXTRA_APP_FOREGROUND, true);
+            updateOutsideAppOverlay();
         } else if (ACTION_STOP.equals(action)) {
             ensureForegroundStarted();
             handleUserStopAction();
         } else {
             ensureForegroundStarted();
         }
-
         return START_STICKY;
+    }
+
+    private void applyPlayNativeIntent(Intent intent) {
+        String title = intent.getStringExtra(EXTRA_TITLE);
+        String artist = intent.getStringExtra(EXTRA_ARTIST);
+        String album = intent.getStringExtra(EXTRA_ALBUM);
+        String artworkUrl = intent.getStringExtra(EXTRA_ARTWORK_URL);
+        String streamUrl = intent.getStringExtra(EXTRA_STREAM_URL);
+        ArrayList<String> backupUrls = intent.getStringArrayListExtra(EXTRA_BACKUP_URLS);
+        long positionMs = Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L));
+        long durationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
+        float speed = intent.getFloatExtra(EXTRA_SPEED, 1.0f);
+        float vol = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
+
+        currentTitle = title != null && !title.isEmpty() ? title : "Soundway";
+        currentArtist = artist != null && !artist.isEmpty() ? artist : "Pemutar Musik";
+        currentAlbum = album != null && !album.isEmpty() ? album : "Soundway";
+        currentArtworkUrl = artworkUrl != null ? artworkUrl : "";
+        currentLyricLine = "";
+        currentDurationMs = durationMs;
+        currentSpeed = speed > 0f ? speed : 1.0f;
+        currentVolume = Math.max(0f, Math.min(1f, vol));
+        lastPositionMs = positionMs;
+        lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+
+        String nTitle = intent.getStringExtra(EXTRA_NEXT_TITLE);
+        String nArtist = intent.getStringExtra(EXTRA_NEXT_ARTIST);
+        String nArtwork = intent.getStringExtra(EXTRA_NEXT_ARTWORK_URL);
+        String nStream = intent.getStringExtra(EXTRA_NEXT_STREAM_URL);
+        long nDur = Math.max(0L, intent.getLongExtra(EXTRA_NEXT_DURATION_MS, 0L));
+        nextTitle = nTitle != null ? nTitle : "";
+        nextArtist = nArtist != null ? nArtist : "";
+        nextArtworkUrl = nArtwork != null ? nArtwork : "";
+        nextStreamUrl = nStream != null ? nStream : "";
+        nextDurationMs = nDur;
+
+        streamCandidates.clear();
+        if (isValidStreamUrl(streamUrl)) {
+            streamCandidates.add(streamUrl.trim());
+        }
+        if (backupUrls != null) {
+            for (String b : backupUrls) {
+                if (isValidStreamUrl(b) && !streamCandidates.contains(b.trim())) {
+                    streamCandidates.add(b.trim());
+                }
+            }
+        }
+        currentCandidateIndex = 0;
+
+        persistCurrentTrackState();
+        ensureForegroundStarted();
+        loadArtworkAsyncIfNeeded(currentArtworkUrl);
+
+        if (!streamCandidates.isEmpty()) {
+            currentStreamUrl = streamCandidates.get(0);
+            startNativeTakeoverPlayer(currentStreamUrl, positionMs);
+        }
+    }
+
+    private void applyRestoreIntent(Intent intent) {
+        String title = intent.getStringExtra(EXTRA_TITLE);
+        String artist = intent.getStringExtra(EXTRA_ARTIST);
+        String album = intent.getStringExtra(EXTRA_ALBUM);
+        String artworkUrl = intent.getStringExtra(EXTRA_ARTWORK_URL);
+        String streamUrl = intent.getStringExtra(EXTRA_STREAM_URL);
+        long durationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
+
+        currentTitle = title != null && !title.isEmpty() ? title : "Soundway";
+        currentArtist = artist != null && !artist.isEmpty() ? artist : "Pemutar Musik";
+        currentAlbum = album != null && !album.isEmpty() ? album : "Soundway";
+        currentArtworkUrl = artworkUrl != null ? artworkUrl : "";
+        currentStreamUrl = streamUrl != null ? streamUrl : "";
+        currentDurationMs = durationMs;
+        isPlaying = false;
+        isLoading = false;
+        playbackWanted = false;
+        lastPositionMs = 0L;
+        lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+
+        ensureForegroundStarted();
+        updateMediaSessionAndNotification();
+        loadArtworkAsyncIfNeeded(currentArtworkUrl);
+        updateOutsideAppOverlay();
     }
 
     private void applySyncIntent(Intent intent) {
@@ -292,11 +484,13 @@ public class MusicPlaybackService extends Service {
         String album = intent.getStringExtra(EXTRA_ALBUM);
         String artworkUrl = intent.getStringExtra(EXTRA_ARTWORK_URL);
         String streamUrl = intent.getStringExtra(EXTRA_STREAM_URL);
+        ArrayList<String> backupUrls = intent.getStringArrayListExtra(EXTRA_BACKUP_URLS);
         boolean playing = intent.getBooleanExtra(EXTRA_IS_PLAYING, false);
         long positionMs = Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L));
         long durationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
         float speed = intent.getFloatExtra(EXTRA_SPEED, 1.0f);
         if (speed <= 0f) speed = 1.0f;
+        String lyricLine = intent.getStringExtra(EXTRA_LYRIC_LINE);
 
         String nTitle = intent.getStringExtra(EXTRA_NEXT_TITLE);
         String nArtist = intent.getStringExtra(EXTRA_NEXT_ARTIST);
@@ -304,43 +498,53 @@ public class MusicPlaybackService extends Service {
         String nStream = intent.getStringExtra(EXTRA_NEXT_STREAM_URL);
         long nDur = Math.max(0L, intent.getLongExtra(EXTRA_NEXT_DURATION_MS, 0L));
 
-        // WebView resumed playing: hand playback back cleanly and prevent duplicate native audio.
-        if (playing && takeoverActive) {
-            stopNativeTakeoverPlayer();
+        String nextSafeTitle = title != null && !title.isEmpty() ? title : "Soundway";
+        String nextSafeArtist = artist != null && !artist.isEmpty() ? artist : "Pemutar Musik";
+        String nextSafeAlbum = album != null && !album.isEmpty() ? album : "Soundway";
+        String nextSafeArt = artworkUrl != null ? artworkUrl : "";
+        String nextSafeStream = streamUrl != null ? streamUrl : "";
+
+        boolean trackChanged =
+            !nextSafeTitle.equals(currentTitle)
+                || !nextSafeArtist.equals(currentArtist)
+                || !nextSafeArt.equals(currentArtworkUrl);
+        boolean stateChanged = playing != isPlaying;
+        boolean lyricChanged = lyricLine != null && !lyricLine.equals(currentLyricLine);
+
+        currentTitle = nextSafeTitle;
+        currentArtist = nextSafeArtist;
+        currentAlbum = nextSafeAlbum;
+        currentArtworkUrl = nextSafeArt;
+        if (isValidStreamUrl(nextSafeStream)) {
+            currentStreamUrl = nextSafeStream;
+            if (backupUrls != null && !backupUrls.isEmpty()) {
+                streamCandidates.clear();
+                streamCandidates.add(nextSafeStream.trim());
+                for (String b : backupUrls) {
+                    if (isValidStreamUrl(b) && !streamCandidates.contains(b.trim())) {
+                        streamCandidates.add(b.trim());
+                    }
+                }
+            }
         }
-
-        String nextTitleNorm = (title != null && !title.isEmpty()) ? title : "Soundway";
-        String nextArtistNorm = (artist != null && !artist.isEmpty()) ? artist : "Pemutar Musik";
-        String nextAlbumNorm = (album != null && !album.isEmpty()) ? album : "Soundway";
-        String nextArtNorm = artworkUrl != null ? artworkUrl : "";
-        boolean shouldRebuildNotification =
-            !foregroundStarted
-                || !nextTitleNorm.equals(currentTitle)
-                || !nextArtistNorm.equals(currentArtist)
-                || !nextAlbumNorm.equals(currentAlbum)
-                || !nextArtNorm.equals(currentArtworkUrl)
-                || playing != isPlaying
-                || durationMs != currentDurationMs;
-
-        currentTitle = nextTitleNorm;
-        currentArtist = nextArtistNorm;
-        currentAlbum = nextAlbumNorm;
-        currentArtworkUrl = nextArtNorm;
-        if (streamUrl != null && !streamUrl.isEmpty()) {
-            currentStreamUrl = streamUrl;
+        if (lyricLine != null) {
+            currentLyricLine = lyricLine;
         }
-        isPlaying = playing;
-        playbackWanted = playing;
-        lastPositionMs = positionMs;
-        lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
-        currentDurationMs = durationMs;
-        currentSpeed = speed;
-
+        if (!takeoverActive) {
+            isPlaying = playing;
+            playbackWanted = playing;
+            lastPositionMs = positionMs;
+            lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+            currentDurationMs = durationMs;
+            currentSpeed = speed;
+        }
         nextTitle = nTitle != null ? nTitle : "";
         nextArtist = nArtist != null ? nArtist : "";
         nextArtworkUrl = nArtwork != null ? nArtwork : "";
         nextStreamUrl = nStream != null ? nStream : "";
         nextDurationMs = nDur;
+
+        persistCurrentTrackState();
 
         if (isPlaying) {
             acquireLocks();
@@ -352,18 +556,20 @@ public class MusicPlaybackService extends Service {
         if (!foregroundStarted) {
             ensureForegroundStarted();
         }
+
+        boolean shouldRebuildNotification = trackChanged || stateChanged || lyricChanged;
         updateMediaSession(shouldRebuildNotification);
         if (shouldRebuildNotification && foregroundStarted && notificationManager != null) {
             notificationManager.notify(NOTIFICATION_ID, buildNotification());
         }
         loadArtworkAsyncIfNeeded(currentArtworkUrl);
+        updateOutsideAppOverlay();
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        // When user swipes Soundway away from Recents while playing, seamlessly hand off
-        // playback to native MediaPlayer inside this foreground service so music never stops.
+        appInForeground = false;
         if (playbackWanted && isValidStreamUrl(currentStreamUrl)) {
             if (!takeoverActive) {
                 long resumePos = estimatedPositionMs();
@@ -371,30 +577,37 @@ public class MusicPlaybackService extends Service {
             }
             ensureForegroundStarted();
             updateMediaSessionAndNotification();
-        } else if (!takeoverActive) {
-            stopForegroundAndSelf();
+            updateOutsideAppOverlay();
+        } else if (!takeoverActive && !isPlaying) {
+            // Keep resume notification & prefs intact if paused, or clean up if idle
+            updateMediaSessionAndNotification();
         }
     }
 
     private void handleUserPlayAction() {
         playbackWanted = true;
         ActionListener listener = actionListener;
-        if (!takeoverActive && listener != null) {
-            listener.onMediaAction("play", 0L);
-            return;
-        }
         if (takeoverActive && nativePlayer != null && nativePlayerPrepared) {
             requestAudioFocus();
             acquireLocks();
             try {
+                nativePlayer.setVolume(currentVolume, currentVolume);
                 nativePlayer.start();
                 isPlaying = true;
+                isLoading = false;
                 lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+                startPositionTicker();
                 updateMediaSessionAndNotification();
+                updateOutsideAppOverlay();
+                emitStateToBridge("PLAYING", null);
             } catch (Exception ignored) {}
-        } else if (isValidStreamUrl(currentStreamUrl)) {
+            if (listener != null) listener.onMediaAction("play", 0L);
+            return;
+        }
+        if (isValidStreamUrl(currentStreamUrl)) {
             startNativeTakeoverPlayer(currentStreamUrl, estimatedPositionMs());
-        } else if (listener != null) {
+        }
+        if (listener != null) {
             listener.onMediaAction("play", 0L);
         }
     }
@@ -402,29 +615,34 @@ public class MusicPlaybackService extends Service {
     private void handleUserPauseAction() {
         playbackWanted = false;
         ActionListener listener = actionListener;
-        if (!takeoverActive && listener != null) {
-            listener.onMediaAction("pause", 0L);
-            return;
+        if (takeoverActive) {
+            pauseNativeTakeoverPlayback();
+        } else {
+            isPlaying = false;
+            releaseLocks();
+            updateMediaSessionAndNotification();
+            updateOutsideAppOverlay();
+            emitStateToBridge("PAUSED", null);
         }
-        pauseNativeTakeoverPlayback();
+        if (listener != null) {
+            listener.onMediaAction("pause", 0L);
+        }
     }
 
     private void handleUserNextAction() {
         ActionListener listener = actionListener;
-        if (!takeoverActive && listener != null) {
+        if (listener != null) {
             listener.onMediaAction("next", 0L);
             return;
         }
         if (isValidStreamUrl(nextStreamUrl)) {
             advanceToNextTrackNatively();
-        } else if (listener != null) {
-            listener.onMediaAction("next", 0L);
         }
     }
 
     private void handleUserPrevAction() {
         ActionListener listener = actionListener;
-        if (!takeoverActive && listener != null) {
+        if (listener != null) {
             listener.onMediaAction("prev", 0L);
             return;
         }
@@ -434,18 +652,12 @@ public class MusicPlaybackService extends Service {
                 lastPositionMs = 0L;
                 lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
                 updateMediaSessionAndNotification();
+                emitStateToBridge(isPlaying ? "PLAYING" : "PAUSED", null);
             } catch (Exception ignored) {}
-        } else if (listener != null) {
-            listener.onMediaAction("prev", 0L);
         }
     }
 
     private void handleUserSeekAction(long positionMs) {
-        ActionListener listener = actionListener;
-        if (!takeoverActive && listener != null) {
-            listener.onMediaAction("seekTo", positionMs);
-            return;
-        }
         if (takeoverActive && nativePlayer != null && nativePlayerPrepared) {
             try {
                 int target = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, positionMs));
@@ -453,8 +665,12 @@ public class MusicPlaybackService extends Service {
                 lastPositionMs = target;
                 lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
                 updateMediaSessionAndNotification();
+                emitStateToBridge(isPlaying ? "PLAYING" : "PAUSED", null);
             } catch (Exception ignored) {}
-        } else if (listener != null) {
+            return;
+        }
+        ActionListener listener = actionListener;
+        if (listener != null) {
             listener.onMediaAction("seekTo", positionMs);
         }
     }
@@ -466,20 +682,69 @@ public class MusicPlaybackService extends Service {
             listener.onMediaAction("stop", 0L);
         }
         stopNativeTakeoverPlayer();
+        removeOutsideAppOverlay();
         stopForegroundAndSelf();
+    }
+
+    private void applyVolume(float volume) {
+        currentVolume = Math.max(0f, Math.min(1f, volume));
+        if (nativePlayer != null) {
+            try {
+                nativePlayer.setVolume(currentVolume, currentVolume);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void applySpeed(float speed) {
+        currentSpeed = speed > 0.25f && speed <= 3.0f ? speed : 1.0f;
+        if (nativePlayer != null && nativePlayerPrepared && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                PlaybackParams params = nativePlayer.getPlaybackParams();
+                params.setSpeed(currentSpeed);
+                nativePlayer.setPlaybackParams(params);
+            } catch (Exception ignored) {}
+        }
+        updateMediaSession(false);
+    }
+
+    private void applyLyricLine(String lyric) {
+        String clean = lyric != null ? lyric.trim() : "";
+        if (clean.equals(currentLyricLine)) return;
+        currentLyricLine = clean;
+        updateMediaSession(true);
+        if (foregroundStarted && notificationManager != null) {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification());
+        }
+        updateOutsideAppOverlay();
     }
 
     private void startNativeTakeoverPlayer(String streamUrl, long startPositionMs) {
         if (!isValidStreamUrl(streamUrl)) return;
         takeoverActive = true;
         playbackWanted = true;
-        isPlaying = true;
+        isPlaying = false;
+        isLoading = true;
+        lastPositionMs = Math.max(0L, startPositionMs);
+        lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
         acquireLocks();
         requestAudioFocus();
-        releaseNativePlayerOnly();
+        stopPositionTicker();
+        emitStateToBridge("LOADING", null);
+        updateMediaSessionAndNotification();
+        updateOutsideAppOverlay();
 
         try {
-            MediaPlayer mp = new MediaPlayer();
+            if (nativePlayer == null) {
+                nativePlayer = new MediaPlayer();
+            } else {
+                nativePlayerPrepared = false;
+                try {
+                    if (nativePlayer.isPlaying()) nativePlayer.stop();
+                } catch (Exception ignored) {}
+                nativePlayer.reset();
+            }
+
+            final MediaPlayer mp = nativePlayer;
             mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 mp.setAudioAttributes(
@@ -491,61 +756,107 @@ public class MusicPlaybackService extends Service {
             } else {
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
             }
-            java.util.Map<String, String> headers = new java.util.HashMap<>();
-            headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36");
+
+            Map<String, String> headers = new HashMap<>();
+            headers.put("User-Agent", ANDROID_UA);
             headers.put("Referer", "https://www.youtube.com/");
-            mp.setDataSource(getApplicationContext(), android.net.Uri.parse(streamUrl), headers);
+            mp.setDataSource(getApplicationContext(), Uri.parse(streamUrl), headers);
+
             mp.setOnPreparedListener(player -> {
                 if (player != nativePlayer) return;
                 nativePlayerPrepared = true;
+                isLoading = false;
                 int dur = player.getDuration();
                 if (dur > 0) {
                     currentDurationMs = dur;
                 }
+                try {
+                    player.setVolume(currentVolume, currentVolume);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Math.abs(currentSpeed - 1.0f) > 0.01f) {
+                        PlaybackParams params = player.getPlaybackParams();
+                        params.setSpeed(currentSpeed);
+                        player.setPlaybackParams(params);
+                    }
+                } catch (Exception ignored) {}
+
                 if (startPositionMs > 500 && (dur <= 0 || startPositionMs < dur - 1000)) {
                     try {
                         player.seekTo((int) startPositionMs);
                         lastPositionMs = startPositionMs;
                     } catch (Exception ignored) {}
+                } else {
+                    lastPositionMs = 0L;
                 }
                 lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+
                 if (playbackWanted) {
                     player.start();
                     isPlaying = true;
+                    startPositionTicker();
+                    emitStateToBridge("PLAYING", null);
                 } else {
                     isPlaying = false;
+                    emitStateToBridge("PAUSED", null);
                 }
                 updateMediaSessionAndNotification();
+                updateOutsideAppOverlay();
             });
+
             mp.setOnCompletionListener(player -> {
                 if (player != nativePlayer) return;
-                if (isValidStreamUrl(nextStreamUrl)) {
+                stopPositionTicker();
+                isPlaying = false;
+                isLoading = false;
+                emitStateToBridge("ENDED", null);
+                ActionListener listener = actionListener;
+                if (listener != null) {
+                    listener.onMediaAction("ended", 0L);
+                } else if (isValidStreamUrl(nextStreamUrl)) {
                     advanceToNextTrackNatively();
                 } else {
-                    isPlaying = false;
                     playbackWanted = false;
                     lastPositionMs = 0L;
-                    lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
                     releaseLocks();
                     updateMediaSessionAndNotification();
+                    updateOutsideAppOverlay();
                 }
             });
+
             mp.setOnErrorListener((player, what, extra) -> {
-                if (player == nativePlayer) {
-                    nativePlayerPrepared = false;
-                    isPlaying = false;
-                    updateMediaSessionAndNotification();
+                if (player != nativePlayer) return true;
+                nativePlayerPrepared = false;
+                stopPositionTicker();
+                if (tryNextBackupStream(startPositionMs)) {
+                    return true;
                 }
+                isPlaying = false;
+                isLoading = false;
+                updateMediaSessionAndNotification();
+                updateOutsideAppOverlay();
+                emitStateToBridge("ERROR", "Gagal memutar stream audio (" + what + ")");
                 return true;
             });
-            nativePlayer = mp;
-            nativePlayerPrepared = false;
+
             mp.prepareAsync();
         } catch (Exception ex) {
             nativePlayerPrepared = false;
-            isPlaying = false;
-            updateMediaSessionAndNotification();
+            if (!tryNextBackupStream(startPositionMs)) {
+                isPlaying = false;
+                isLoading = false;
+                updateMediaSessionAndNotification();
+                emitStateToBridge("ERROR", ex.getMessage());
+            }
         }
+    }
+
+    private boolean tryNextBackupStream(long startPositionMs) {
+        if (currentCandidateIndex + 1 < streamCandidates.size()) {
+            currentCandidateIndex += 1;
+            currentStreamUrl = streamCandidates.get(currentCandidateIndex);
+            startNativeTakeoverPlayer(currentStreamUrl, startPositionMs);
+            return true;
+        }
+        return false;
     }
 
     private void advanceToNextTrackNatively() {
@@ -555,23 +866,29 @@ public class MusicPlaybackService extends Service {
         currentArtworkUrl = nextArtworkUrl;
         currentStreamUrl = nextStreamUrl;
         currentDurationMs = nextDurationMs;
+        currentLyricLine = "";
         lastPositionMs = 0L;
         lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
-
         nextTitle = "";
         nextArtist = "";
         nextArtworkUrl = "";
         nextStreamUrl = "";
         nextDurationMs = 0L;
-
+        streamCandidates.clear();
+        streamCandidates.add(currentStreamUrl);
+        currentCandidateIndex = 0;
+        persistCurrentTrackState();
         startNativeTakeoverPlayer(currentStreamUrl, 0L);
         updateMediaSessionAndNotification();
         loadArtworkAsyncIfNeeded(currentArtworkUrl);
+        updateOutsideAppOverlay();
     }
 
     private void pauseNativeTakeoverPlayback() {
         playbackWanted = false;
         isPlaying = false;
+        isLoading = false;
+        stopPositionTicker();
         if (nativePlayer != null && nativePlayerPrepared) {
             try {
                 lastPositionMs = safeGetNativePosition();
@@ -583,10 +900,15 @@ public class MusicPlaybackService extends Service {
         }
         releaseLocks();
         updateMediaSessionAndNotification();
+        updateOutsideAppOverlay();
+        emitStateToBridge("PAUSED", null);
     }
 
     private void stopNativeTakeoverPlayer() {
         takeoverActive = false;
+        isPlaying = false;
+        isLoading = false;
+        stopPositionTicker();
         releaseNativePlayerOnly();
     }
 
@@ -606,6 +928,15 @@ public class MusicPlaybackService extends Service {
             } catch (Exception ignored) {}
             nativePlayer = null;
         }
+    }
+
+    private void startPositionTicker() {
+        mainHandler.removeCallbacks(positionTicker);
+        mainHandler.post(positionTicker);
+    }
+
+    private void stopPositionTicker() {
+        mainHandler.removeCallbacks(positionTicker);
     }
 
     private long safeGetNativePosition() {
@@ -633,14 +964,73 @@ public class MusicPlaybackService extends Service {
     }
 
     private Snapshot buildSnapshot() {
+        String stateName = isLoading
+            ? "LOADING"
+            : isPlaying
+            ? "PLAYING"
+            : playbackWanted
+            ? "PAUSED"
+            : "IDLE";
         return new Snapshot(
+            stateName,
             takeoverActive,
             isPlaying,
             estimatedPositionMs(),
             currentDurationMs,
             currentTitle,
-            currentArtist
+            currentArtist,
+            currentLyricLine
         );
+    }
+
+    private void emitStateToBridge(String stateName, @Nullable String errorMsg) {
+        StateListener listener = stateListener;
+        if (listener == null) return;
+        listener.onPlaybackStateChanged(
+            stateName,
+            estimatedPositionMs(),
+            currentDurationMs,
+            currentStreamUrl,
+            errorMsg
+        );
+    }
+
+    private void persistCurrentTrackState() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            prefs.edit()
+                .putString(SoundwayBootReceiver.KEY_LAST_TITLE, currentTitle)
+                .putString(SoundwayBootReceiver.KEY_LAST_ARTIST, currentArtist)
+                .putString(SoundwayBootReceiver.KEY_LAST_ALBUM, currentAlbum)
+                .putString(SoundwayBootReceiver.KEY_LAST_ARTWORK_URL, currentArtworkUrl)
+                .putString(SoundwayBootReceiver.KEY_LAST_STREAM_URL, currentStreamUrl)
+                .putLong(SoundwayBootReceiver.KEY_LAST_DURATION_MS, currentDurationMs)
+                .putBoolean(SoundwayBootReceiver.KEY_ISLAND_ENABLED, true)
+                .apply();
+        } catch (Exception ignored) {}
+    }
+
+    private void restoreFromPrefsIfEmpty() {
+        if (!"Soundway".equals(currentTitle) || isValidStreamUrl(currentStreamUrl)) return;
+        try {
+            SharedPreferences prefs = getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            String savedTitle = prefs.getString(SoundwayBootReceiver.KEY_LAST_TITLE, "");
+            if (!savedTitle.isEmpty()) {
+                currentTitle = savedTitle;
+                currentArtist = prefs.getString(SoundwayBootReceiver.KEY_LAST_ARTIST, "Pemutar Musik");
+                currentAlbum = prefs.getString(SoundwayBootReceiver.KEY_LAST_ALBUM, "Soundway");
+                currentArtworkUrl = prefs.getString(SoundwayBootReceiver.KEY_LAST_ARTWORK_URL, "");
+                currentStreamUrl = prefs.getString(SoundwayBootReceiver.KEY_LAST_STREAM_URL, "");
+                currentDurationMs = prefs.getLong(SoundwayBootReceiver.KEY_LAST_DURATION_MS, 0L);
+                loadArtworkAsyncIfNeeded(currentArtworkUrl);
+            }
+        } catch (Exception ignored) {}
     }
 
     private void ensureForegroundStarted() {
@@ -662,18 +1052,25 @@ public class MusicPlaybackService extends Service {
     private void updateMediaSession(boolean includeMetadata) {
         if (mediaSession == null) return;
         if (includeMetadata) {
+            String displaySubtitle = !currentLyricLine.isEmpty() ? currentLyricLine : currentArtist;
             MediaMetadataCompat.Builder metaBuilder = new MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist)
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, currentAlbum)
+                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, currentTitle)
+                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, displaySubtitle)
                 .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs);
             if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
                 metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, cachedArtworkBitmap);
+                metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, cachedArtworkBitmap);
             }
             mediaSession.setMetadata(metaBuilder.build());
         }
-
-        int state = isPlaying ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED;
+        int state = isLoading
+            ? PlaybackStateCompat.STATE_BUFFERING
+            : isPlaying
+            ? PlaybackStateCompat.STATE_PLAYING
+            : PlaybackStateCompat.STATE_PAUSED;
         long actions = PlaybackStateCompat.ACTION_PLAY
             | PlaybackStateCompat.ACTION_PAUSE
             | PlaybackStateCompat.ACTION_PLAY_PAUSE
@@ -704,11 +1101,19 @@ public class MusicPlaybackService extends Service {
         PendingIntent nextIntent = servicePendingIntent(ACTION_NEXT, 103);
         PendingIntent stopIntent = servicePendingIntent(ACTION_STOP, 104);
 
+        boolean hasNativeIsland = DeviceIslandDetector.hasNativeSystemIsland(this);
+        String subtitleText = !currentLyricLine.isEmpty()
+            ? currentLyricLine
+            : currentArtist;
+        String subHeader = hasNativeIsland && !currentLyricLine.isEmpty()
+            ? currentArtist
+            : currentAlbum;
+
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(currentTitle)
-            .setContentText(currentArtist)
-            .setSubText(currentAlbum)
+            .setContentText(subtitleText)
+            .setSubText(subHeader)
             .setLargeIcon(cachedArtworkBitmap != null ? cachedArtworkBitmap : defaultLauncherBitmap)
             .setContentIntent(contentIntent)
             .setDeleteIntent(stopIntent)
@@ -744,6 +1149,144 @@ public class MusicPlaybackService extends Service {
         }
         builder.setStyle(style);
         return builder.build();
+    }
+
+    private void updateOutsideAppOverlay() {
+        mainHandler.post(() -> {
+            boolean shouldShowOverlay =
+                !appInForeground
+                    && !DeviceIslandDetector.hasNativeSystemIsland(this)
+                    && DeviceIslandDetector.canDrawOverlay(this)
+                    && !"Soundway".equals(currentTitle);
+
+            if (!shouldShowOverlay) {
+                removeOutsideAppOverlay();
+                return;
+            }
+            if (windowManager == null) return;
+
+            if (!overlayAttached) {
+                attachOutsideAppOverlay();
+            }
+            if (overlayTitleView != null) {
+                overlayTitleView.setText(currentTitle);
+            }
+            if (overlaySubtitleView != null) {
+                overlaySubtitleView.setText(!currentLyricLine.isEmpty() ? currentLyricLine : currentArtist);
+            }
+            if (overlayActionView != null) {
+                overlayActionView.setText(isPlaying ? "⏸" : "▶");
+            }
+            if (overlayArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
+                overlayArtView.setImageBitmap(cachedArtworkBitmap);
+            }
+        });
+    }
+
+    private void attachOutsideAppOverlay() {
+        if (overlayAttached || windowManager == null) return;
+        try {
+            int padH = dp(12);
+            int padV = dp(7);
+            LinearLayout pill = new LinearLayout(this);
+            pill.setOrientation(LinearLayout.HORIZONTAL);
+            pill.setGravity(Gravity.CENTER_VERTICAL);
+            pill.setPadding(padH, padV, padH, padV);
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.parseColor("#EE121215"));
+            bg.setCornerRadius(dp(24));
+            bg.setStroke(dp(1), Color.parseColor("#33FFFFFF"));
+            pill.setBackground(bg);
+
+            ImageView art = new ImageView(this);
+            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(26), dp(26));
+            artLp.setMarginEnd(dp(8));
+            art.setLayoutParams(artLp);
+            art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            if (cachedArtworkBitmap != null) art.setImageBitmap(cachedArtworkBitmap);
+
+            LinearLayout textCol = new LinearLayout(this);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(dp(150), LinearLayout.LayoutParams.WRAP_CONTENT);
+            textCol.setLayoutParams(textLp);
+
+            TextView titleTv = new TextView(this);
+            titleTv.setTextColor(Color.parseColor("#F4F4F5"));
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            titleTv.setSingleLine(true);
+            titleTv.setEllipsize(TextUtils.TruncateAt.END);
+
+            TextView subTv = new TextView(this);
+            subTv.setTextColor(Color.parseColor("#A1A1AA"));
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            subTv.setSingleLine(true);
+            subTv.setEllipsize(TextUtils.TruncateAt.END);
+
+            textCol.addView(titleTv);
+            textCol.addView(subTv);
+
+            TextView actionBtn = new TextView(this);
+            actionBtn.setTextColor(Color.parseColor("#F4F4F5"));
+            actionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            actionBtn.setPadding(dp(10), dp(4), dp(4), dp(4));
+            actionBtn.setOnClickListener(v -> {
+                if (isPlaying) handleUserPauseAction();
+                else handleUserPlayAction();
+            });
+
+            pill.addView(art);
+            pill.addView(textCol);
+            pill.addView(actionBtn);
+
+            pill.setOnClickListener(v -> {
+                Intent open = new Intent(this, MainActivity.class);
+                open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                startActivity(open);
+            });
+
+            int windowType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
+
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                windowType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            );
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            lp.y = dp(10);
+
+            windowManager.addView(pill, lp);
+            overlayPillView = pill;
+            overlayArtView = art;
+            overlayTitleView = titleTv;
+            overlaySubtitleView = subTv;
+            overlayActionView = actionBtn;
+            overlayAttached = true;
+        } catch (Exception ignored) {
+            overlayAttached = false;
+        }
+    }
+
+    private void removeOutsideAppOverlay() {
+        if (!overlayAttached || overlayPillView == null || windowManager == null) return;
+        try {
+            windowManager.removeView(overlayPillView);
+        } catch (Exception ignored) {}
+        overlayPillView = null;
+        overlayArtView = null;
+        overlayTitleView = null;
+        overlaySubtitleView = null;
+        overlayActionView = null;
+        overlayAttached = false;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     private PendingIntent servicePendingIntent(String action, int requestCode) {
@@ -795,6 +1338,7 @@ public class MusicPlaybackService extends Service {
                 if (targetUrl.equals(loadedArtworkUrl)) {
                     cachedArtworkBitmap = downloaded;
                     updateMediaSessionAndNotification();
+                    updateOutsideAppOverlay();
                 }
             });
         });
@@ -810,7 +1354,7 @@ public class MusicPlaybackService extends Service {
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(5000);
             conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", "Soundway-Android/4.6.4");
+            conn.setRequestProperty("User-Agent", "Soundway-Android/4.6.6");
             if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
                 return null;
             }
@@ -910,7 +1454,9 @@ public class MusicPlaybackService extends Service {
 
     private void stopForegroundAndSelf() {
         isPlaying = false;
+        isLoading = false;
         playbackWanted = false;
+        stopPositionTicker();
         releaseLocks();
         abandonAudioFocus();
         if (foregroundStarted) {
@@ -936,6 +1482,7 @@ public class MusicPlaybackService extends Service {
     public void onDestroy() {
         activeInstance = null;
         stopNativeTakeoverPlayer();
+        removeOutsideAppOverlay();
         releaseLocks();
         abandonAudioFocus();
         if (mediaSession != null) {

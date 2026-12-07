@@ -52,7 +52,6 @@ interface PlayerSettingsSheetProps {
   sleepTimer: ActiveSleepTimerInfo | null;
   onSelectSleepTimer: (preset: SleepTimerPreset) => void;
   onCancelSleepTimer: () => void;
-  onCheckUpdates?: () => void;
 }
 
 const SLEEP_PRESETS: Array<{ value: SleepTimerPreset; label: string }> = [
@@ -122,7 +121,6 @@ export function PlayerSettingsSheet({
   sleepTimer,
   onSelectSleepTimer,
   onCancelSleepTimer,
-  onCheckUpdates,
 }: PlayerSettingsSheetProps) {
   const [activeTab, setActiveTab] = useState<'settings' | 'sleep'>(initialTab);
   const dragControls = useDragControls();

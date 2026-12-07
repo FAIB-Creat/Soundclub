@@ -55,10 +55,14 @@ import {
   type DocumentPipWindowApi,
 } from './services/mediaSessionService';
 import {
+  getNativeIslandCapability,
   getNativeTakeoverSnapshot,
+  moveNativeAppToBackground,
   registerNativeMediaActionHandlers,
   stopNativePlaybackService,
+  syncNativeLyricLine,
   syncNativePlaybackState,
+  type NativeIslandCapability,
 } from './services/nativePlaybackBridge';
 import type {
   ActiveTab,
@@ -246,35 +250,58 @@ function readStoredLiked(): Track[] {
   }
 }
 
+const HOME_VIRAL_CACHE_KEY = 'soundway_home_tracks_cache_v1';
+const HOME_VIRAL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+function readFreshHomeViralCache(): { tracks: Track[]; expiresAt: number } | null {
+  try {
+    const raw = localStorage.getItem(HOME_VIRAL_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { timestamp?: number; tracks?: Track[] };
+    if (
+      parsed &&
+      typeof parsed.timestamp === 'number' &&
+      Date.now() - parsed.timestamp < HOME_VIRAL_CACHE_TTL_MS &&
+      Array.isArray(parsed.tracks) &&
+      parsed.tracks.length >= 6
+    ) {
+      return {
+        tracks: parsed.tracks,
+        expiresAt: parsed.timestamp + HOME_VIRAL_CACHE_TTL_MS,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeHomeViralCache(tracks: Track[]): void {
+  if (tracks.length < 6) return;
+  try {
+    localStorage.setItem(
+      HOME_VIRAL_CACHE_KEY,
+      JSON.stringify({ timestamp: Date.now(), tracks })
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('beranda');
   const [selectedMood, setSelectedMood] = useState<MoodCategory>('Viral TikTok');
 
   const [homeTracks, setHomeTracks] = useState<Track[]>(() => {
-    try {
-      const raw = localStorage.getItem('soundway_home_tracks_cache_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw) as { timestamp?: number; tracks?: Track[] };
-        if (
-          parsed &&
-          typeof parsed.timestamp === 'number' &&
-          Date.now() - parsed.timestamp < 6 * 60 * 60 * 1000 &&
-          Array.isArray(parsed.tracks) &&
-          parsed.tracks.length >= 6
-        ) {
-          return parsed.tracks;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
+    const cached = readFreshHomeViralCache();
+    return cached?.tracks || STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
   });
   const [isHomeLoading, setIsHomeLoading] = useState(false);
 
-  const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>(
-    () => STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []
-  );
+  const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>(() => {
+    const cached = readFreshHomeViralCache();
+    return cached?.tracks || STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
+  });
   const [crossPlatformHitTracks, setCrossPlatformHitTracks] = useState<Track[]>([]);
 
   const [userTaste, setUserTaste] = useState<UserTasteProfile>(() => readUserTasteProfile());
@@ -313,16 +340,6 @@ export default function App() {
   const personalizedTracksRef = useRef<Track[]>(personalizedTracks);
   useEffect(() => {
     homeTracksRef.current = homeTracks;
-    if (homeTracks.length >= 6) {
-      try {
-        localStorage.setItem(
-          'soundway_home_tracks_cache_v1',
-          JSON.stringify({ timestamp: Date.now(), tracks: homeTracks })
-        );
-      } catch {
-        // ignore quota errors
-      }
-    }
   }, [homeTracks]);
   useEffect(() => {
     viralTracksRef.current = deduplicateTracks([
@@ -384,6 +401,7 @@ export default function App() {
         CAPSULE_CORNER_STORAGE_KEY,
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
+        HOME_VIRAL_CACHE_KEY,
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -435,14 +453,14 @@ export default function App() {
     }
   }, []);
 
-  // Load Beranda Viral TikTok chart directly from backend Express (/api/viral-tiktok, 2h server cache)
-  // and automatically refresh when server cache expires or tab returns after 2+ hours
+  // Load Beranda Viral TikTok chart with stable 6h localStorage persistence (zero random refresh on tab switch or player close)
   useEffect(() => {
     let active = true;
     const refreshBerandaCharts = () => {
       fetchBackendViralTikTok()
         .then((viralTracks) => {
           if (!active || viralTracks.length === 0) return;
+          writeHomeViralCache(viralTracks);
           setYoutubeTrendingTracks(viralTracks);
           if (selectedMoodRef.current === 'Viral TikTok') {
             setHomeTracks(viralTracks);
@@ -469,23 +487,33 @@ export default function App() {
         .catch(() => {});
     };
 
-    const initialStarter = STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
-    if (initialStarter.length > 0) {
-      prefetchTracksInBackground(initialStarter.slice(0, 3));
+    const cachedHome = readFreshHomeViralCache();
+    if (cachedHome) {
+      if (!currentTrackRef.current && queueRef.current.length === 0) {
+        currentQueueIndexRef.current = 0;
+        syncQueue(cachedHome.tracks);
+      }
+      prefetchTracksInBackground(cachedHome.tracks.slice(0, 3));
+    } else {
+      const initialStarter = STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
+      if (initialStarter.length > 0) {
+        prefetchTracksInBackground(initialStarter.slice(0, 3));
+      }
+      refreshBerandaCharts();
     }
-    refreshBerandaCharts();
 
     const handleVisibilityOrTimer = () => {
       if (document.visibilityState === 'hidden') return;
-      const meta = getLastViralCacheMeta();
-      if (meta && Date.now() >= meta.expiresAt) {
+      const fresh = readFreshHomeViralCache();
+      if (!fresh) {
         refreshBerandaCharts();
       }
     };
 
     const intervalId = window.setInterval(() => {
+      const fresh = readFreshHomeViralCache();
       const meta = getLastViralCacheMeta();
-      if (meta && Date.now() >= meta.expiresAt) {
+      if (!fresh && (!meta || Date.now() >= meta.expiresAt)) {
         refreshBerandaCharts();
       }
     }, 5 * 60 * 1000);
@@ -501,16 +529,20 @@ export default function App() {
   // Fetch mood chart for Speed Dial 3x3 when switching mood filter tabs
   useEffect(() => {
     let active = true;
-    if (selectedMood === 'Viral TikTok' && youtubeTrendingTracks.length > 0) {
-      setHomeTracks(youtubeTrendingTracks);
-      if (!currentTrackRef.current) {
-        currentQueueIndexRef.current = 0;
-        syncQueue(youtubeTrendingTracks);
+    if (selectedMood === 'Viral TikTok') {
+      const fresh = readFreshHomeViralCache();
+      const stableViral = fresh?.tracks || youtubeTrendingTracks;
+      if (stableViral.length >= 6) {
+        setHomeTracks(stableViral);
+        if (!currentTrackRef.current && queueRef.current.length === 0) {
+          currentQueueIndexRef.current = 0;
+          syncQueue(stableViral);
+        }
+        setIsHomeLoading(false);
+        return () => {
+          active = false;
+        };
       }
-      setIsHomeLoading(false);
-      return () => {
-        active = false;
-      };
     }
     const instantStarter = STARTER_TRACKS_BY_MOOD[selectedMood] || [];
     if (instantStarter.length > 0) {
@@ -524,6 +556,7 @@ export default function App() {
         if (active && tracks.length > 0) {
           setHomeTracks(tracks);
           if (selectedMood === 'Viral TikTok') {
+            writeHomeViralCache(tracks);
             setYoutubeTrendingTracks(tracks);
           }
           if (!currentTrackRef.current) {
@@ -682,22 +715,16 @@ export default function App() {
     []
   );
 
-  // Silent background release check 3s after app startup
+  // Silent background release check 2s after app startup (shows dialog only if outdated)
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void runAppUpdateCheck('background', controller.signal);
-    }, 3000);
+    }, 2000);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [runAppUpdateCheck]);
-
-  const handleOpenReleaseInfoAndCheck = useCallback(() => {
-    setUpdateSheetMode('whats_new');
-    setUpdateSheetOpen(true);
-    void runAppUpdateCheck('manual');
   }, [runAppUpdateCheck]);
 
   const handleDeferUpdate = useCallback(() => {
@@ -737,10 +764,14 @@ export default function App() {
   );
   const [capsuleDismissedTemp, setCapsuleDismissedTemp] = useState(false);
 
-  // Android Back Button & Gesture Navigation Stack
+  // Tiered Back Navigation: close modal -> close Lyrics -> collapse Full Player to Home -> switch tab to Home -> moveTaskToBack(true)
   useEffect(() => {
     const handleBack = (ev: Event) => {
       if (ev.defaultPrevented) return;
+      if (trackToSave) {
+        setTrackToSave(null);
+        return;
+      }
       if (effectsOpen) {
         setEffectsOpen(false);
         return;
@@ -760,22 +791,19 @@ export default function App() {
           return;
         }
         setFullPlayerOpen(false);
+        setActiveTab('beranda');
         return;
       }
       if (activeTab !== 'beranda') {
         setActiveTab('beranda');
         return;
       }
-      try {
-        (window as unknown as { Capacitor?: { Plugins?: { SoundwayBackground?: { moveToBackground?: () => void } } } })
-          ?.Capacitor?.Plugins?.SoundwayBackground?.moveToBackground?.();
-      } catch {
-        // ignore
-      }
+      moveNativeAppToBackground();
     };
     window.addEventListener('soundway:back', handleBack);
     return () => window.removeEventListener('soundway:back', handleBack);
   }, [
+    trackToSave,
     effectsOpen,
     playerSettingsOpen,
     updateSheetOpen,
@@ -786,8 +814,35 @@ export default function App() {
   const [activeMatchedLyricDuration, setActiveMatchedLyricDuration] = useState<number | undefined>(
     undefined
   );
+  const activeTrackLyricsRef = useRef<SyncedLyricLine[]>(activeTrackLyrics);
+  const activeMatchedLyricDurationRef = useRef<number | undefined>(activeMatchedLyricDuration);
+  useEffect(() => {
+    activeTrackLyricsRef.current = activeTrackLyrics;
+    activeMatchedLyricDurationRef.current = activeMatchedLyricDuration;
+    if (activeTrackLyrics.length === 0) {
+      syncNativeLyricLine('');
+    }
+  }, [activeTrackLyrics, activeMatchedLyricDuration]);
+
   const pipWindowRef = useRef<Window | null>(null);
-  const capsuleCapability = useMemo(() => detectSystemCapsuleCapability(), []);
+  const [nativeIslandCap, setNativeIslandCap] = useState<NativeIslandCapability | null>(null);
+  useEffect(() => {
+    void getNativeIslandCapability().then((cap) => {
+      if (cap) setNativeIslandCap(cap);
+    });
+  }, []);
+  const baseCapsuleCapability = useMemo(() => detectSystemCapsuleCapability(), []);
+  const capsuleCapability = useMemo(() => {
+    if (!nativeIslandCap) return baseCapsuleCapability;
+    if (nativeIslandCap.hasNativeIsland) {
+      return {
+        ...baseCapsuleCapability,
+        hasNativeSystemCapsule: true,
+        detectedLabel: 'Kapsul Sistem Terdeteksi (Mode Notifikasi & MediaStyle)',
+      };
+    }
+    return baseCapsuleCapability;
+  }, [baseCapsuleCapability, nativeIslandCap]);
   const documentPipSupported = useMemo(() => isDocumentPipSupported(), []);
   const effectiveCapsule = useMemo(
     () => resolveEffectiveCapsuleMode(capsuleDisplayMode, capsuleCapability),
@@ -1112,6 +1167,16 @@ export default function App() {
         }
       }
 
+      const lines = activeTrackLyricsRef.current;
+      let activeLyricLine = '';
+      if (lines.length > 0 && engineIsPlayingRef.current) {
+        const timeline = evaluateLyricsTimeline(lines, Math.max(0, currentTime), effectiveDur);
+        if (timeline.mode === 'line' && timeline.activeIndex >= 0) {
+          activeLyricLine = lines[timeline.activeIndex]?.text?.trim() || '';
+        }
+        syncNativeLyricLine(activeLyricLine);
+      }
+
       if (effectiveDur > 0) {
         const now = Date.now();
         if (now - lastMediaPosSyncRef.current >= 900) {
@@ -1128,9 +1193,11 @@ export default function App() {
           syncNativePlaybackState(track, {
             isPlaying: engineIsPlayingRef.current || clock.isPlaying,
             streamUrl: soundclubEngine.getActiveStreamUrl() || track.streamUrl || '',
+            backupUrls: track.fallbackUrls || [],
             positionSec: currentTime,
             durationSec: effectiveDur,
             playbackSpeed: clock.playbackRate,
+            ...(activeLyricLine ? { lyricLine: activeLyricLine } : {}),
             nextTrack,
             nextStreamUrl: nextCached?.streamUrl || '',
           });
@@ -2336,7 +2403,6 @@ export default function App() {
                     onPlayTrackWithEffect={(track, savedEffect, list, isCustomPlaylist) =>
                       void handlePlayTrack(track, list, savedEffect, Boolean(isCustomPlaylist))
                     }
-                    onCheckUpdates={handleOpenReleaseInfoAndCheck}
                   />
                 </motion.div>
               )}
@@ -2488,7 +2554,6 @@ export default function App() {
               }
               onSelectSleepTimer={handleSelectSleepTimer}
               onCancelSleepTimer={handleCancelSleepTimer}
-              onCheckUpdates={handleOpenReleaseInfoAndCheck}
             />
           )}
 

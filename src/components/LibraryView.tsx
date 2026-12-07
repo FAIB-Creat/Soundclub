@@ -34,7 +34,6 @@ interface LibraryViewProps {
     queue: Track[],
     isCustomPlaylist?: boolean
   ) => void;
-  onCheckUpdates?: () => void;
 }
 
 const PLAYLIST_GRADIENTS = [
@@ -107,7 +106,6 @@ export const LibraryView = memo(function LibraryView({
   onTogglePlay,
   onOpenFullPlayer,
   onPlayTrackWithEffect,
-  onCheckUpdates,
 }: LibraryViewProps) {
   const [selectedView, setSelectedView] = useState<'list' | 'liked' | string>('list');
   const [isCreating, setIsCreating] = useState(false);
@@ -530,20 +528,11 @@ export const LibraryView = memo(function LibraryView({
         </section>
       )}
 
-      {/* Clean Minimalist Version & Release Info Row */}
+      {/* Clean Minimalist Version Info Row */}
       <footer className="pt-2 pb-1 flex items-center justify-between gap-3">
         <span className="text-xs text-[#71717A] font-mono tabular-nums whitespace-nowrap">
           Soundway · v{APP_VERSION}
         </span>
-        {onCheckUpdates && (
-          <button
-            type="button"
-            onClick={onCheckUpdates}
-            className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[#E4E4E7] hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
-          >
-            Cek Pembaruan
-          </button>
-        )}
       </footer>
     </div>
   );

@@ -7,12 +7,14 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
+import java.util.ArrayList;
 
 @CapacitorPlugin(
     name = "SoundwayBackground",
@@ -56,10 +58,22 @@ public class SoundwayBackgroundPlugin extends Plugin {
             call.resolve();
             return;
         }
-
         boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
         if (isPlaying) {
             maybeRequestPostNotificationPermission(context);
+        }
+
+        ArrayList<String> backupUrls = new ArrayList<>();
+        JSArray backupsArr = call.getArray("backupUrls");
+        if (backupsArr != null) {
+            for (int i = 0; i < backupsArr.length(); i++) {
+                try {
+                    String candidate = backupsArr.getString(i);
+                    if (candidate != null && (candidate.startsWith("https://") || candidate.startsWith("http://"))) {
+                        backupUrls.add(candidate);
+                    }
+                } catch (Exception ignored) {}
+            }
         }
 
         Intent intent = new Intent(context, MusicPlaybackService.class);
@@ -69,12 +83,13 @@ public class SoundwayBackgroundPlugin extends Plugin {
         intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
         intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_STREAM_URL, call.getString("streamUrl", ""));
+        intent.putStringArrayListExtra(MusicPlaybackService.EXTRA_BACKUP_URLS, backupUrls);
         intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, isPlaying);
         intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
         intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
         Float speedObj = call.getFloat("playbackSpeed", 1.0f);
         intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
-
+        intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, call.getString("lyricLine", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
@@ -104,12 +119,14 @@ public class SoundwayBackgroundPlugin extends Plugin {
     public void getNativePlaybackSnapshot(PluginCall call) {
         MusicPlaybackService.Snapshot snap = MusicPlaybackService.getSnapshot();
         JSObject res = new JSObject();
+        res.put("state", snap.stateName);
         res.put("takeoverActive", snap.takeoverActive);
         res.put("isPlaying", snap.isPlaying);
         res.put("positionMs", snap.positionMs);
         res.put("durationMs", snap.durationMs);
         res.put("title", snap.title);
         res.put("artist", snap.artist);
+        res.put("lyricLine", snap.lyricLine);
         call.resolve(res);
     }
 
@@ -117,7 +134,7 @@ public class SoundwayBackgroundPlugin extends Plugin {
         if (requestedNotificationPermission) return;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-            == PackageManager.PERMISSION_GRANTED) {
+                == PackageManager.PERMISSION_GRANTED) {
             requestedNotificationPermission = true;
             return;
         }
@@ -135,9 +152,11 @@ public class SoundwayBackgroundPlugin extends Plugin {
 
     @PluginMethod
     public void getIslandCapability(PluginCall call) {
-        com.getcapacitor.JSObject ret = new com.getcapacitor.JSObject();
-        ret.put("hasNativeIsland", DeviceIslandDetector.hasNativeSystemIsland(getContext()));
-        ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(getContext()));
+        Context ctx = getActivity() != null ? getActivity() : getContext();
+        JSObject ret = new JSObject();
+        ret.put("hasNativeIsland", DeviceIslandDetector.hasNativeSystemIsland(ctx));
+        ret.put("hasDisplayCutout", DeviceIslandDetector.hasDisplayCutout(ctx));
+        ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(ctx));
         call.resolve(ret);
     }
 

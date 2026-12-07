@@ -1,0 +1,270 @@
+package com.sounway.app;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import java.util.ArrayList;
+
+@CapacitorPlugin(
+    name = "MusicPlayback",
+    permissions = {
+        @Permission(
+            alias = "notifications",
+            strings = { Manifest.permission.POST_NOTIFICATIONS }
+        )
+    }
+)
+public class MusicPlaybackPlugin extends Plugin {
+
+    private static final int REQUEST_POST_NOTIFICATIONS_CODE = 46601;
+    private volatile boolean requestedNotificationPermission = false;
+
+    private final MusicPlaybackService.StateListener serviceStateListener =
+        (stateName, positionMs, durationMs, streamUrl, errorMsg) -> {
+            JSObject payload = new JSObject();
+            payload.put("state", stateName);
+            payload.put("positionMs", positionMs);
+            payload.put("durationMs", durationMs);
+            payload.put("streamUrl", streamUrl != null ? streamUrl : "");
+            if (errorMsg != null && !errorMsg.isEmpty()) {
+                payload.put("error", errorMsg);
+            }
+            notifyListeners("playbackState", payload);
+        };
+
+    @Override
+    public void load() {
+        super.load();
+        MusicPlaybackService.setStateListener(serviceStateListener);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        MusicPlaybackService.setStateListener(null);
+        super.handleOnDestroy();
+    }
+
+    @PluginMethod
+    public void play(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Context Android tidak tersedia.");
+            return;
+        }
+        String url = call.getString("url", "");
+        if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+            call.reject("URL audio tidak valid.");
+            return;
+        }
+        maybeRequestPostNotificationPermission(context);
+
+        ArrayList<String> backupUrls = new ArrayList<>();
+        JSArray backupsArr = call.getArray("backupUrls");
+        if (backupsArr != null) {
+            for (int i = 0; i < backupsArr.length(); i++) {
+                try {
+                    String candidate = backupsArr.getString(i);
+                    if (candidate != null && (candidate.startsWith("https://") || candidate.startsWith("http://"))) {
+                        backupUrls.add(candidate);
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+
+        Intent intent = new Intent(context, MusicPlaybackService.class);
+        intent.setAction(MusicPlaybackService.ACTION_PLAY_NATIVE);
+        intent.putExtra(MusicPlaybackService.EXTRA_STREAM_URL, url);
+        intent.putStringArrayListExtra(MusicPlaybackService.EXTRA_BACKUP_URLS, backupUrls);
+        intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
+        intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
+        Float speedObj = call.getFloat("playbackSpeed", 1.0f);
+        intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
+        Float volObj = call.getFloat("volume", 0.8f);
+        intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, volObj != null ? volObj : 0.8f);
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
+
+        startServiceSafely(context, intent);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void pause(PluginCall call) {
+        Context context = getContext();
+        if (context != null) {
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_PAUSE);
+            startServiceSafely(context, intent);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void resume(PluginCall call) {
+        Context context = getContext();
+        if (context != null) {
+            maybeRequestPostNotificationPermission(context);
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_PLAY);
+            startServiceSafely(context, intent);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void seekTo(PluginCall call) {
+        Context context = getContext();
+        if (context != null) {
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_SEEK);
+            intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
+            startServiceSafely(context, intent);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void stop(PluginCall call) {
+        Context context = getContext();
+        if (context != null) {
+            try {
+                context.stopService(new Intent(context, MusicPlaybackService.class));
+            } catch (Exception ignored) {}
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setVolume(PluginCall call) {
+        Context context = getContext();
+        if (context != null) {
+            Float vol = call.getFloat("volume", 0.8f);
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_SET_VOLUME);
+            intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, vol != null ? vol : 0.8f);
+            startServiceSafely(context, intent);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setPlaybackSpeed(PluginCall call) {
+        Context context = getContext();
+        if (context != null) {
+            Float speed = call.getFloat("speed", 1.0f);
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_SET_SPEED);
+            intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speed != null ? speed : 1.0f);
+            startServiceSafely(context, intent);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setLyricLine(PluginCall call) {
+        Context context = getContext();
+        if (context != null) {
+            String lyric = call.getString("lyric", "");
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_SET_LYRIC);
+            intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, lyric != null ? lyric : "");
+            try {
+                context.startService(intent);
+            } catch (Exception ignored) {}
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void getState(PluginCall call) {
+        MusicPlaybackService.Snapshot snap = MusicPlaybackService.getSnapshot();
+        JSObject res = new JSObject();
+        res.put("state", snap.stateName);
+        res.put("takeoverActive", snap.takeoverActive);
+        res.put("isPlaying", snap.isPlaying);
+        res.put("positionMs", snap.positionMs);
+        res.put("durationMs", snap.durationMs);
+        res.put("title", snap.title);
+        res.put("artist", snap.artist);
+        res.put("lyricLine", snap.lyricLine);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getIslandCapability(PluginCall call) {
+        Context ctx = getActivity() != null ? getActivity() : getContext();
+        JSObject ret = new JSObject();
+        ret.put("hasNativeIsland", DeviceIslandDetector.hasNativeSystemIsland(ctx));
+        ret.put("hasDisplayCutout", DeviceIslandDetector.hasDisplayCutout(ctx));
+        ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(ctx));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void moveToBackground(PluginCall call) {
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(() -> {
+                try {
+                    getActivity().moveTaskToBack(true);
+                } catch (Exception ignored) {}
+            });
+        }
+        call.resolve();
+    }
+
+    private static void startServiceSafely(Context context, Intent intent) {
+        try {
+            ContextCompat.startForegroundService(context, intent);
+        } catch (Exception ignored) {
+            try {
+                context.startService(intent);
+            } catch (Exception ignored2) {}
+        }
+    }
+
+    private void maybeRequestPostNotificationPermission(Context context) {
+        if (requestedNotificationPermission) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            requestedNotificationPermission = true;
+            return;
+        }
+        if (getActivity() != null) {
+            requestedNotificationPermission = true;
+            try {
+                ActivityCompat.requestPermissions(
+                    getActivity(),
+                    new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                    REQUEST_POST_NOTIFICATIONS_CODE
+                );
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static long getLongArg(PluginCall call, String key, long fallback) {
+        Double val = call.getDouble(key);
+        if (val == null || Double.isNaN(val) || Double.isInfinite(val)) {
+            return fallback;
+        }
+        return Math.max(0L, Math.round(val));
+    }
+}

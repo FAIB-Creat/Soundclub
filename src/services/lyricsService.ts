@@ -365,19 +365,23 @@ function parseEnhancedWordsSegment(
   };
 }
 
+const LYRIC_METADATA_TAG_RE =
+  /\[(?:ar|ti|al|au|by|offset|length|re|ve|la|id|hash|sign|total|language|encoding):[^\]]*\]/gi;
 const LYRIC_CREDIT_OR_URL_RE =
-  /^(?:lyricist|composer|arranger|producer|mixed by|mastered by|作词|作曲|编曲|制作人|词：|曲：|https?:\/\/|www\.)/i;
-const LYRIC_URL_FRAGMENT_RE = /(?:https?:\/\/\S+|www\.\S+|\b\S+\.(?:com|net|org|io|me)\b)/gi;
+  /^(?:lyricist|lyrics?\s*by|composer|composed\s*by|arranger|arranged\s*by|producer|produced\s*by|mixed\s*by|mastered\s*by|publisher|copyright|all\s*rights\s*reserved|provided\s*to\s*youtube|auto[- ]generated|synced\s*by|watermark|cipt\.?|pencipta|lirik\s*oleh|komposer|arr\.?|prod\.?|作词|作曲|编曲|制作人|混音|母带|监制|词\s*[:：]|曲\s*[:：]|https?:\/\/|www\.|[©℗])/i;
+const LYRIC_WATERMARK_RE =
+  /(?:https?:\/\/\S+|www\.\S+|\b\S+\.(?:com|net|org|io|me|id|co)\b|@\w{2,}|(?:musixmatch|lrclib|netease|kugou|qq\s*music|lrc\s*by|synced\s*by)[^\n]*)/gi;
+const LYRIC_GARBAGE_SYMBOLS_RE = /^[\s♪♫♩♬★☆•·*~_=+|\\/<>.,:;!?'"()[\]{}-]+$/;
 
 export function sanitizeLyricsLine(text: string): string {
   if (!text) return '';
   let cleaned = text
-    .replace(/\[(?:ar|ti|al|au|by|offset|length|re|ve):[^\]]*\]/gi, '')
-    .replace(LYRIC_URL_FRAGMENT_RE, '')
-    .replace(/[\u0000-\u001F\u007F\uFFFD]/g, '')
+    .replace(LYRIC_METADATA_TAG_RE, '')
+    .replace(LYRIC_WATERMARK_RE, '')
+    .replace(/[\u0000-\u001F\u007F\uFFFD\u200B-\u200D\uFEFF]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned || LYRIC_CREDIT_OR_URL_RE.test(cleaned)) {
+  if (!cleaned || LYRIC_CREDIT_OR_URL_RE.test(cleaned) || LYRIC_GARBAGE_SYMBOLS_RE.test(cleaned)) {
     return '';
   }
   return cleaned;
@@ -390,11 +394,12 @@ export function sanitizeLyrics(lrc: string): string {
     .map((line) => line.trim())
     .filter((line) => {
       if (!line) return false;
-      if (/^\[(?:ar|ti|al|au|by|offset|length|re|ve):/i.test(line)) return false;
+      if (/^\[(?:ar|ti|al|au|by|offset|length|re|ve|la|id|hash|sign|total|language|encoding):/i.test(line)) {
+        return false;
+      }
       const body = line.replace(/\[[^\]]*\]/g, '').trim();
       if (!body) return false;
-      if (LYRIC_CREDIT_OR_URL_RE.test(body)) return false;
-      return true;
+      return sanitizeLyricsLine(body).length > 0;
     })
     .join('\n');
 }
@@ -855,9 +860,12 @@ function toLyricsResult(
     rawSyncedLines,
     title ?? record.trackName,
     artist ?? record.artistName
-  );
+  )
+    .map((line) => ({ ...line, text: sanitizeLyricsLine(line.text) }))
+    .filter((line) => line.text.length > 0);
+  const sanitizedPlainRaw = sanitizeLyrics(record.plainLyrics || '');
   const plainLyrics = filterMandarinPlainLyrics(
-    record.plainLyrics || '',
+    sanitizedPlainRaw,
     title ?? record.trackName,
     artist ?? record.artistName
   );
@@ -933,7 +941,7 @@ export function isStrictLyricRecordMatch(
   const hasExpectedDuration =
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
   if (hasExpectedDuration && typeof record.duration === 'number' && record.duration > 0) {
-    if (Math.abs(record.duration - (expectedDuration as number)) > 10) {
+    if (Math.abs(record.duration - (expectedDuration as number)) > 5) {
       return false;
     }
   }

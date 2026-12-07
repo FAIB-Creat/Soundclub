@@ -1,14 +1,17 @@
 package com.sounway.app;
 
+import android.app.Activity;
 import android.content.Context;
 import android.os.Build;
 import android.provider.Settings;
+import android.view.DisplayCutout;
+import android.view.WindowInsets;
 import java.util.Locale;
 
 /**
  * Detects whether the device has a native OEM Dynamic Island / Live Capsule
  * (Xiaomi HyperOS Dynamic Notch, Realme Mini Capsule, Samsung Now Bar,
- * vivo/iQOO Atomic Island, OnePlus Live Alerts).
+ * vivo/iQOO Atomic Island, OnePlus/OPPO Live Alerts) or pill display cutout.
  */
 public final class DeviceIslandDetector {
 
@@ -41,8 +44,9 @@ public final class DeviceIslandDetector {
             return true;
         }
 
-        // OnePlus Live Alerts (OxygenOS 14+ / API 34+)
-        if ((manufacturer.contains("oneplus") || brand.contains("oneplus"))
+        // OnePlus / OPPO Live Alerts (OxygenOS / ColorOS 14+ / API 34+)
+        if ((manufacturer.contains("oneplus") || brand.contains("oneplus")
+                || manufacturer.contains("oppo") || brand.contains("oppo"))
                 && Build.VERSION.SDK_INT >= 34) {
             return true;
         }
@@ -50,7 +54,29 @@ public final class DeviceIslandDetector {
         return false;
     }
 
+    public static boolean hasDisplayCutout(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return false;
+        }
+        try {
+            if (context instanceof Activity) {
+                Activity activity = (Activity) context;
+                if (activity.getWindow() != null && activity.getWindow().getDecorView() != null) {
+                    WindowInsets insets = activity.getWindow().getDecorView().getRootWindowInsets();
+                    if (insets != null) {
+                        DisplayCutout cutout = insets.getDisplayCutout();
+                        return cutout != null && !cutout.getBoundingRects().isEmpty();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Safe fallback
+        }
+        return false;
+    }
+
     public static boolean canDrawOverlay(Context context) {
+        if (context == null) return false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             return Settings.canDrawOverlays(context);
         }

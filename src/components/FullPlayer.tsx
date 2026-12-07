@@ -1728,7 +1728,7 @@ export const FullPlayer = memo(function FullPlayer({
                           <p className="text-sm font-medium text-white/75">
                             {lyricsData?.instrumental
                               ? 'Track instrumental tanpa lirik'
-                              : 'Lirik belum tersedia'}
+                              : 'Lirik belum tersedia untuk lagu ini'}
                           </p>
                           <p className="text-xs text-white/45">
                             Ketuk ikon mikrofon di atas untuk kembali ke sampul album

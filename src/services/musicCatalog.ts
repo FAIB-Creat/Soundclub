@@ -28,6 +28,7 @@ import {
   splitCleanArtists,
   type UserTasteProfile,
 } from './preferences';
+import { resolveAudioStreamMultiSource } from './audioResolver';
 
 export type HomeEraId =
   | 'terkini_2026'
@@ -1981,6 +1982,7 @@ const PRESERVED_USER_STORAGE_KEYS = new Set([
   'soundway_volume',
   'soundway_night_comfort',
   'soundway_auto_skip',
+  'soundway_home_tracks_cache_v1',
   VIRAL_DATA_VERSION_STORAGE_KEY,
   LATIN_CATALOG_VERSION_KEY,
 ]);
@@ -4007,6 +4009,26 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
       }
       if (chosenMeta.duration >= 50) resolvedDuration = chosenMeta.duration;
+    }
+  }
+
+  // 2.5 Guaranteed CapacitorHttp multi-source fallback (Audius, JioSaavn, iTunes ID) if still unresolved
+  if (collectedUrls.length === 0 && !signal?.aborted) {
+    try {
+      const fallbackResolved = await resolveAudioStreamMultiSource(
+        `${track.title} ${track.artist}`.trim()
+      );
+      if (fallbackResolved?.url) {
+        collectedUrls.push(fallbackResolved.url);
+        for (const b of fallbackResolved.backupUrls) {
+          if (b && !collectedUrls.includes(b)) collectedUrls.push(b);
+        }
+        if (!resolvedDuration && fallbackResolved.durationSec) {
+          resolvedDuration = fallbackResolved.durationSec;
+        }
+      }
+    } catch {
+      // ignore
     }
   }
 

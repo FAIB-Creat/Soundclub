@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 
 export const SPLASH_SEEN_SESSION_KEY = 'soundway_splash_seen_v1';
-export const STUDIO_SPLASH_DURATION_MS = 550;
+export const STUDIO_SPLASH_DURATION_MS = 420;
 
 const STUDIO_EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -37,15 +37,15 @@ export function StudioSplashScreen({ onComplete }: StudioSplashScreenProps) {
     markStudioSplashSeenThisSession();
 
     if (prefersReducedMotion) {
-      const exitTimer = window.setTimeout(() => setIsExiting(true), 250);
-      const doneTimer = window.setTimeout(() => onComplete(), 400);
+      const exitTimer = window.setTimeout(() => setIsExiting(true), 160);
+      const doneTimer = window.setTimeout(() => onComplete(), 300);
       return () => {
         window.clearTimeout(exitTimer);
         window.clearTimeout(doneTimer);
       };
     }
 
-    const exitTimer = window.setTimeout(() => setIsExiting(true), 350);
+    const exitTimer = window.setTimeout(() => setIsExiting(true), 240);
     const doneTimer = window.setTimeout(() => onComplete(), STUDIO_SPLASH_DURATION_MS);
 
     return () => {
@@ -61,7 +61,7 @@ export function StudioSplashScreen({ onComplete }: StudioSplashScreenProps) {
       initial={{ opacity: 1 }}
       animate={{ opacity: isExiting ? 0 : 1 }}
       exit={{ opacity: 0 }}
-      transition={{ duration: 0.36, ease: STUDIO_EASE }}
+      transition={{ duration: 0.2, ease: STUDIO_EASE }}
       className={`fixed inset-0 z-[100] bg-[#0A0A0C] flex items-center justify-center overflow-hidden select-none will-change-[opacity] ${
         isExiting ? 'pointer-events-none' : ''
       }`}

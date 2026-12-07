@@ -1,5 +1,6 @@
 package com.sounway.app;
 
+import android.content.Intent;
 import android.os.Bundle;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -7,8 +8,10 @@ import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(MusicPlaybackPlugin.class);
         registerPlugin(SoundwayUpdaterPlugin.class);
         registerPlugin(SoundwayBackgroundPlugin.class);
         super.onCreate(savedInstanceState);
@@ -34,6 +37,29 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         configureWebViewAudioPlayback();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        notifyServiceForegroundState(true);
+    }
+
+    @Override
+    public void onPause() {
+        notifyServiceForegroundState(false);
+        super.onPause();
+    }
+
+    private void notifyServiceForegroundState(boolean inForeground) {
+        try {
+            Intent intent = new Intent(this, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_APP_FOREGROUND);
+            intent.putExtra(MusicPlaybackService.EXTRA_APP_FOREGROUND, inForeground);
+            startService(intent);
+        } catch (Exception ignored) {
+            // Safe when service isn't running yet
+        }
     }
 
     private void configureWebViewAudioPlayback() {

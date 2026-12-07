@@ -2,10 +2,13 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 
 export interface ResolvedAudioStream {
   url: string;
-  source: 'jiosaavn' | 'audius' | 'piped' | 'invidious';
+  backupUrls: string[];
+  source: 'jiosaavn' | 'audius' | 'piped' | 'itunes';
   durationSec?: number;
   headers?: Record<string, string>;
 }
+
+const AUDIO_RACE_TIMEOUT_MS = 2500;
 
 const DEFAULT_HEADERS: Record<string, string> = {
   'User-Agent':
@@ -13,7 +16,7 @@ const DEFAULT_HEADERS: Record<string, string> = {
   Referer: 'https://www.youtube.com/',
 };
 
-async function httpGetJson<T>(url: string, timeoutMs = 6000): Promise<T | null> {
+async function httpGetJson<T>(url: string, timeoutMs = AUDIO_RACE_TIMEOUT_MS): Promise<T | null> {
   try {
     if (Capacitor.isNativePlatform()) {
       const res = await CapacitorHttp.get({
@@ -50,11 +53,11 @@ async function httpGetJson<T>(url: string, timeoutMs = 6000): Promise<T | null> 
 
 async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> {
   const endpoints = [
-    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`,
     `https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
+    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`,
   ];
 
-  const results = await Promise.any(
+  return await Promise.any(
     endpoints.map(async (endpoint) => {
       const data = await httpGetJson<{
         data?: {
@@ -63,103 +66,86 @@ async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> 
             downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
           }>;
         };
-      }>(endpoint, 3000);
+      }>(endpoint, AUDIO_RACE_TIMEOUT_MS);
+
       const songs = data?.data?.results;
       if (!songs || songs.length === 0) throw new Error('No JioSaavn results');
+
+      const collectedUrls: string[] = [];
+      let durationSec: number | undefined;
+
       for (const song of songs) {
         const urls = song.downloadUrl || [];
-        const preferred =
-          urls.find((u) => u.quality === '320kbps') ||
-          urls.find((u) => u.quality === '160kbps') ||
-          urls[urls.length - 1];
-        const streamUrl = preferred?.url || preferred?.link;
-        if (streamUrl && streamUrl.startsWith('http')) {
-          return {
-            url: streamUrl,
-            source: 'jiosaavn' as const,
-            durationSec: Number(song.duration) || undefined,
-            headers: { 'User-Agent': DEFAULT_HEADERS['User-Agent'] },
-          };
+        const ordered = [
+          urls.find((u) => u.quality === '320kbps'),
+          urls.find((u) => u.quality === '160kbps'),
+          urls[urls.length - 1],
+        ].filter(Boolean);
+        for (const item of ordered) {
+          const streamUrl = item?.url || item?.link;
+          if (streamUrl && streamUrl.startsWith('http') && !collectedUrls.includes(streamUrl)) {
+            collectedUrls.push(streamUrl);
+            if (!durationSec) {
+              const d = Number(song.duration);
+              if (Number.isFinite(d) && d > 0) durationSec = d;
+            }
+          }
         }
+        if (collectedUrls.length >= 2) break;
       }
-      throw new Error('No JioSaavn downloadUrl');
+
+      if (collectedUrls.length === 0) throw new Error('No JioSaavn downloadUrl');
+      return {
+        url: collectedUrls[0],
+        backupUrls: collectedUrls.slice(1),
+        source: 'jiosaavn' as const,
+        durationSec,
+        headers: { 'User-Agent': DEFAULT_HEADERS['User-Agent'] },
+      };
     })
   );
-  return results;
 }
 
 async function resolveFromAudius(query: string): Promise<ResolvedAudioStream> {
   const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`;
   const data = await httpGetJson<{
     data?: Array<{ id?: string; duration?: number }>;
-  }>(url, 6000);
-  const first = data?.data?.find((item) => Boolean(item.id));
-  if (!first?.id) throw new Error('No Audius results');
+  }>(url, AUDIO_RACE_TIMEOUT_MS);
+
+  const matches = (data?.data || []).filter((item) => Boolean(item.id)).slice(0, 3);
+  if (matches.length === 0) throw new Error('No Audius results');
+
+  const urls = matches.map(
+    (m) => `https://api.audius.co/v1/tracks/${m.id}/stream?app_name=Soundway`
+  );
   return {
-    url: `https://api.audius.co/v1/tracks/${first.id}/stream?app_name=Soundway`,
+    url: urls[0],
+    backupUrls: urls.slice(1),
     source: 'audius',
-    durationSec: Number(first.duration) || undefined,
+    durationSec: Number(matches[0].duration) || undefined,
     headers: { 'User-Agent': DEFAULT_HEADERS['User-Agent'] },
   };
-}
-
-async function resolveFromPiped(query: string): Promise<ResolvedAudioStream> {
-  const instances = [
-    'https://pipedapi.kavin.rocks',
-    'https://pipedapi.tokhmi.xyz',
-    'https://pipedapi.adminforge.de',
-  ];
-  return await Promise.any(
-    instances.map(async (base) => {
-      const searchData = await httpGetJson<{
-        items?: Array<{ url?: string; duration?: number }>;
-      }>(`${base}/search?q=${encodeURIComponent(query)}&filter=music_songs`, 3000);
-      const first = searchData?.items?.find((i) => i.url);
-      if (!first?.url) throw new Error('No Piped search item');
-      const vid = first.url.replace('/watch?v=', '').split('&')[0];
-      const streamData = await httpGetJson<{
-        audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-        duration?: number;
-      }>(`${base}/streams/${encodeURIComponent(vid)}`, 3000);
-      const streams = streamData?.audioStreams || [];
-      const mp4 = streams
-        .filter((s) => s.url && (s.mimeType?.includes('audio/mp4') || s.mimeType?.includes('mp4')))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-      const chosen = mp4 || streams.find((s) => Boolean(s.url));
-      if (!chosen?.url) throw new Error('No Piped audio stream');
-      return {
-        url: chosen.url,
-        source: 'piped' as const,
-        durationSec: streamData?.duration || first.duration || undefined,
-        headers: DEFAULT_HEADERS,
-      };
-    })
-  );
 }
 
 async function resolveFromItunesFallback(query: string): Promise<ResolvedAudioStream | null> {
   const itunesData = await httpGetJson<{
     results?: Array<{ previewUrl?: string; trackTimeMillis?: number }>;
-  }>(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=ID&entity=song&limit=5`, 5000);
-  const itunesMatch = itunesData?.results?.find((r) => Boolean(r.previewUrl));
-  if (itunesMatch?.previewUrl) {
+  }>(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=ID&entity=song&limit=5`,
+    AUDIO_RACE_TIMEOUT_MS
+  );
+  const itunesUrls = (itunesData?.results || [])
+    .map((r) => r.previewUrl || '')
+    .filter((u) => u.startsWith('http'));
+  if (itunesUrls.length > 0) {
+    const firstMatch = itunesData?.results?.find((r) => Boolean(r.previewUrl));
     return {
-      url: itunesMatch.previewUrl,
-      source: 'jiosaavn',
-      durationSec: itunesMatch.trackTimeMillis ? Math.round(itunesMatch.trackTimeMillis / 1000) : undefined,
-      headers: { 'User-Agent': DEFAULT_HEADERS['User-Agent'] },
-    };
-  }
-
-  const deezerData = await httpGetJson<{
-    data?: Array<{ preview?: string; duration?: number }>;
-  }>(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=5`, 5000);
-  const deezerMatch = deezerData?.data?.find((r) => Boolean(r.preview));
-  if (deezerMatch?.preview) {
-    return {
-      url: deezerMatch.preview,
-      source: 'jiosaavn',
-      durationSec: deezerMatch.duration || undefined,
+      url: itunesUrls[0],
+      backupUrls: itunesUrls.slice(1),
+      source: 'itunes',
+      durationSec: firstMatch?.trackTimeMillis
+        ? Math.round(firstMatch.trackTimeMillis / 1000)
+        : undefined,
       headers: { 'User-Agent': DEFAULT_HEADERS['User-Agent'] },
     };
   }
@@ -167,8 +153,8 @@ async function resolveFromItunesFallback(query: string): Promise<ResolvedAudioSt
 }
 
 /**
- * Multi-source parallel audio resolver (JioSaavn, Audius, Piped)
- * using CapacitorHttp on native Android to bypass WebView CORS.
+ * Multi-source parallel audio resolver (Audius, JioSaavn saavn.dev & jiosaavn-api-privatecvc2,
+ * plus iTunes ID fallback) using CapacitorHttp.get() with 2.5s timeout.
  */
 export async function resolveAudioStreamMultiSource(
   query: string
@@ -176,13 +162,35 @@ export async function resolveAudioStreamMultiSource(
   const trimmed = query.trim();
   if (!trimmed) return null;
 
-  try {
-    return await Promise.any([
-      resolveFromJioSaavn(trimmed),
-      resolveFromAudius(trimmed),
-      resolveFromPiped(trimmed),
-    ]);
-  } catch {
-    return await resolveFromItunesFallback(trimmed);
+  const [jioSettled, audiusSettled, itunesSettled] = await Promise.allSettled([
+    resolveFromJioSaavn(trimmed),
+    resolveFromAudius(trimmed),
+    resolveFromItunesFallback(trimmed),
+  ]);
+
+  const candidates: ResolvedAudioStream[] = [];
+  if (jioSettled.status === 'fulfilled' && jioSettled.value) candidates.push(jioSettled.value);
+  if (audiusSettled.status === 'fulfilled' && audiusSettled.value) candidates.push(audiusSettled.value);
+  if (itunesSettled.status === 'fulfilled' && itunesSettled.value) candidates.push(itunesSettled.value);
+
+  if (candidates.length === 0) return null;
+
+  const primary = candidates[0];
+  const mergedBackups: string[] = [...primary.backupUrls];
+  for (let i = 1; i < candidates.length; i++) {
+    const alt = candidates[i];
+    if (alt.url && alt.url !== primary.url && !mergedBackups.includes(alt.url)) {
+      mergedBackups.push(alt.url);
+    }
+    for (const u of alt.backupUrls) {
+      if (u && u !== primary.url && !mergedBackups.includes(u)) {
+        mergedBackups.push(u);
+      }
+    }
   }
+
+  return {
+    ...primary,
+    backupUrls: mergedBackups,
+  };
 }
