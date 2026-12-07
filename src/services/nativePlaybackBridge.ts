@@ -158,6 +158,7 @@ let htmlLoadTimeoutTimer: number | null = null;
 let htmlStallWatchdogTimer: number | null = null;
 let candidateUrls: string[] = [];
 let candidateIndex = 0;
+let diagnosticReasons: string[] = [];
 let sessionHeadersByUrl: Record<string, Record<string, string>> = {};
 let sessionDefaultHeaders: Record<string, string> | undefined;
 let sessionTrack: Track | null = null;
@@ -168,6 +169,27 @@ let sessionPlaybackSpeed = 1;
 let fallbackAudioEl: HTMLAudioElement | null = null;
 let htmlAudioUnlocked = false;
 let nativeBridgeListenerAttached = false;
+
+function formatUrlHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || 'stream';
+  } catch {
+    return 'stream';
+  }
+}
+
+function recordCandidateDiagnostic(
+  idx: number,
+  url: string,
+  phase: BridgeEngineMode,
+  reason: string
+): void {
+  const clean = (reason || 'unknown error').replace(/\s+/g, ' ').trim().slice(0, 110);
+  const entry = `#${idx + 1}[${phase}:${formatUrlHost(url)}] ${clean}`;
+  if (diagnosticReasons[diagnosticReasons.length - 1] !== entry) {
+    diagnosticReasons.push(entry);
+  }
+}
 
 const playbackStateSubscribers = new Set<(event: NativePlaybackStateEvent) => void>();
 
@@ -310,7 +332,7 @@ function ensureNativeListenerAttached(): void {
   nativeBridgeListenerAttached = true;
   void MusicPlayback.addListener('playbackStateChanged', (event) => {
     if (!event) return;
-    // Ignore native events if HTML5 failover already took over for this track
+    // Ignore native events if HTML5 failover already took over for this candidate
     if (activeEngine !== 'native') {
       return;
     }
@@ -341,13 +363,24 @@ function ensureNativeListenerAttached(): void {
 
     if (event.state === 'ERROR') {
       clearFailoverWatchdog();
-      // Silently trigger HTML5 <audio> failover on current/remaining candidateUrls before surfacing any error
       const seq = bridgeSessionSeq;
-      if (candidateUrls.length > 0) {
-        activateHtml5Failover(seq, candidateIndex);
+      const idx = candidateIndex;
+      const failedUrl = candidateUrls[idx] || event.streamUrl || '';
+      recordCandidateDiagnostic(
+        idx,
+        failedUrl,
+        'native',
+        event.error || 'Native MediaPlayer error'
+      );
+      if (candidateUrls.length > 0 && idx < candidateUrls.length) {
+        // Silently failover SAME URL to unlocked HTML5 <audio> before advancing
+        activateHtml5ForCurrentCandidate(seq, idx);
         return;
       }
-      emitPlaybackStateEvent(event);
+      emitPlaybackStateEvent({
+        ...event,
+        error: diagnosticReasons.slice(-2).join(' | ') || event.error || 'Playback error',
+      });
       return;
     }
 
@@ -357,40 +390,60 @@ function ensureNativeListenerAttached(): void {
   });
 }
 
-function tryHtml5CandidateAt(seq: number, idx: number): void {
+function emitExhaustedError(): void {
+  clearFailoverWatchdog();
+  clearHtmlLoadTimeout();
+  clearHtmlStallWatchdog();
+  const detail =
+    diagnosticReasons.filter(Boolean).slice(-2).join(' | ') ||
+    'Semua URL audio gagal diputar';
+  emitPlaybackStateEvent({
+    state: 'ERROR',
+    positionMs: 0,
+    durationMs: Math.round(sessionDurationSec * 1000),
+    error: detail,
+  });
+}
+
+function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
   if (seq !== bridgeSessionSeq || activeEngine !== 'html5') return;
   clearHtmlLoadTimeout();
   clearHtmlStallWatchdog();
 
   if (idx >= candidateUrls.length) {
-    emitPlaybackStateEvent({
-      state: 'ERROR',
-      positionMs: 0,
-      durationMs: Math.round(sessionDurationSec * 1000),
-      error: 'Gagal memuat stream audio',
-    });
+    emitExhaustedError();
     return;
   }
 
+  const targetUrl = candidateUrls[idx];
   const audio = ensureFallbackHtmlAudio();
   if (!audio) {
-    emitPlaybackStateEvent({
-      state: 'ERROR',
-      positionMs: 0,
-      durationMs: Math.round(sessionDurationSec * 1000),
-      error: 'Audio failover tidak tersedia',
-    });
+    recordCandidateDiagnostic(idx, targetUrl, 'html5', 'HTMLAudioElement unavailable');
+    void startNativeCandidateAt(seq, idx + 1);
     return;
   }
 
   candidateIndex = idx;
-  const targetUrl = candidateUrls[idx];
+  let failedForThisIdx = false;
 
-  const handleFailure = () => {
-    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+  const handleFailure = (reason: string) => {
+    if (
+      failedForThisIdx ||
+      seq !== bridgeSessionSeq ||
+      activeEngine !== 'html5' ||
+      candidateIndex !== idx
+    ) {
+      return;
+    }
+    failedForThisIdx = true;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
-    tryHtml5CandidateAt(seq, idx + 1);
+    const mediaErrDetail = audio.error
+      ? `MediaError(${audio.error.code}${audio.error.message ? ': ' + audio.error.message : ''})`
+      : reason;
+    recordCandidateDiagnostic(idx, targetUrl, 'html5', mediaErrDetail);
+    // Silently advance to next URL in [primaryUrl, ...backupUrls]
+    void startNativeCandidateAt(seq, idx + 1);
   };
 
   audio.onloadedmetadata = () => {
@@ -413,7 +466,8 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
     clearHtmlStallWatchdog();
     const baselineTimeSec = audio.currentTime || 0;
     const durMs = Math.round(
-      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
+      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
+        1000
     );
     const posMs = Math.round(baselineTimeSec * 1000);
     if (sessionTrack) {
@@ -433,7 +487,7 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
         if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
         if (audio.paused || audio.ended) return;
         if ((audio.currentTime || 0) < baselineTimeSec + 0.25) {
-          handleFailure();
+          handleFailure(`HTMLAudio stalled ${HTML5_STALL_WATCHDOG_MS}ms`);
         }
       }, HTML5_STALL_WATCHDOG_MS);
     }
@@ -442,9 +496,10 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
   audio.onpause = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlStallWatchdog();
-    if (audio.ended) return;
+    if (audio.ended || failedForThisIdx) return;
     const durMs = Math.round(
-      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
+      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
+        1000
     );
     const posMs = Math.round((audio.currentTime || 0) * 1000);
     if (sessionTrack) {
@@ -464,7 +519,8 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
     const durMs = Math.round(
-      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) * 1000
+      (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
+        1000
     );
     emitPlaybackStateEvent({
       state: 'ENDED',
@@ -474,7 +530,7 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
     });
   };
 
-  audio.onerror = handleFailure;
+  audio.onerror = () => handleFailure('HTMLAudio element error');
 
   try {
     audio.pause();
@@ -483,31 +539,121 @@ function tryHtml5CandidateAt(seq: number, idx: number): void {
     audio.playbackRate = sessionPlaybackSpeed > 0 ? sessionPlaybackSpeed : 1;
     audio.src = targetUrl;
     audio.load();
-    htmlLoadTimeoutTimer = window.setTimeout(handleFailure, HTML5_LOAD_TIMEOUT_MS);
+    htmlLoadTimeoutTimer = window.setTimeout(
+      () => handleFailure(`HTMLAudio timeout ${HTML5_LOAD_TIMEOUT_MS}ms`),
+      HTML5_LOAD_TIMEOUT_MS
+    );
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => {
-        if (audio.error) {
-          handleFailure();
+      playPromise.catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err || 'HTMLAudio play rejected');
+        if (audio.error || (err instanceof Error && err.name !== 'AbortError')) {
+          handleFailure(msg);
         }
       });
     }
-  } catch {
-    handleFailure();
+  } catch (err) {
+    handleFailure(err instanceof Error ? err.message : 'HTMLAudio exception');
   }
 }
 
-function activateHtml5Failover(seq: number, startIdx = 0): void {
+function activateHtml5ForCurrentCandidate(seq: number, idx: number): void {
   if (seq !== bridgeSessionSeq) return;
-  if (activeEngine === 'html5') return;
+  if (activeEngine === 'html5' && candidateIndex === idx) return;
   clearFailoverWatchdog();
   activeEngine = 'html5';
-  void MusicPlayback.stop().catch(() => {});
+  candidateIndex = idx;
+  void MusicPlayback.pause().catch(() => {});
   if (sessionTrack) {
     syncMediaSessionMetadata(sessionTrack, true);
   }
-  tryHtml5CandidateAt(seq, startIdx);
+  tryHtml5CandidateOnCurrentUrl(seq, idx);
 }
+
+async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
+  if (seq !== bridgeSessionSeq) return;
+  clearFailoverWatchdog();
+  stopFallbackHtmlAudio();
+
+  if (idx >= candidateUrls.length) {
+    emitExhaustedError();
+    return;
+  }
+
+  activeEngine = 'native';
+  nativeConfirmedPlaying = false;
+  candidateIndex = idx;
+
+  const targetUrl = candidateUrls[idx];
+  const targetHeaders = sessionHeadersByUrl[targetUrl] || sessionDefaultHeaders;
+  const track = sessionTrack;
+  if (!track) {
+    recordCandidateDiagnostic(idx, targetUrl, 'native', 'Missing session track');
+    emitExhaustedError();
+    return;
+  }
+
+  if (typeof window !== 'undefined') {
+    failoverWatchdogTimer = window.setTimeout(() => {
+      if (
+        seq !== bridgeSessionSeq ||
+        nativeConfirmedPlaying ||
+        activeEngine !== 'native' ||
+        candidateIndex !== idx
+      ) {
+        return;
+      }
+      // Native MediaPlayer stalled/muted for 2500ms -> immediately failover same URL to unlocked HTMLAudioElement
+      recordCandidateDiagnostic(
+        idx,
+        targetUrl,
+        'native',
+        `Native timeout ${NATIVE_FAILOVER_WATCHDOG_MS}ms`
+      );
+      activateHtml5ForCurrentCandidate(seq, idx);
+    }, NATIVE_FAILOVER_WATCHDOG_MS);
+  }
+
+  try {
+    await MusicPlayback.play({
+      url: targetUrl,
+      backupUrls: [],
+      ...(targetHeaders ? { headers: targetHeaders } : {}),
+      title: track.title || 'Soundway',
+      artist: track.artist || 'Pemutar Musik',
+      album: track.album || 'Soundway',
+      artworkUrl: track.artworkUrl || '',
+      positionMs: nativeBaselinePosMs,
+      durationMs: Math.max(0, Math.round(sessionDurationSec * 1000)),
+      playbackSpeed: sessionPlaybackSpeed,
+      volume: sessionVolume,
+      nextTitle: sessionNextMeta.title,
+      nextArtist: sessionNextMeta.artist,
+      nextArtworkUrl: sessionNextMeta.artworkUrl,
+      nextStreamUrl: sessionNextMeta.streamUrl,
+      nextDurationMs: sessionNextMeta.durationMs,
+    });
+  } catch (err) {
+    if (seq === bridgeSessionSeq && activeEngine === 'native' && candidateIndex === idx) {
+      clearFailoverWatchdog();
+      recordCandidateDiagnostic(
+        idx,
+        targetUrl,
+        'native',
+        err instanceof Error ? err.message : String(err || 'MusicPlayback.play rejected')
+      );
+      activateHtml5ForCurrentCandidate(seq, idx);
+    }
+  }
+}
+
+let sessionNextMeta = {
+  title: '',
+  artist: '',
+  artworkUrl: '',
+  streamUrl: '',
+  durationMs: 0,
+};
 
 export async function playNativeStream(options: {
   url: string;
@@ -531,6 +677,7 @@ export async function playNativeStream(options: {
 
   activeEngine = 'native';
   nativeConfirmedPlaying = false;
+  diagnosticReasons = [];
   hasSyncedTrackInSession = true;
   lastLyricSent = '';
 
@@ -547,6 +694,13 @@ export async function playNativeStream(options: {
     typeof options.volume === 'number' ? Math.max(0, Math.min(1, options.volume)) : 0.8;
   sessionDefaultHeaders = options.headers;
   sessionHeadersByUrl = options.headersByUrl || {};
+  sessionNextMeta = {
+    title: options.nextTrack?.title || '',
+    artist: options.nextTrack?.artist || '',
+    artworkUrl: options.nextTrack?.artworkUrl || '',
+    streamUrl: options.nextStreamUrl || '',
+    durationMs: options.nextTrack?.duration ? Math.round(options.nextTrack.duration * 1000) : 0,
+  };
 
   const uniqueCandidates: string[] = [];
   for (const u of [options.url, ...(options.backupUrls || [])]) {
@@ -557,46 +711,13 @@ export async function playNativeStream(options: {
   candidateUrls = uniqueCandidates;
   candidateIndex = 0;
 
-  if (typeof window !== 'undefined' && candidateUrls.length > 0) {
-    failoverWatchdogTimer = window.setTimeout(() => {
-      if (mySeq !== bridgeSessionSeq || nativeConfirmedPlaying || activeEngine !== 'native') {
-        return;
-      }
-      // Native MediaPlayer stalled/muted (positionMs did not advance >= 250ms within 2.5s) -> silent HTML5 failover
-      activateHtml5Failover(mySeq, 0);
-    }, NATIVE_FAILOVER_WATCHDOG_MS);
+  if (candidateUrls.length === 0) {
+    diagnosticReasons.push('No valid HTTP(S) candidate URLs provided');
+    emitExhaustedError();
+    return;
   }
 
-  const primaryUrl = candidateUrls[0] || options.url;
-  const primaryHeaders = sessionHeadersByUrl[primaryUrl] || sessionDefaultHeaders;
-
-  try {
-    await MusicPlayback.play({
-      url: primaryUrl,
-      backupUrls: candidateUrls.slice(1),
-      ...(primaryHeaders ? { headers: primaryHeaders } : {}),
-      title: track.title || 'Soundway',
-      artist: track.artist || 'Pemutar Musik',
-      album: track.album || 'Soundway',
-      artworkUrl: track.artworkUrl || '',
-      positionMs: nativeBaselinePosMs,
-      durationMs: Math.max(0, Math.round((options.durationSec || track.duration || 0) * 1000)),
-      playbackSpeed: sessionPlaybackSpeed,
-      volume: sessionVolume,
-      nextTitle: options.nextTrack?.title || '',
-      nextArtist: options.nextTrack?.artist || '',
-      nextArtworkUrl: options.nextTrack?.artworkUrl || '',
-      nextStreamUrl: options.nextStreamUrl || '',
-      nextDurationMs: options.nextTrack?.duration
-        ? Math.round(options.nextTrack.duration * 1000)
-        : 0,
-    });
-  } catch {
-    // Immediate plugin error -> silent failover to unlocked HTML5 <audio> without showing toast
-    if (mySeq === bridgeSessionSeq && candidateUrls.length > 0) {
-      activateHtml5Failover(mySeq, 0);
-    }
-  }
+  await startNativeCandidateAt(mySeq, 0);
 }
 
 export function pauseNativeStream(): void {

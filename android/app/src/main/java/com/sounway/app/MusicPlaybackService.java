@@ -1173,7 +1173,7 @@ public class MusicPlaybackService extends Service {
                 isLoading = false;
                 updateMediaSessionAndNotification();
                 updateOutsideAppOverlay();
-                emitStateToBridge("ERROR", "Gagal memutar stream audio (" + what + "/" + extra + ")");
+                emitStateToBridge("ERROR", "MediaPlayer error (" + what + "/" + extra + ")");
                 return true;
             });
 
@@ -1184,7 +1184,10 @@ public class MusicPlaybackService extends Service {
                 isPlaying = false;
                 isLoading = false;
                 updateMediaSessionAndNotification();
-                emitStateToBridge("ERROR", ex.getMessage());
+                emitStateToBridge(
+                    "ERROR",
+                    ex.getClass().getSimpleName() + ": " + (ex.getMessage() != null ? ex.getMessage() : "prepare failed")
+                );
             }
         }
     }
@@ -1238,6 +1241,8 @@ public class MusicPlaybackService extends Service {
                     nativePlayer.pause();
                 }
             } catch (Exception ignored) {}
+        } else if (nativePlayer != null) {
+            releaseNativePlayerOnly();
         }
         releaseLocks();
         updateMediaSessionAndNotification();

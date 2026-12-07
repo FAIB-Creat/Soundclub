@@ -970,7 +970,7 @@ export default function App() {
   const audioToastTimerRef = useRef<number | null>(null);
   const audioOutputDevice = useAudioOutputDevice();
 
-  const showAudioToast = useCallback((message: string) => {
+  const showAudioToast = useCallback((message: string, durationMs = 3800) => {
     setAudioToast(message);
     if (audioToastTimerRef.current !== null) {
       window.clearTimeout(audioToastTimerRef.current);
@@ -978,7 +978,7 @@ export default function App() {
     audioToastTimerRef.current = window.setTimeout(() => {
       audioToastTimerRef.current = null;
       setAudioToast(null);
-    }, 3600);
+    }, durationMs);
   }, []);
 
   const handleToggleEightD = useCallback(() => {
@@ -1153,7 +1153,7 @@ export default function App() {
       showAudioToast(msg);
     });
     const unsubPlaybackError = soundclubEngine.subscribePlaybackError((msg) => {
-      showAudioToast(msg);
+      showAudioToast(msg, 5200);
     });
     return () => {
       soundclubEngine.setBackupStreamResolver(null);
@@ -1582,8 +1582,21 @@ export default function App() {
           ) {
             return;
           }
-          soundclubEngine.lockMasterVolume(masterVolumeRef.current);
-          await soundclubEngine.playTrack(track, resolvedEffect, sessionId);
+          try {
+            soundclubEngine.lockMasterVolume(masterVolumeRef.current);
+            await soundclubEngine.playTrack(track, resolvedEffect, sessionId);
+          } catch (playErr) {
+            if (
+              controller.signal.aborted ||
+              sessionId !== playSessionIdRef.current ||
+              (playErr instanceof DOMException && playErr.name === 'AbortError')
+            ) {
+              return;
+            }
+            const reason =
+              playErr instanceof Error ? playErr.message : String(playErr || 'Playback error');
+            showAudioToast(reason, 5200);
+          }
         }
       };
 

@@ -3991,12 +3991,17 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     try {
       chosenMeta = await Promise.any([
         multiSourceClientPromise.then((res) => {
-          if (!res?.url || isPreviewAudioUrl(res.url)) {
+          const primary = res?.primaryUrl || res?.url || '';
+          if (!primary || isPreviewAudioUrl(primary)) {
             throw new Error('No full-track multiSource stream');
           }
+          const rawList =
+            res?.candidateUrls && res.candidateUrls.length > 0
+              ? res.candidateUrls
+              : [primary, ...(res?.backupUrls || [])];
           return {
-            urls: [res.url, ...res.backupUrls].filter((u) => !isPreviewAudioUrl(u)),
-            duration: res.durationSec || officialDuration || track.duration,
+            urls: rawList.filter((u) => Boolean(u) && !isPreviewAudioUrl(u)),
+            duration: res?.durationSec || officialDuration || track.duration,
           };
         }),
         tier1PipedTask,
@@ -4045,7 +4050,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     const multiCandidates = multiResolved
       ? (multiResolved.candidateUrls && multiResolved.candidateUrls.length > 0
           ? multiResolved.candidateUrls
-          : [multiResolved.url, ...(multiResolved.backupUrls || [])])
+          : [multiResolved.primaryUrl || multiResolved.url, ...(multiResolved.backupUrls || [])])
       : [];
 
     if (multiResolved?.headersByUrl) {
@@ -4091,7 +4096,8 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     if (collectedUrls.length > 0) {
       resolvedStreamHeaders =
         resolvedStreamHeadersByUrl?.[collectedUrls[0]] ||
-        (multiResolved?.headers && multiResolved.url === collectedUrls[0]
+        (multiResolved?.headers &&
+        (multiResolved.primaryUrl || multiResolved.url) === collectedUrls[0]
           ? multiResolved.headers
           : undefined);
     }
@@ -4104,23 +4110,24 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         `${track.title} ${track.artist}`.trim(),
         collectedVideoIds[0] || (track.source === 'piped' ? track.pipedVideoId : undefined)
       );
-      if (fallbackResolved?.url) {
+      const fallbackPrimary = fallbackResolved?.primaryUrl || fallbackResolved?.url || '';
+      if (fallbackPrimary) {
         const list =
-          fallbackResolved.candidateUrls?.length > 0
+          fallbackResolved?.candidateUrls?.length
             ? fallbackResolved.candidateUrls
-            : [fallbackResolved.url, ...(fallbackResolved.backupUrls || [])];
+            : [fallbackPrimary, ...(fallbackResolved?.backupUrls || [])];
         for (const u of list) {
           if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
         }
-        if (fallbackResolved.headersByUrl) {
+        if (fallbackResolved?.headersByUrl) {
           resolvedStreamHeadersByUrl = { ...fallbackResolved.headersByUrl };
         }
         resolvedStreamHeaders =
           resolvedStreamHeadersByUrl?.[collectedUrls[0]] ||
-          (fallbackResolved.headers && fallbackResolved.url === collectedUrls[0]
+          (fallbackResolved?.headers && fallbackPrimary === collectedUrls[0]
             ? fallbackResolved.headers
             : undefined);
-        if (!resolvedDuration && fallbackResolved.durationSec) {
+        if (!resolvedDuration && fallbackResolved?.durationSec) {
           resolvedDuration = fallbackResolved.durationSec;
         }
       }
@@ -4297,11 +4304,12 @@ export async function resolveFreshBackupStreams(
   }
 
   const multiBackup = await multiSourcePromise;
-  if (multiBackup?.url) {
+  const multiBackupPrimary = multiBackup?.primaryUrl || multiBackup?.url || '';
+  if (multiBackup && multiBackupPrimary) {
     const backupList =
       multiBackup.candidateUrls?.length > 0
         ? multiBackup.candidateUrls
-        : [multiBackup.url, ...(multiBackup.backupUrls || [])];
+        : [multiBackupPrimary, ...(multiBackup.backupUrls || [])];
     for (const u of backupList) {
       if (u && !collectedUrls.includes(u)) {
         collectedUrls.push(u);

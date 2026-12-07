@@ -485,6 +485,7 @@ class SoundclubAudioEngine {
   private forcePlainUrl: string | null = null;
   private stallWatchdogTimer: number | null = null;
   private keepAliveTimer: number | null = null;
+  private lastStreamErrorReason = '';
   private ownedBlobUrls = new Set<string>();
   private backupStreamResolver:
     | ((
@@ -847,6 +848,7 @@ class SoundclubAudioEngine {
         el.duration < 45
       ) {
         slot.awaitingMetadataIntroCheck = false;
+        this.lastStreamErrorReason = `Stream terpotong (${Math.round(el.duration)}s)`;
         this.handleStreamError(slot.activeToken, slot.resumeAtSec);
         return;
       }
@@ -999,6 +1001,9 @@ class SoundclubAudioEngine {
         return;
       }
       this.clearStallWatchdog();
+      this.lastStreamErrorReason = el.error
+        ? `HTMLMediaError(${el.error.code}${el.error.message ? ': ' + el.error.message : ''})`
+        : 'HTMLAudio error event';
       const resumeSec = Math.max(el.currentTime || 0, slot.resumeAtSec || 0);
       this.handleStreamError(slot.activeToken, resumeSec);
     });
@@ -2963,7 +2968,10 @@ class SoundclubAudioEngine {
   ): Promise<void> {
     if (token !== this.activePlaybackToken) return;
     if (index >= this.ytCandidateIds.length) {
-      this.handleNoPlayableStream(token);
+      this.handleNoPlayableStream(
+        token,
+        this.lastStreamErrorReason || 'Semua sumber audio & cadangan gagal'
+      );
       return;
     }
 
@@ -2982,7 +2990,10 @@ class SoundclubAudioEngine {
       return;
     }
     if (!player) {
-      this.handleNoPlayableStream(token);
+      this.handleNoPlayableStream(
+        token,
+        this.lastStreamErrorReason || 'YouTube IFrame player unavailable'
+      );
       return;
     }
 
@@ -3659,35 +3670,48 @@ class SoundclubAudioEngine {
         this.stopNativeProgressTicker();
         this.nativeLastTickPerfMs = 0;
         const token = this.activePlaybackToken;
+        const errMsg = (event.error || '').trim();
+        if (errMsg) {
+          this.lastStreamErrorReason = errMsg;
+        }
         if (this.reconnectAttempts < 1 && this.backupStreamResolver && this.currentTrackMeta) {
           this.reconnectAttempts += 1;
           const track = this.currentTrackMeta;
-          void this.backupStreamResolver(track).then((backup) => {
-            if (token !== this.activePlaybackToken || !backup?.urls?.length) {
-              this.handleNoPlayableStream(token);
-              return;
-            }
-            const freshUrls = backup.urls.filter((u) => /^https?:\/\//i.test(u));
-            if (freshUrls.length === 0) {
-              this.handleNoPlayableStream(token);
-              return;
-            }
-            this.nativeActiveUrl = freshUrls[0];
-            void playNativeStream({
-              url: freshUrls[0],
-              backupUrls: freshUrls.slice(1),
-              headers: backup.headers || track.streamHeaders,
-              headersByUrl: backup.headersByUrl || track.streamHeadersByUrl,
-              track,
-              positionSec: 0,
-              durationSec: this.state.duration,
-              playbackSpeed: getPlaybackRateForEffect(this.state.effect),
-              volume: this.getMasterVolumeScale(),
-            }).catch(() => this.handleNoPlayableStream(token));
-          });
+          void this.backupStreamResolver(track)
+            .then((backup) => {
+              if (token !== this.activePlaybackToken || !backup?.urls?.length) {
+                this.handleNoPlayableStream(token, errMsg || this.lastStreamErrorReason);
+                return;
+              }
+              const freshUrls = backup.urls.filter((u) => /^https?:\/\//i.test(u));
+              if (freshUrls.length === 0) {
+                this.handleNoPlayableStream(token, errMsg || this.lastStreamErrorReason);
+                return;
+              }
+              this.nativeActiveUrl = freshUrls[0];
+              void playNativeStream({
+                url: freshUrls[0],
+                backupUrls: freshUrls.slice(1),
+                headers: backup.headers || track.streamHeaders,
+                headersByUrl: backup.headersByUrl || track.streamHeadersByUrl,
+                track,
+                positionSec: 0,
+                durationSec: this.state.duration,
+                playbackSpeed: getPlaybackRateForEffect(this.state.effect),
+                volume: this.getMasterVolumeScale(),
+              }).catch((playErr: unknown) => {
+                const playErrMsg =
+                  playErr instanceof Error ? playErr.message : String(playErr || '');
+                this.handleNoPlayableStream(token, playErrMsg || errMsg || this.lastStreamErrorReason);
+              });
+            })
+            .catch((resErr: unknown) => {
+              const resErrMsg = resErr instanceof Error ? resErr.message : String(resErr || '');
+              this.handleNoPlayableStream(token, resErrMsg || errMsg || this.lastStreamErrorReason);
+            });
           return;
         }
-        this.handleNoPlayableStream(token);
+        this.handleNoPlayableStream(token, errMsg || this.lastStreamErrorReason);
         break;
       }
       default:
@@ -3737,6 +3761,7 @@ class SoundclubAudioEngine {
     this.startBackgroundKeepAlive();
     this.reconnectAttempts = 0;
     this.reconnectInFlight = false;
+    this.lastStreamErrorReason = '';
     this.clearStallWatchdog();
     this.currentUrls = this.buildCandidateUrls(track);
     this.urlIndex = 0;
@@ -3760,7 +3785,10 @@ class SoundclubAudioEngine {
       let resolvedNativeHeaders = track.streamHeaders;
       let resolvedNativeHeadersByUrl = track.streamHeadersByUrl;
       if (nativeUrls.length === 0 && this.backupStreamResolver) {
-        const backup = await this.backupStreamResolver(track).catch(() => null);
+        const backup = await this.backupStreamResolver(track).catch((err: unknown) => {
+          this.lastStreamErrorReason = err instanceof Error ? err.message : String(err || '');
+          return null;
+        });
         if (token !== this.activePlaybackToken) return;
         if (backup?.urls?.length) {
           resolvedNativeHeaders = backup.headers || resolvedNativeHeaders;
@@ -3796,9 +3824,12 @@ class SoundclubAudioEngine {
             playbackSpeed: getPlaybackRateForEffect(this.state.effect) * this.tempoBlendFactor,
             volume: this.getMasterVolumeScale(),
           });
-        } catch {
+        } catch (err) {
           if (token === this.activePlaybackToken) {
-            this.handleNoPlayableStream(token);
+            this.handleNoPlayableStream(
+              token,
+              err instanceof Error ? err.message : String(err || 'playNativeStream gagal')
+            );
           }
         }
         return;
@@ -3821,7 +3852,10 @@ class SoundclubAudioEngine {
       return;
     }
 
-    this.handleNoPlayableStream(token);
+    this.handleNoPlayableStream(
+      token,
+      this.lastStreamErrorReason || 'Tidak ada URL stream audio yang ditemukan'
+    );
   }
 
   private resumeActiveSource(): void {
@@ -4138,6 +4172,8 @@ class SoundclubAudioEngine {
         this.emitPlaybackError('Ketuk tombol Putar untuk memulai pemutaran audio.');
         return;
       }
+      this.lastStreamErrorReason =
+        err instanceof Error ? err.message : String(err || 'HTMLAudio playback error');
       await this.tryLoadUrlAtIndex(index + 1, token, resumeAtSec);
     }
   }
@@ -4164,11 +4200,11 @@ class SoundclubAudioEngine {
     } else if (this.ytCandidateIds.length > 0) {
       void this.tryYouTubeFallback(0, token, resumeAtSec);
     } else if (this.state.isLoading || this.state.isPlaying) {
-      this.handleNoPlayableStream(token);
+      this.handleNoPlayableStream(token, this.lastStreamErrorReason);
     }
   }
 
-  private handleNoPlayableStream(token: number): void {
+  private handleNoPlayableStream(token: number, reason?: string): void {
     if (token !== this.activePlaybackToken) return;
     this.userIntentPlay = false;
     this.wantsPlay = false;
@@ -4189,9 +4225,8 @@ class SoundclubAudioEngine {
     this.state.isLoading = false;
     this.state.isPlaying = false;
     this.emit();
-    this.emitPlaybackError(
-      'Gagal memuat stream audio. Periksa koneksi internet atau pilih lagu lain.'
-    );
+    const detail = (reason || this.lastStreamErrorReason || '').trim();
+    this.emitPlaybackError(detail || 'Semua sumber audio gagal diputar');
   }
 
   public togglePlayPause(): void {
