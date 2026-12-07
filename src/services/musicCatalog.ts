@@ -3883,7 +3883,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
                 item.primaryArtists ||
                 '';
               const durSec = Math.round(Number(item.duration || 0));
-              if (!songName || durSec < 50) continue;
+              if (!songName || durSec <= 60) continue;
               if (scoreStrictTrackMatch(track.title, track.artist, songName, artistName) < 12) {
                 continue;
               }
@@ -3946,7 +3946,8 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         for (const item of res.data.data.slice(0, 5)) {
           if (!item.id) continue;
           const dur = Number(item.duration) || 0;
-          if (officialDuration > 20 && dur > 0 && !isStrictVerifiedStreamDuration(dur, officialDuration, HARD_MAX_DURATION_DIFF_SEC)) {
+          if (dur <= 60) continue;
+          if (officialDuration > 20 && !isStrictVerifiedStreamDuration(dur, officialDuration, HARD_MAX_DURATION_DIFF_SEC)) {
             continue;
           }
           const normItemTitle = (item.title || '').toLowerCase();
@@ -4039,12 +4040,20 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
 
     if (multiResolved?.url && !isPreviewAudioUrl(multiResolved.url)) {
       appendCandidateUrl(multiResolved.url);
+      for (const b of multiResolved.backupUrls) {
+        if (!isPreviewAudioUrl(b)) appendCandidateUrl(b);
+      }
+      if (multiResolved.durationSec && multiResolved.durationSec >= 50) {
+        resolvedDuration = multiResolved.durationSec;
+      }
     }
     if (chosenMeta && chosenMeta.urls.length > 0) {
       for (const u of chosenMeta.urls) {
         if (!isPreviewAudioUrl(u)) appendCandidateUrl(u);
       }
-      if (chosenMeta.duration >= 50) resolvedDuration = chosenMeta.duration;
+      if (!resolvedDuration && chosenMeta.duration >= 50) {
+        resolvedDuration = chosenMeta.duration;
+      }
     }
     if (multiResolved?.url) {
       appendCandidateUrl(multiResolved.url);

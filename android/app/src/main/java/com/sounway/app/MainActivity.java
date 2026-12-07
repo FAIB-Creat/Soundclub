@@ -47,6 +47,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        notifyServiceForegroundState(false);
+    }
+
+    @Override
     public void onStop() {
         if (!isChangingConfigurations()) {
             notifyServiceForegroundState(false);
@@ -57,7 +63,11 @@ public class MainActivity extends BridgeActivity {
     private void notifyServiceForegroundState(boolean inForeground) {
         try {
             Intent intent = new Intent(this, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_APP_FOREGROUND);
+            intent.setAction(
+                inForeground
+                    ? MusicPlaybackService.ACTION_APP_FOREGROUNDED
+                    : MusicPlaybackService.ACTION_APP_BACKGROUNDED
+            );
             intent.putExtra(MusicPlaybackService.EXTRA_APP_FOREGROUND, inForeground);
             startService(intent);
         } catch (Exception ignored) {

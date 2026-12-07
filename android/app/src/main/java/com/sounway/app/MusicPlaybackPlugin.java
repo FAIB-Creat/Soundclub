@@ -222,21 +222,32 @@ public class MusicPlaybackPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void canDrawOverlays(PluginCall call) {
+    public void checkOverlayPermission(PluginCall call) {
         Context ctx = getActivity() != null ? getActivity() : getContext();
+        boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+            || (ctx != null && Settings.canDrawOverlays(ctx));
         JSObject ret = new JSObject();
-        ret.put("granted", DeviceIslandDetector.canDrawOverlay(ctx));
+        ret.put("granted", granted);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void canDrawOverlays(PluginCall call) {
+        checkOverlayPermission(call);
     }
 
     @PluginMethod
     public void requestOverlayPermission(PluginCall call) {
         Context ctx = getActivity() != null ? getActivity() : getContext();
         if (ctx == null) {
-            call.resolve();
+            JSObject ret = new JSObject();
+            ret.put("granted", false);
+            call.resolve(ret);
             return;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
+        boolean alreadyGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+            || Settings.canDrawOverlays(ctx);
+        if (!alreadyGranted) {
             try {
                 Intent intent = new Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -250,7 +261,9 @@ public class MusicPlaybackPlugin extends Plugin {
                 }
             } catch (Exception ignored) {}
         }
-        call.resolve();
+        JSObject ret = new JSObject();
+        ret.put("granted", alreadyGranted);
+        call.resolve(ret);
     }
 
     @PluginMethod

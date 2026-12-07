@@ -28,6 +28,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
@@ -37,6 +38,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -71,6 +73,8 @@ public class MusicPlaybackService extends Service {
     public static final String ACTION_SET_SPEED = "com.sounway.app.action.SET_SPEED";
     public static final String ACTION_SET_LYRIC = "com.sounway.app.action.SET_LYRIC";
     public static final String ACTION_APP_FOREGROUND = "com.sounway.app.action.APP_FOREGROUND";
+    public static final String ACTION_APP_FOREGROUNDED = "com.sounway.app.action.APP_FOREGROUNDED";
+    public static final String ACTION_APP_BACKGROUNDED = "com.sounway.app.action.APP_BACKGROUNDED";
     public static final String ACTION_REFRESH_OVERLAY = "com.sounway.app.action.REFRESH_OVERLAY";
     public static final String ACTION_STOP = "com.sounway.app.action.STOP";
 
@@ -208,7 +212,7 @@ public class MusicPlaybackService extends Service {
     private ImageView overlayArtView;
     private TextView overlayTitleView;
     private TextView overlaySubtitleView;
-    private TextView overlayActionView;
+    private ImageButton overlayActionView;
     private boolean overlayAttached = false;
 
     private final Runnable positionTicker = new Runnable() {
@@ -383,6 +387,12 @@ public class MusicPlaybackService extends Service {
         } else if (ACTION_SET_LYRIC.equals(action)) {
             String lyric = intent.getStringExtra(EXTRA_LYRIC_LINE);
             applyLyricLine(lyric != null ? lyric : "");
+        } else if (ACTION_APP_FOREGROUNDED.equals(action)) {
+            appInForeground = true;
+            updateOutsideAppOverlay();
+        } else if (ACTION_APP_BACKGROUNDED.equals(action)) {
+            appInForeground = false;
+            updateOutsideAppOverlay();
         } else if (ACTION_APP_FOREGROUND.equals(action)) {
             appInForeground = intent.getBooleanExtra(EXTRA_APP_FOREGROUND, true);
             updateOutsideAppOverlay();
@@ -471,6 +481,7 @@ public class MusicPlaybackService extends Service {
         isPlaying = false;
         isLoading = false;
         playbackWanted = false;
+        appInForeground = false;
         lastPositionMs = 0L;
         lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
 
@@ -760,7 +771,12 @@ public class MusicPlaybackService extends Service {
             }
 
             Map<String, String> headers = new HashMap<>();
-            if (streamUrl.contains("c=IOS")) {
+            if (streamUrl.contains("c=ANDROID_VR")) {
+                headers.put(
+                    "User-Agent",
+                    "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                );
+            } else if (streamUrl.contains("c=IOS")) {
                 headers.put(
                     "User-Agent",
                     "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)"
@@ -768,11 +784,13 @@ public class MusicPlaybackService extends Service {
             } else {
                 headers.put(
                     "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
                 );
             }
             if (streamUrl.contains("googlevideo.com")) {
                 headers.put("Referer", "https://www.youtube.com/");
+            } else if (streamUrl.contains("sndcdn.com") || streamUrl.contains("soundcloud.com")) {
+                headers.put("Referer", "https://soundcloud.com/");
             }
             try {
                 mp.setDataSource(getApplicationContext(), Uri.parse(streamUrl), headers);
@@ -1177,10 +1195,12 @@ public class MusicPlaybackService extends Service {
             );
             String capsuleMode = prefs.getString(SoundwayBootReceiver.KEY_CAPSULE_MODE, "auto");
             boolean hiddenByMode = "notification_only".equals(capsuleMode);
+            boolean overlayPermissionOk =
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
             boolean shouldShowOverlay =
                 !appInForeground
                     && !hiddenByMode
-                    && DeviceIslandDetector.canDrawOverlay(this)
+                    && overlayPermissionOk
                     && !"Soundway".equals(currentTitle);
 
             if (!shouldShowOverlay) {
@@ -1199,7 +1219,10 @@ public class MusicPlaybackService extends Service {
                 overlaySubtitleView.setText(!currentLyricLine.isEmpty() ? currentLyricLine : currentArtist);
             }
             if (overlayActionView != null) {
-                overlayActionView.setText(isPlaying ? "⏸" : "▶");
+                overlayActionView.setImageResource(
+                    isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play
+                );
+                overlayActionView.setContentDescription(isPlaying ? "Jeda" : "Putar");
             }
             if (overlayArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
                 overlayArtView.setImageBitmap(cachedArtworkBitmap);
@@ -1219,13 +1242,13 @@ public class MusicPlaybackService extends Service {
             pill.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.parseColor("#F0121215"));
-            bg.setCornerRadius(dp(24));
-            bg.setStroke(dp(1), Color.parseColor("#38FFFFFF"));
+            bg.setColor(Color.parseColor("#F50B0B0E"));
+            bg.setCornerRadius(dp(28));
+            bg.setStroke(dp(1), Color.parseColor("#26FFFFFF"));
             pill.setBackground(bg);
 
             ImageView art = new ImageView(this);
-            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(30), dp(30));
             artLp.setMarginEnd(dp(9));
             art.setLayoutParams(artLp);
             art.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -1244,7 +1267,7 @@ public class MusicPlaybackService extends Service {
 
             LinearLayout textCol = new LinearLayout(this);
             textCol.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(dp(158), LinearLayout.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(dp(160), LinearLayout.LayoutParams.WRAP_CONTENT);
             textCol.setLayoutParams(textLp);
 
             TextView titleTv = new TextView(this);
@@ -1254,7 +1277,7 @@ public class MusicPlaybackService extends Service {
             titleTv.setEllipsize(TextUtils.TruncateAt.END);
 
             TextView subTv = new TextView(this);
-            subTv.setTextColor(Color.parseColor("#C4C4CC"));
+            subTv.setTextColor(Color.parseColor("#B4B4BE"));
             subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
             subTv.setSingleLine(true);
             subTv.setEllipsize(TextUtils.TruncateAt.END);
@@ -1262,10 +1285,18 @@ public class MusicPlaybackService extends Service {
             textCol.addView(titleTv);
             textCol.addView(subTv);
 
-            TextView actionBtn = new TextView(this);
-            actionBtn.setTextColor(Color.parseColor("#F4F4F5"));
-            actionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            actionBtn.setPadding(dp(10), dp(4), dp(4), dp(4));
+            ImageButton actionBtn = new ImageButton(this);
+            LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+            actionLp.setMarginStart(dp(6));
+            actionBtn.setLayoutParams(actionLp);
+            actionBtn.setBackgroundColor(Color.TRANSPARENT);
+            actionBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            actionBtn.setColorFilter(Color.parseColor("#F4F4F5"));
+            actionBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
+            actionBtn.setImageResource(
+                isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play
+            );
+            actionBtn.setContentDescription(isPlaying ? "Jeda" : "Putar");
             actionBtn.setOnClickListener(v -> {
                 if (isPlaying) handleUserPauseAction();
                 else handleUserPlayAction();
@@ -1279,7 +1310,6 @@ public class MusicPlaybackService extends Service {
                 Intent open = new Intent(this, MainActivity.class);
                 open.addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK
-                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
                         | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 );
                 startActivity(open);
@@ -1294,7 +1324,8 @@ public class MusicPlaybackService extends Service {
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 windowType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             );
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

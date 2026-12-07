@@ -1,4 +1,4 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/EffectsModal-nnxxRcR0.js","assets/vendor_motion-BEVQdJRt.js","assets/rolldown-runtime-IU03mCrw.js","assets/AddToPlaylistModal-8KIkZSTw.js","assets/check-DKLrFQrR.js","assets/PlayerSettingsSheet-g7zqbP-1.js","assets/ReleaseUpdateSheet-AkJhopeZ.js"])))=>i.map(i=>d[i]);
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/EffectsModal-BqDqHwXs.js","assets/vendor_motion-BEVQdJRt.js","assets/rolldown-runtime-IU03mCrw.js","assets/AddToPlaylistModal-DtgrWV-K.js","assets/check-TP-Tncpc.js","assets/PlayerSettingsSheet-B2NA2bNv.js","assets/ReleaseUpdateSheet-Ny3x3zuP.js"])))=>i.map(i=>d[i]);
 import { a as __toESM } from "./rolldown-runtime-IU03mCrw.js";
 import { t as require_client } from "./vendor_react-CITU-kIJ.js";
 import { a as useMotionValue, c as require_react, i as useTransform, o as AnimatePresence, r as useReducedMotion, s as require_jsx_runtime, t as motion } from "./vendor_motion-BEVQdJRt.js";
@@ -2890,14 +2890,19 @@ async function getNativeIslandCapability() {
 async function canDrawOverlayPermission() {
 	if (!isNativeAndroidPlatform()) return false;
 	try {
-		const res = await MusicPlayback.canDrawOverlays();
+		const res = await MusicPlayback.checkOverlayPermission();
 		return Boolean(res?.granted);
 	} catch {
 		try {
-			const res = await SoundwayBackground.canDrawOverlays();
+			const res = await MusicPlayback.canDrawOverlays();
 			return Boolean(res?.granted);
 		} catch {
-			return false;
+			try {
+				const res = await SoundwayBackground.canDrawOverlays();
+				return Boolean(res?.granted);
+			} catch {
+				return false;
+			}
 		}
 	}
 }
@@ -7190,10 +7195,24 @@ function getTopPreferencesSummary(profile) {
 	};
 }
 // src/services/audioResolver.ts
-var AUDIO_PATH_TIMEOUT_MS = 3200;
-var RANGE_VERIFY_TIMEOUT_MS = 2400;
+var TIER1_TIMEOUT_MS = 5e3;
+var PATH_STEP_TIMEOUT_MS = 2800;
+var RANGE_VERIFY_TIMEOUT_MS = 2e3;
 var MIN_FULL_TRACK_DURATION_MS = 6e4;
 var MIN_FULL_TRACK_DURATION_SEC = 60;
+var SC_CLIENT_ID_STORAGE_KEY = "soundway_sc_client_id_v1";
+var SC_CLIENT_ID_TTL_MS = 432e5;
+var INNERTUBE_ANDROID_VR_CONTEXT = { client: {
+	clientName: "ANDROID_VR",
+	clientVersion: "1.56.21",
+	deviceMake: "Oculus",
+	deviceModel: "Quest 3",
+	osName: "Android",
+	osVersion: "12L",
+	hl: "id",
+	gl: "ID"
+} };
+var ANDROID_VR_USER_AGENT = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 var INNERTUBE_IOS_CONTEXT = { client: {
 	clientName: "IOS",
 	clientVersion: "19.29.1",
@@ -7202,18 +7221,9 @@ var INNERTUBE_IOS_CONTEXT = { client: {
 	hl: "id",
 	gl: "ID"
 } };
-var INNERTUBE_TV_EMBED_CONTEXT = {
-	client: {
-		clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-		clientVersion: "2.0",
-		hl: "id",
-		gl: "ID"
-	},
-	thirdParty: { embedUrl: "https://www.youtube.com/" }
-};
 var IOS_USER_AGENT = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)";
 var WEB_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
-function withTimeout(promise, timeoutMs = AUDIO_PATH_TIMEOUT_MS) {
+function withTimeout(promise, timeoutMs = TIER1_TIMEOUT_MS) {
 	return new Promise((resolve, reject) => {
 		let settled = false;
 		const timer = setTimeout(() => {
@@ -7234,20 +7244,58 @@ function withTimeout(promise, timeoutMs = AUDIO_PATH_TIMEOUT_MS) {
 		});
 	});
 }
-async function httpGetJson(url, timeoutMs = AUDIO_PATH_TIMEOUT_MS) {
+async function httpGetText(url, headers = {}, timeoutMs = PATH_STEP_TIMEOUT_MS) {
 	try {
 		if (Capacitor.isNativePlatform()) {
 			const res = await withTimeout(CapacitorHttp.get({
 				url,
 				headers: {
 					"User-Agent": WEB_USER_AGENT,
-					Accept: "application/json"
+					...headers
 				},
 				connectTimeout: timeoutMs,
 				readTimeout: timeoutMs
 			}), timeoutMs);
-			if (res.status >= 200 && res.status < 300 && res.data) return typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+			if (res.status >= 200 && res.status < 300 && res.data !== void 0 && res.data !== null) return typeof res.data === "string" ? res.data : JSON.stringify(res.data);
 			return null;
+		}
+		const ctrl = new AbortController();
+		const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+		try {
+			const res = await fetch(url, { signal: ctrl.signal });
+			if (!res.ok) return null;
+			return await res.text();
+		} finally {
+			clearTimeout(timer);
+		}
+	} catch {
+		return null;
+	}
+}
+async function httpGetJsonWithStatus(url, headers = {}, timeoutMs = PATH_STEP_TIMEOUT_MS) {
+	try {
+		if (Capacitor.isNativePlatform()) {
+			const res = await withTimeout(CapacitorHttp.get({
+				url,
+				headers: {
+					"User-Agent": WEB_USER_AGENT,
+					Accept: "application/json",
+					...headers
+				},
+				connectTimeout: timeoutMs,
+				readTimeout: timeoutMs
+			}), timeoutMs);
+			if (res.status >= 200 && res.status < 300 && res.data) {
+				const parsed = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+				return {
+					status: res.status,
+					data: parsed
+				};
+			}
+			return {
+				status: res.status,
+				data: null
+			};
 		}
 		const ctrl = new AbortController();
 		const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -7256,16 +7304,28 @@ async function httpGetJson(url, timeoutMs = AUDIO_PATH_TIMEOUT_MS) {
 				signal: ctrl.signal,
 				headers: { Accept: "application/json" }
 			});
-			if (!res.ok) return null;
-			return await res.json();
+			if (!res.ok) return {
+				status: res.status,
+				data: null
+			};
+			return {
+				status: res.status,
+				data: await res.json()
+			};
 		} finally {
 			clearTimeout(timer);
 		}
 	} catch {
-		return null;
+		return {
+			status: 0,
+			data: null
+		};
 	}
 }
-async function httpPostJson(url, body, headers, timeoutMs = AUDIO_PATH_TIMEOUT_MS) {
+async function httpGetJson(url, timeoutMs = PATH_STEP_TIMEOUT_MS, headers = {}) {
+	return (await httpGetJsonWithStatus(url, headers, timeoutMs)).data;
+}
+async function httpPostJson(url, body, headers, timeoutMs = PATH_STEP_TIMEOUT_MS) {
 	try {
 		if (Capacitor.isNativePlatform()) {
 			const res = await withTimeout(CapacitorHttp.post({
@@ -7303,17 +7363,18 @@ async function httpPostJson(url, body, headers, timeoutMs = AUDIO_PATH_TIMEOUT_M
 		return null;
 	}
 }
-async function verifyStreamReachable(url, userAgent = WEB_USER_AGENT) {
+async function verifyStreamReachable(url, userAgent = WEB_USER_AGENT, referer) {
 	if (!url || !url.startsWith("https://") && !url.startsWith("http://")) return false;
 	if (!Capacitor.isNativePlatform()) return true;
 	try {
+		const reqHeaders = {
+			Range: "bytes=0-1024",
+			"User-Agent": userAgent
+		};
+		if (referer) reqHeaders.Referer = referer;
 		const res = await withTimeout(CapacitorHttp.get({
 			url,
-			headers: {
-				Range: "bytes=0-1024",
-				"User-Agent": userAgent,
-				Referer: "https://www.youtube.com/"
-			},
+			headers: reqHeaders,
 			connectTimeout: RANGE_VERIFY_TIMEOUT_MS,
 			readTimeout: RANGE_VERIFY_TIMEOUT_MS
 		}), RANGE_VERIFY_TIMEOUT_MS);
@@ -7382,7 +7443,17 @@ function extractDirectAudioUrlsFromPlayer(data) {
 		durationSec: hasVideoDur ? Math.round(videoDurSec) : Number.isFinite(approxFromFirst) && approxFromFirst > MIN_FULL_TRACK_DURATION_MS ? Math.round(approxFromFirst / 1e3) : void 0
 	};
 }
-var FULL_TRACK_INNERTUBE_CLIENTS = [{
+var ANDROID_VR_CLIENT_SPEC = {
+	name: "ANDROID_VR",
+	context: INNERTUBE_ANDROID_VR_CONTEXT,
+	headers: {
+		"User-Agent": ANDROID_VR_USER_AGENT,
+		"X-YouTube-Client-Name": "28",
+		"X-YouTube-Client-Version": "1.56.21"
+	},
+	streamUserAgent: ANDROID_VR_USER_AGENT
+};
+var IOS_CLIENT_SPEC = {
 	name: "IOS",
 	context: INNERTUBE_IOS_CONTEXT,
 	headers: {
@@ -7391,26 +7462,17 @@ var FULL_TRACK_INNERTUBE_CLIENTS = [{
 		"X-YouTube-Client-Version": "19.29.1"
 	},
 	streamUserAgent: IOS_USER_AGENT
-}, {
-	name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-	context: INNERTUBE_TV_EMBED_CONTEXT,
-	headers: {
-		"User-Agent": WEB_USER_AGENT,
-		"X-YouTube-Client-Name": "85",
-		"X-YouTube-Client-Version": "2.0"
-	},
-	streamUserAgent: WEB_USER_AGENT
-}];
+};
 async function queryInnerTubePlayerWithClient(videoId, spec) {
 	const extracted = extractDirectAudioUrlsFromPlayer(await httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
 		context: spec.context,
 		videoId,
 		contentCheckOk: true,
 		racyCheckOk: true
-	}, spec.headers, AUDIO_PATH_TIMEOUT_MS));
+	}, spec.headers, PATH_STEP_TIMEOUT_MS));
 	if (!extracted || extracted.urls.length === 0) throw new Error(`InnerTube ${spec.name} returned no >60s audio url`);
 	const verifiedUrls = [];
-	for (const candidateUrl of extracted.urls.slice(0, 3)) if (await verifyStreamReachable(candidateUrl, spec.streamUserAgent)) {
+	for (const candidateUrl of extracted.urls.slice(0, 2)) if (await verifyStreamReachable(candidateUrl, spec.streamUserAgent, "https://www.youtube.com/")) {
 		verifiedUrls.push(candidateUrl);
 		if (verifiedUrls.length >= 2) break;
 	}
@@ -7427,45 +7489,122 @@ async function queryInnerTubePlayerWithClient(videoId, spec) {
 	};
 }
 /**
-* Jalur Utama Full-Track (3-5 menit):
-* Query YouTube InnerTube /youtubei/v1/player secara paralel dengan klien bebas poToken:
-*  1) IOS (19.29.1, Apple iPhone16,2)
-*  2) TVHTML5_SIMPLY_EMBEDDED_PLAYER (2.0)
-* Memvalidasi approxDurationMs > 60000 dan probe Range: bytes=0-1024 (200/206).
+* Tier 1 Path 1: YouTube InnerTube ANDROID_VR Client (bypasses poToken & cipher)
+* Searches videoId via ANDROID_VR and extracts >60s direct audio/mp4 (140) or audio/webm (251).
 */
-async function resolveFromYouTubeInnerTubeFullTrack(query, preferredVideoId) {
-	const fetchAnyClientForVideoId = async (videoId) => {
-		return await Promise.any(FULL_TRACK_INNERTUBE_CLIENTS.map((spec) => queryInnerTubePlayerWithClient(videoId, spec)));
+async function resolveFromYouTubeAndroidVr(query, preferredVideoId) {
+	const resolveVideoIdWithFallbackClient = async (videoId) => {
+		try {
+			return await queryInnerTubePlayerWithClient(videoId, ANDROID_VR_CLIENT_SPEC);
+		} catch {
+			return await queryInnerTubePlayerWithClient(videoId, IOS_CLIENT_SPEC);
+		}
 	};
-	return await withTimeout((async () => {
-		if (preferredVideoId && preferredVideoId.trim().length >= 6) try {
-			return await fetchAnyClientForVideoId(preferredVideoId.trim());
-		} catch {}
-		const videoIds = collectInnerTubeVideoIds(await httpPostJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
-			context: INNERTUBE_IOS_CONTEXT,
-			query: /\bofficial audio\b/i.test(query) ? query : `${query} official audio`.trim()
-		}, {
-			"User-Agent": IOS_USER_AGENT,
-			"X-YouTube-Client-Name": "5",
-			"X-YouTube-Client-Version": "19.29.1"
-		}, 2e3), [], 3);
-		if (videoIds.length === 0) throw new Error("InnerTube search returned no videoId");
-		return await Promise.any(videoIds.slice(0, 2).map((vid) => fetchAnyClientForVideoId(vid)));
-	})(), 4400);
+	if (preferredVideoId && preferredVideoId.trim().length >= 6) try {
+		return await resolveVideoIdWithFallbackClient(preferredVideoId.trim());
+	} catch {}
+	const videoIds = collectInnerTubeVideoIds(await httpPostJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
+		context: INNERTUBE_ANDROID_VR_CONTEXT,
+		query: /\bofficial audio\b/i.test(query) ? query : `${query} official audio`.trim()
+	}, ANDROID_VR_CLIENT_SPEC.headers, 2200), [], 3);
+	if (videoIds.length === 0) throw new Error("InnerTube ANDROID_VR search returned no videoId");
+	return await Promise.any(videoIds.slice(0, 2).map((vid) => resolveVideoIdWithFallbackClient(vid)));
+}
+function readCachedSoundCloudClientId() {
+	try {
+		if (typeof localStorage === "undefined") return null;
+		const raw = localStorage.getItem(SC_CLIENT_ID_STORAGE_KEY);
+		if (!raw) return null;
+		const parsed = JSON.parse(raw);
+		if (parsed && typeof parsed.id === "string" && /^[a-zA-Z0-9]{24,48}$/.test(parsed.id) && typeof parsed.expiresAt === "number" && parsed.expiresAt > Date.now()) return parsed.id;
+	} catch {}
+	return null;
+}
+function writeCachedSoundCloudClientId(clientId) {
+	try {
+		if (typeof localStorage === "undefined") return;
+		localStorage.setItem(SC_CLIENT_ID_STORAGE_KEY, JSON.stringify({
+			id: clientId,
+			expiresAt: Date.now() + SC_CLIENT_ID_TTL_MS
+		}));
+	} catch {}
+}
+function clearCachedSoundCloudClientId() {
+	try {
+		if (typeof localStorage !== "undefined") localStorage.removeItem(SC_CLIENT_ID_STORAGE_KEY);
+	} catch {}
+}
+async function fetchActiveSoundCloudClientId() {
+	const cached = readCachedSoundCloudClientId();
+	if (cached) return cached;
+	const html = await httpGetText("https://soundcloud.com/", {}, 2200);
+	if (!html) throw new Error("Unable to reach soundcloud.com");
+	const scriptUrls = [];
+	const scriptRegex = /src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g;
+	let match;
+	while ((match = scriptRegex.exec(html)) !== null) if (match[1] && !scriptUrls.includes(match[1])) scriptUrls.push(match[1]);
+	const candidateBundles = scriptUrls.slice(-4).reverse();
+	if (candidateBundles.length === 0) throw new Error("No SoundCloud JS asset bundles found");
+	const clientId = await Promise.any(candidateBundles.map(async (jsUrl) => {
+		const jsBody = await httpGetText(jsUrl, {}, 2200);
+		if (!jsBody) throw new Error("Empty SoundCloud asset");
+		const idMatch = jsBody.match(/client_id\s*:\s*"([a-zA-Z0-9]{32})"/) || jsBody.match(/client_id=([a-zA-Z0-9]{32})/);
+		if (!idMatch?.[1]) throw new Error("No client_id in bundle");
+		return idMatch[1];
+	}));
+	writeCachedSoundCloudClientId(clientId);
+	return clientId;
 }
 /**
-* Jalur Pelengkap Full-Track: JioSaavn (saavn.dev & jiosaavn-api-privatecvc2).
+* Tier 1 Path 2: SoundCloud Public v2 API (>60s progressive MP3 stream)
+*/
+async function resolveFromSoundCloudV2(query) {
+	let clientId = await fetchActiveSoundCloudClientId();
+	const runSearch = async (cid) => {
+		return await httpGetJsonWithStatus(`https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${encodeURIComponent(cid)}&limit=6`, { Referer: "https://soundcloud.com/" }, 2400);
+	};
+	let searchRes = await runSearch(clientId);
+	if (searchRes.status === 401 || searchRes.status === 403) {
+		clearCachedSoundCloudClientId();
+		clientId = await fetchActiveSoundCloudClientId();
+		searchRes = await runSearch(clientId);
+	}
+	const fullTracks = (searchRes.data?.collection || []).filter((item) => typeof item.duration === "number" && item.duration > MIN_FULL_TRACK_DURATION_MS && Array.isArray(item.media?.transcodings));
+	if (fullTracks.length === 0) throw new Error("No full-track SoundCloud v2 results");
+	for (const track of fullTracks.slice(0, 3)) {
+		const transcodings = track.media?.transcodings || [];
+		const progressive = transcodings.find((t) => t.url && t.format?.protocol === "progressive" && (!t.format?.mime_type || t.format.mime_type.includes("audio/mpeg"))) || transcodings.find((t) => t.url && t.format?.protocol === "progressive");
+		if (!progressive?.url) continue;
+		const sep = progressive.url.includes("?") ? "&" : "?";
+		const streamUrl = (await httpGetJson(`${progressive.url}${sep}client_id=${encodeURIComponent(clientId)}`, 2e3, { Referer: "https://soundcloud.com/" }))?.url?.trim();
+		if (!streamUrl || !streamUrl.startsWith("https://") && !streamUrl.startsWith("http://")) continue;
+		if (!await verifyStreamReachable(streamUrl, WEB_USER_AGENT, "https://soundcloud.com/")) continue;
+		return {
+			url: streamUrl,
+			backupUrls: [],
+			source: "soundcloud",
+			durationSec: Math.round((track.duration || 0) / 1e3),
+			headers: {
+				"User-Agent": WEB_USER_AGENT,
+				Referer: "https://soundcloud.com/"
+			}
+		};
+	}
+	throw new Error("No reachable SoundCloud progressive MP3 stream");
+}
+/**
+* Tier 1 Path 3: JioSaavn API (>60s AAC/MP4 full-track stream)
 */
 async function resolveFromJioSaavn(query) {
 	const endpoints = [`https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`, `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`];
 	return await Promise.any(endpoints.map(async (endpoint) => {
-		const songs = (await httpGetJson(endpoint, AUDIO_PATH_TIMEOUT_MS))?.data?.results;
+		const songs = (await httpGetJson(endpoint, PATH_STEP_TIMEOUT_MS))?.data?.results;
 		if (!songs || songs.length === 0) throw new Error("No JioSaavn results");
 		const collectedUrls = [];
 		let durationSec;
 		for (const song of songs) {
 			const d = Number(song.duration);
-			if (Number.isFinite(d) && d > 0 && d <= MIN_FULL_TRACK_DURATION_SEC) continue;
+			if (!Number.isFinite(d) || d <= MIN_FULL_TRACK_DURATION_SEC) continue;
 			const urls = song.downloadUrl || [];
 			const ordered = [
 				urls.find((u) => u.quality === "320kbps"),
@@ -7476,13 +7615,13 @@ async function resolveFromJioSaavn(query) {
 				const streamUrl = (item?.url || item?.link || "").replace(/^http:\/\//i, "https://");
 				if (streamUrl && streamUrl.startsWith("https://") && !collectedUrls.includes(streamUrl)) {
 					collectedUrls.push(streamUrl);
-					if (!durationSec && Number.isFinite(d) && d > MIN_FULL_TRACK_DURATION_SEC) durationSec = d;
+					if (!durationSec) durationSec = Math.round(d);
 				}
 			}
 			if (collectedUrls.length >= 2) break;
 		}
-		if (collectedUrls.length === 0) throw new Error("No JioSaavn full-track downloadUrl");
-		if (!await verifyStreamReachable(collectedUrls[0], WEB_USER_AGENT)) throw new Error("JioSaavn stream failed Range probe");
+		if (collectedUrls.length === 0) throw new Error("No JioSaavn >60s downloadUrl");
+		if (!await verifyStreamReachable(collectedUrls[0], WEB_USER_AGENT)) throw new Error("JioSaavn stream failed Range 0-1024 probe");
 		return {
 			url: collectedUrls[0],
 			backupUrls: collectedUrls.slice(1),
@@ -7493,26 +7632,11 @@ async function resolveFromJioSaavn(query) {
 	}));
 }
 /**
-* Jalur Pelengkap Full-Track: Audius Public API.
-*/
-async function resolveFromAudius(query) {
-	const matches = ((await httpGetJson(`https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`, AUDIO_PATH_TIMEOUT_MS))?.data || []).filter((item) => Boolean(item.id) && (Number(item.duration) || 0) > MIN_FULL_TRACK_DURATION_SEC).slice(0, 3);
-	if (matches.length === 0) throw new Error("No full-track Audius results");
-	const urls = matches.map((m) => `https://api.audius.co/v1/tracks/${m.id}/stream?app_name=Soundway`);
-	if (!await verifyStreamReachable(urls[0], WEB_USER_AGENT)) throw new Error("Audius stream failed Range probe");
-	return {
-		url: urls[0],
-		backupUrls: urls.slice(1),
-		source: "audius",
-		durationSec: Number(matches[0].duration) || void 0,
-		headers: { "User-Agent": WEB_USER_AGENT }
-	};
-}
-/**
-* Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): Deezer Preview.
+* Tier 2 (Emergency Fallback ONLY if ALL Tier 1 full-track paths throw/fail):
+* Deezer 30s MP3 preview.
 */
 async function resolveFromDeezer(query) {
-	const items = (await httpGetJson(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=3`, AUDIO_PATH_TIMEOUT_MS))?.data || [];
+	const items = (await httpGetJson(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=3`, PATH_STEP_TIMEOUT_MS))?.data || [];
 	const previews = items.map((item) => (item.preview || "").trim().replace(/^http:\/\//i, "https://")).filter((u) => u.startsWith("https://") || u.startsWith("http://"));
 	if (previews.length === 0) throw new Error("No Deezer preview URL");
 	const rawDur = Number(items[0]?.duration);
@@ -7525,10 +7649,11 @@ async function resolveFromDeezer(query) {
 	};
 }
 /**
-* Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): iTunes Store ID Preview.
+* Tier 2 (Emergency Fallback ONLY if ALL Tier 1 full-track paths throw/fail):
+* iTunes Store Indonesia 30s M4A preview.
 */
 async function resolveFromItunesIndonesia(query) {
-	const results = (await httpGetJson(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=ID&media=music&entity=song&limit=3`, AUDIO_PATH_TIMEOUT_MS))?.results || [];
+	const results = (await httpGetJson(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=ID&media=music&entity=song&limit=3`, PATH_STEP_TIMEOUT_MS))?.results || [];
 	const itunesUrls = results.map((r) => (r.previewUrl || "").trim()).filter((u) => u.startsWith("https://") || u.startsWith("http://"));
 	if (itunesUrls.length === 0) throw new Error("No iTunes ID preview URL");
 	const firstMatch = results.find((r) => Boolean(r.previewUrl));
@@ -7541,41 +7666,30 @@ async function resolveFromItunesIndonesia(query) {
 	};
 }
 /**
-* Mesin Pencari & Stream Full-Track Prioritas Ketat:
-*  1. Pacu sumber full-track (YouTube InnerTube IOS + TVHTML5_SIMPLY_EMBEDDED_PLAYER, JioSaavn, Audius)
-*     dan verifikasi Range: bytes=0-1024 (200/206).
-*  2. HANYA gunakan pratinjau 30 detik Deezer/iTunes ID sebagai fallback terakhir apabila
-*     SELURUH sumber full-track gagal.
+* Two-Tier Sequential Full-Track Resolver:
+* - TIER 1 (5s timeout, parallel ONLY among >60s full-track sources):
+*   1) YouTube InnerTube ANDROID_VR (bypasses poToken & cipher)
+*   2) SoundCloud Public v2 API (dynamic client_id + progressive MP3)
+*   3) JioSaavn API (320kbps/160kbps >60s)
+*   Every Tier 1 candidate is verified via Range: bytes=0-1024 (200/206).
+* - TIER 2 (ONLY runs if ALL Tier 1 sources fail/timeout):
+*   iTunes ID / Deezer 30s preview emergency fallback.
 */
 async function resolveAudioStreamMultiSource(query, preferredVideoId) {
 	const trimmed = query.trim();
 	if (!trimmed) return null;
-	const [ytSettled, jioSettled, audiusSettled] = await Promise.allSettled([
-		resolveFromYouTubeInnerTubeFullTrack(trimmed, preferredVideoId),
-		resolveFromJioSaavn(trimmed),
-		resolveFromAudius(trimmed)
-	]);
-	const orderedFullTrack = [];
-	if (ytSettled.status === "fulfilled" && ytSettled.value?.url) orderedFullTrack.push(ytSettled.value);
-	if (jioSettled.status === "fulfilled" && jioSettled.value?.url) orderedFullTrack.push(jioSettled.value);
-	if (audiusSettled.status === "fulfilled" && audiusSettled.value?.url) orderedFullTrack.push(audiusSettled.value);
-	if (orderedFullTrack.length > 0) {
-		const primary = orderedFullTrack[0];
-		const mergedBackups = [...primary.backupUrls];
-		for (let i = 1; i < orderedFullTrack.length; i++) {
-			const alt = orderedFullTrack[i];
-			if (alt.url && alt.url !== primary.url && !mergedBackups.includes(alt.url)) mergedBackups.push(alt.url);
-			for (const u of alt.backupUrls) if (u && u !== primary.url && !mergedBackups.includes(u)) mergedBackups.push(u);
-		}
-		return {
-			...primary,
-			backupUrls: mergedBackups
-		};
-	}
-	const [deezerSettled, itunesSettled] = await Promise.allSettled([resolveFromDeezer(trimmed), resolveFromItunesIndonesia(trimmed)]);
+	try {
+		const tier1Result = await withTimeout(Promise.any([
+			resolveFromYouTubeAndroidVr(trimmed, preferredVideoId),
+			resolveFromSoundCloudV2(trimmed),
+			resolveFromJioSaavn(trimmed)
+		]), TIER1_TIMEOUT_MS);
+		if (tier1Result?.url) return tier1Result;
+	} catch {}
+	const [itunesSettled, deezerSettled] = await Promise.allSettled([resolveFromItunesIndonesia(trimmed), resolveFromDeezer(trimmed)]);
 	const orderedPreviews = [];
-	if (deezerSettled.status === "fulfilled" && deezerSettled.value?.url) orderedPreviews.push(deezerSettled.value);
 	if (itunesSettled.status === "fulfilled" && itunesSettled.value?.url) orderedPreviews.push(itunesSettled.value);
+	if (deezerSettled.status === "fulfilled" && deezerSettled.value?.url) orderedPreviews.push(deezerSettled.value);
 	if (orderedPreviews.length === 0) return null;
 	const primaryPreview = orderedPreviews[0];
 	const backupPreviews = [...primaryPreview.backupUrls];
@@ -9653,7 +9767,7 @@ async function resolveTrackInternal(track, signal) {
 						const songName = (item.name || "").trim();
 						const artistName = item.artists?.primary?.map((a) => a.name).filter(Boolean).join(", ") || item.primaryArtists || "";
 						const durSec = Math.round(Number(item.duration || 0));
-						if (!songName || durSec < 50) continue;
+						if (!songName || durSec <= 60) continue;
 						if (scoreStrictTrackMatch(track.title, track.artist, songName, artistName) < 12) continue;
 						if (!isStrictVerifiedStreamDuration(durSec, targetDuration, 4)) continue;
 						const urls = (item.downloadUrl || []).map((d) => ({
@@ -9684,7 +9798,8 @@ async function resolveTrackInternal(track, signal) {
 				for (const item of res.data.data.slice(0, 5)) {
 					if (!item.id) continue;
 					const dur = Number(item.duration) || 0;
-					if (officialDuration > 20 && dur > 0 && !isStrictVerifiedStreamDuration(dur, officialDuration, 4)) continue;
+					if (dur <= 60) continue;
+					if (officialDuration > 20 && !isStrictVerifiedStreamDuration(dur, officialDuration, 4)) continue;
 					const normItemTitle = (item.title || "").toLowerCase();
 					const normTrackTitle = track.title.toLowerCase().split("(")[0].trim();
 					if (normItemTitle.includes(normTrackTitle) || normTrackTitle.includes(normItemTitle)) return {
@@ -9742,10 +9857,14 @@ async function resolveTrackInternal(track, signal) {
 			if (u && !mergedClientUrls.includes(u)) mergedClientUrls.push(u);
 		};
 		const multiResolved = multiSourceClientPromise ? await multiSourceClientPromise.catch(() => null) : null;
-		if (multiResolved?.url && !isPreviewAudioUrl(multiResolved.url)) appendCandidateUrl(multiResolved.url);
+		if (multiResolved?.url && !isPreviewAudioUrl(multiResolved.url)) {
+			appendCandidateUrl(multiResolved.url);
+			for (const b of multiResolved.backupUrls) if (!isPreviewAudioUrl(b)) appendCandidateUrl(b);
+			if (multiResolved.durationSec && multiResolved.durationSec >= 50) resolvedDuration = multiResolved.durationSec;
+		}
 		if (chosenMeta && chosenMeta.urls.length > 0) {
 			for (const u of chosenMeta.urls) if (!isPreviewAudioUrl(u)) appendCandidateUrl(u);
-			if (chosenMeta.duration >= 50) resolvedDuration = chosenMeta.duration;
+			if (!resolvedDuration && chosenMeta.duration >= 50) resolvedDuration = chosenMeta.duration;
 		}
 		if (multiResolved?.url) {
 			appendCandidateUrl(multiResolved.url);
@@ -15648,10 +15767,10 @@ var __vitePreload = function preload(baseModule, deps, importerUrl) {
 	});
 };
 // src/App.tsx
-var EffectsModal = (0, import_react.lazy)(() => __vitePreload(() => import("./EffectsModal-nnxxRcR0.js").then((m) => ({ default: m.EffectsModal })), __vite__mapDeps([0,1,2])));
-var AddToPlaylistModal = (0, import_react.lazy)(() => __vitePreload(() => import("./AddToPlaylistModal-8KIkZSTw.js").then((m) => ({ default: m.AddToPlaylistModal })), __vite__mapDeps([3,2,1,4])));
-var PlayerSettingsSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./PlayerSettingsSheet-g7zqbP-1.js").then((m) => ({ default: m.PlayerSettingsSheet })), __vite__mapDeps([5,2,1])));
-var ReleaseUpdateSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./ReleaseUpdateSheet-AkJhopeZ.js").then((m) => ({ default: m.ReleaseUpdateSheet })), __vite__mapDeps([6,2,1,4])));
+var EffectsModal = (0, import_react.lazy)(() => __vitePreload(() => import("./EffectsModal-BqDqHwXs.js").then((m) => ({ default: m.EffectsModal })), __vite__mapDeps([0,1,2])));
+var AddToPlaylistModal = (0, import_react.lazy)(() => __vitePreload(() => import("./AddToPlaylistModal-DtgrWV-K.js").then((m) => ({ default: m.AddToPlaylistModal })), __vite__mapDeps([3,2,1,4])));
+var PlayerSettingsSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./PlayerSettingsSheet-B2NA2bNv.js").then((m) => ({ default: m.PlayerSettingsSheet })), __vite__mapDeps([5,2,1])));
+var ReleaseUpdateSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./ReleaseUpdateSheet-Ny3x3zuP.js").then((m) => ({ default: m.ReleaseUpdateSheet })), __vite__mapDeps([6,2,1,4])));
 var STORAGE_PLAYLISTS_KEY = "soundway_playlists_v1";
 var STORAGE_HISTORY_KEY = "soundway_search_history_v1";
 var STORAGE_LIKED_KEY = "soundway_liked_v1";
@@ -15855,6 +15974,7 @@ function App() {
 				"soundway_auto_skip",
 				CAPSULE_MODE_STORAGE_KEY,
 				CAPSULE_CORNER_STORAGE_KEY,
+				"soundway_overlay_prompt_dismissed_v1",
 				VIRAL_DATA_VERSION_STORAGE_KEY,
 				LATIN_CATALOG_VERSION_KEY,
 				HOME_VIRAL_CACHE_KEY
@@ -16104,9 +16224,21 @@ function App() {
 	const [capsuleDisplayMode, setCapsuleDisplayMode] = (0, import_react.useState)(readStoredCapsuleMode);
 	const [capsuleCorner, setCapsuleCorner] = (0, import_react.useState)(readStoredCapsuleCorner);
 	const [capsuleDismissedTemp, setCapsuleDismissedTemp] = (0, import_react.useState)(false);
+	const isNativeAndroid = (0, import_react.useMemo)(() => isNativeAndroidPlatform(), []);
+	const [nativeIslandCap, setNativeIslandCap] = (0, import_react.useState)(null);
+	const [overlayPermissionGranted, setOverlayPermissionGranted] = (0, import_react.useState)(false);
+	const [overlayPromptOpen, setOverlayPromptOpen] = (0, import_react.useState)(false);
+	const overlayPromptShownRef = (0, import_react.useRef)(false);
 	(0, import_react.useEffect)(() => {
 		const handleBack = (ev) => {
 			if (ev.defaultPrevented) return;
+			if (overlayPromptOpen) {
+				try {
+					localStorage.setItem("soundway_overlay_prompt_dismissed_v1", "1");
+				} catch {}
+				setOverlayPromptOpen(false);
+				return;
+			}
 			if (trackToSave) {
 				setTrackToSave(null);
 				return;
@@ -16141,6 +16273,7 @@ function App() {
 		window.addEventListener("soundway:back", handleBack);
 		return () => window.removeEventListener("soundway:back", handleBack);
 	}, [
+		overlayPromptOpen,
 		trackToSave,
 		effectsOpen,
 		playerSettingsOpen,
@@ -16158,19 +16291,38 @@ function App() {
 		if (activeTrackLyrics.length === 0) syncNativeLyricLine("");
 	}, [activeTrackLyrics, activeMatchedLyricDuration]);
 	const pipWindowRef = (0, import_react.useRef)(null);
-	const isNativeAndroid = (0, import_react.useMemo)(() => isNativeAndroidPlatform(), []);
-	const [nativeIslandCap, setNativeIslandCap] = (0, import_react.useState)(null);
-	const [overlayPermissionGranted, setOverlayPermissionGranted] = (0, import_react.useState)(false);
+	const maybePromptOverlayPermission = (0, import_react.useCallback)((forceShow = false) => {
+		if (!isNativeAndroid) return;
+		canDrawOverlayPermission().then((granted) => {
+			setOverlayPermissionGranted(granted);
+			if (granted) {
+				setOverlayPromptOpen(false);
+				return;
+			}
+			if (forceShow) {
+				setOverlayPromptOpen(true);
+				return;
+			}
+			if (overlayPromptShownRef.current) return;
+			try {
+				if (localStorage.getItem("soundway_overlay_prompt_dismissed_v1") === "1") return;
+			} catch {}
+			overlayPromptShownRef.current = true;
+			setOverlayPromptOpen(true);
+		});
+	}, [isNativeAndroid]);
 	const refreshOverlayCapability = (0, import_react.useCallback)(() => {
 		if (!isNativeAndroid) return;
 		getNativeIslandCapability().then((cap) => {
 			if (cap) {
 				setNativeIslandCap(cap);
 				setOverlayPermissionGranted(Boolean(cap.canDrawOverlay));
+				if (cap.canDrawOverlay) setOverlayPromptOpen(false);
 			}
 		});
 		canDrawOverlayPermission().then((granted) => {
 			setOverlayPermissionGranted(granted);
+			if (granted) setOverlayPromptOpen(false);
 		});
 	}, [isNativeAndroid]);
 	(0, import_react.useEffect)(() => {
@@ -16666,12 +16818,15 @@ function App() {
 			const hasEnoughRadioQueries = getRelatedGenreArtistsAndQueries(track, userTasteRef.current, likedTracksRef.current).length > 0;
 			if (smartQueue.length - 1 < 6 || hasEnoughRadioQueries && matchingSubVibeCount < 4) topUpQueueTailInBackground(track, queueContextIdRef.current);
 		}
+		if (effectiveCapsule.showFloatingCapsule) maybePromptOverlayPermission(false);
 		startLockedTrackPlayback(track, effectOverride, isRapidTap ? 180 : 0, {
 			transitionMode: "manual",
 			direction: 1
 		});
 	}, [
+		effectiveCapsule.showFloatingCapsule,
 		engineState.autoDjMixActive,
+		maybePromptOverlayPermission,
 		startLockedTrackPlayback,
 		syncQueue,
 		topUpQueueTailInBackground
@@ -17124,9 +17279,16 @@ function App() {
 		setCapsuleDismissedTemp(false);
 		const nextResolved = resolveEffectiveCapsuleMode(mode, capsuleCapability);
 		if (mode === "notification_only") showAudioToast("Mode bersih aktif · Hanya Panel Notifikasi & Lock Screen");
-		else if (mode === "always_mini") showAudioToast("Kapsul Mini Soundway aktif beserta lirik");
-		else showAudioToast(nextResolved.reasonLabel);
-	}, [capsuleCapability, showAudioToast]);
+		else {
+			maybePromptOverlayPermission(true);
+			if (mode === "always_mini") showAudioToast("Kapsul Mini Soundway aktif beserta lirik");
+			else showAudioToast(nextResolved.reasonLabel);
+		}
+	}, [
+		capsuleCapability,
+		maybePromptOverlayPermission,
+		showAudioToast
+	]);
 	const handleDismissCapsuleTemporary = (0, import_react.useCallback)(() => {
 		setCapsuleDismissedTemp(true);
 		showAudioToast("Kapsul disembunyikan sementara · Lagu tetap berputar");
@@ -17522,6 +17684,92 @@ function App() {
 				})
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(AnimatePresence, { children: showStudioSplash && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioSplashScreen, { onComplete: () => setShowStudioSplash(false) }) }),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(AnimatePresence, { children: overlayPromptOpen && !overlayPermissionGranted && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(motion.div, {
+				initial: { opacity: 0 },
+				animate: { opacity: 1 },
+				exit: { opacity: 0 },
+				transition: {
+					duration: .2,
+					ease: [
+						.22,
+						1,
+						.36,
+						1
+					]
+				},
+				onClick: () => {
+					overlayPromptShownRef.current = true;
+					try {
+						localStorage.setItem("soundway_overlay_prompt_dismissed_v1", "1");
+					} catch {}
+					setOverlayPromptOpen(false);
+				},
+				className: "fixed inset-0 z-[85] bg-black/75 flex items-end sm:items-center justify-center p-4",
+				role: "dialog",
+				"aria-modal": "true",
+				"aria-label": "Aktifkan Dynamic Island",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(motion.div, {
+					initial: {
+						y: 24,
+						opacity: 0,
+						scale: .97
+					},
+					animate: {
+						y: 0,
+						opacity: 1,
+						scale: 1
+					},
+					exit: {
+						y: 20,
+						opacity: 0,
+						scale: .97
+					},
+					transition: {
+						duration: .24,
+						ease: [
+							.22,
+							1,
+							.36,
+							1
+						]
+					},
+					onClick: (e) => e.stopPropagation(),
+					className: "w-full max-w-sm rounded-3xl bg-[#0C0C0E] border border-white/10 p-5 shadow-[0_20px_48px_rgba(0,0,0,0.85)] space-y-4",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "space-y-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+							className: "text-base font-semibold text-[#F4F4F5] tracking-tight",
+							children: "Aktifkan Dynamic Island"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xs text-[#A1A1AA] leading-relaxed",
+							children: "Izinkan Soundway tampil di atas aplikasi lain agar Dynamic Island dan lirik langsung tetap muncul di sekitar kamera depan saat kamu membuka aplikasi lain."
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-end gap-2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => {
+								overlayPromptShownRef.current = true;
+								try {
+									localStorage.setItem("soundway_overlay_prompt_dismissed_v1", "1");
+								} catch {}
+								setOverlayPromptOpen(false);
+							},
+							className: "min-h-[42px] px-4 rounded-xl bg-white/[0.06] text-xs font-semibold text-[#D4D4D8] hover:bg-white/[0.1] active:scale-[0.98] transition-all",
+							children: "Nanti"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => {
+								overlayPromptShownRef.current = true;
+								setOverlayPromptOpen(false);
+								requestOverlayPermission();
+							},
+							className: "min-h-[42px] px-4 rounded-xl bg-[#F4F4F5] text-xs font-semibold text-[#0A0A0C] hover:bg-white active:scale-[0.98] transition-all",
+							children: "Aktifkan Dynamic Island"
+						})]
+					})]
+				})
+			}) }),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(AnimatePresence, { children: audioToast && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(motion.div, {
 				initial: {
 					opacity: 0,

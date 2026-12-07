@@ -404,6 +404,7 @@ export default function App() {
         'soundway_auto_skip',
         CAPSULE_MODE_STORAGE_KEY,
         CAPSULE_CORNER_STORAGE_KEY,
+        'soundway_overlay_prompt_dismissed_v1',
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
         HOME_VIRAL_CACHE_KEY,
@@ -769,10 +770,25 @@ export default function App() {
   );
   const [capsuleDismissedTemp, setCapsuleDismissedTemp] = useState(false);
 
+  const isNativeAndroid = useMemo(() => isNativeAndroidPlatform(), []);
+  const [nativeIslandCap, setNativeIslandCap] = useState<NativeIslandCapability | null>(null);
+  const [overlayPermissionGranted, setOverlayPermissionGranted] = useState(false);
+  const [overlayPromptOpen, setOverlayPromptOpen] = useState(false);
+  const overlayPromptShownRef = useRef(false);
+
   // Tiered Back Navigation: close modal -> close Lyrics -> collapse Full Player to Home -> switch tab to Home -> moveTaskToBack(true)
   useEffect(() => {
     const handleBack = (ev: Event) => {
       if (ev.defaultPrevented) return;
+      if (overlayPromptOpen) {
+        try {
+          localStorage.setItem('soundway_overlay_prompt_dismissed_v1', '1');
+        } catch {
+          // ignore
+        }
+        setOverlayPromptOpen(false);
+        return;
+      }
       if (trackToSave) {
         setTrackToSave(null);
         return;
@@ -808,6 +824,7 @@ export default function App() {
     window.addEventListener('soundway:back', handleBack);
     return () => window.removeEventListener('soundway:back', handleBack);
   }, [
+    overlayPromptOpen,
     trackToSave,
     effectsOpen,
     playerSettingsOpen,
@@ -830,9 +847,34 @@ export default function App() {
   }, [activeTrackLyrics, activeMatchedLyricDuration]);
 
   const pipWindowRef = useRef<Window | null>(null);
-  const isNativeAndroid = useMemo(() => isNativeAndroidPlatform(), []);
-  const [nativeIslandCap, setNativeIslandCap] = useState<NativeIslandCapability | null>(null);
-  const [overlayPermissionGranted, setOverlayPermissionGranted] = useState(false);
+
+  const maybePromptOverlayPermission = useCallback(
+    (forceShow = false) => {
+      if (!isNativeAndroid) return;
+      void canDrawOverlayPermission().then((granted) => {
+        setOverlayPermissionGranted(granted);
+        if (granted) {
+          setOverlayPromptOpen(false);
+          return;
+        }
+        if (forceShow) {
+          setOverlayPromptOpen(true);
+          return;
+        }
+        if (overlayPromptShownRef.current) return;
+        try {
+          if (localStorage.getItem('soundway_overlay_prompt_dismissed_v1') === '1') {
+            return;
+          }
+        } catch {
+          // ignore storage errors
+        }
+        overlayPromptShownRef.current = true;
+        setOverlayPromptOpen(true);
+      });
+    },
+    [isNativeAndroid]
+  );
 
   const refreshOverlayCapability = useCallback(() => {
     if (!isNativeAndroid) return;
@@ -840,10 +882,12 @@ export default function App() {
       if (cap) {
         setNativeIslandCap(cap);
         setOverlayPermissionGranted(Boolean(cap.canDrawOverlay));
+        if (cap.canDrawOverlay) setOverlayPromptOpen(false);
       }
     });
     void canDrawOverlayPermission().then((granted) => {
       setOverlayPermissionGranted(granted);
+      if (granted) setOverlayPromptOpen(false);
     });
   }, [isNativeAndroid]);
 
@@ -1618,12 +1662,23 @@ export default function App() {
         }
       }
 
+      if (effectiveCapsule.showFloatingCapsule) {
+        maybePromptOverlayPermission(false);
+      }
+
       startLockedTrackPlayback(track, effectOverride, isRapidTap ? 180 : 0, {
         transitionMode: 'manual',
         direction: 1,
       });
     },
-    [engineState.autoDjMixActive, startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
+    [
+      effectiveCapsule.showFloatingCapsule,
+      engineState.autoDjMixActive,
+      maybePromptOverlayPermission,
+      startLockedTrackPlayback,
+      syncQueue,
+      topUpQueueTailInBackground,
+    ]
   );
 
   // Smart Background Pre-Fetch: immediately warm the next 2 tracks in queue + lyrics in parallel
@@ -2211,13 +2266,16 @@ export default function App() {
       const nextResolved = resolveEffectiveCapsuleMode(mode, capsuleCapability);
       if (mode === 'notification_only') {
         showAudioToast('Mode bersih aktif · Hanya Panel Notifikasi & Lock Screen');
-      } else if (mode === 'always_mini') {
-        showAudioToast('Kapsul Mini Soundway aktif beserta lirik');
       } else {
-        showAudioToast(nextResolved.reasonLabel);
+        maybePromptOverlayPermission(true);
+        if (mode === 'always_mini') {
+          showAudioToast('Kapsul Mini Soundway aktif beserta lirik');
+        } else {
+          showAudioToast(nextResolved.reasonLabel);
+        }
       }
     },
-    [capsuleCapability, showAudioToast]
+    [capsuleCapability, maybePromptOverlayPermission, showAudioToast]
   );
 
   const handleDismissCapsuleTemporary = useCallback(() => {
@@ -2633,6 +2691,78 @@ export default function App() {
         <AnimatePresence>
           {showStudioSplash && (
             <StudioSplashScreen onComplete={() => setShowStudioSplash(false)} />
+          )}
+        </AnimatePresence>
+
+        {/* Android Dynamic Island Overlay Permission Prompt */}
+        <AnimatePresence>
+          {overlayPromptOpen && !overlayPermissionGranted && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              onClick={() => {
+                overlayPromptShownRef.current = true;
+                try {
+                  localStorage.setItem('soundway_overlay_prompt_dismissed_v1', '1');
+                } catch {
+                  // ignore
+                }
+                setOverlayPromptOpen(false);
+              }}
+              className="fixed inset-0 z-[85] bg-black/75 flex items-end sm:items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Aktifkan Dynamic Island"
+            >
+              <motion.div
+                initial={{ y: 24, opacity: 0, scale: 0.97 }}
+                animate={{ y: 0, opacity: 1, scale: 1 }}
+                exit={{ y: 20, opacity: 0, scale: 0.97 }}
+                transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-sm rounded-3xl bg-[#0C0C0E] border border-white/10 p-5 shadow-[0_20px_48px_rgba(0,0,0,0.85)] space-y-4"
+              >
+                <div className="space-y-1.5">
+                  <h3 className="text-base font-semibold text-[#F4F4F5] tracking-tight">
+                    Aktifkan Dynamic Island
+                  </h3>
+                  <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                    Izinkan Soundway tampil di atas aplikasi lain agar Dynamic Island dan lirik langsung tetap muncul di sekitar kamera depan saat kamu membuka aplikasi lain.
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      overlayPromptShownRef.current = true;
+                      try {
+                        localStorage.setItem('soundway_overlay_prompt_dismissed_v1', '1');
+                      } catch {
+                        // ignore
+                      }
+                      setOverlayPromptOpen(false);
+                    }}
+                    className="min-h-[42px] px-4 rounded-xl bg-white/[0.06] text-xs font-semibold text-[#D4D4D8] hover:bg-white/[0.1] active:scale-[0.98] transition-all"
+                  >
+                    Nanti
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      overlayPromptShownRef.current = true;
+                      setOverlayPromptOpen(false);
+                      void requestOverlayPermission();
+                    }}
+                    className="min-h-[42px] px-4 rounded-xl bg-[#F4F4F5] text-xs font-semibold text-[#0A0A0C] hover:bg-white active:scale-[0.98] transition-all"
+                  >
+                    Aktifkan Dynamic Island
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
           )}
         </AnimatePresence>
 

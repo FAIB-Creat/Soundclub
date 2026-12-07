@@ -3,15 +3,42 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 export interface ResolvedAudioStream {
   url: string;
   backupUrls: string[];
-  source: 'youtube_innertube' | 'deezer' | 'itunes' | 'jiosaavn' | 'audius' | 'piped';
+  source:
+    | 'youtube_innertube'
+    | 'soundcloud'
+    | 'jiosaavn'
+    | 'audius'
+    | 'deezer'
+    | 'itunes'
+    | 'piped';
   durationSec?: number;
   headers?: Record<string, string>;
 }
 
-const AUDIO_PATH_TIMEOUT_MS = 3200;
-const RANGE_VERIFY_TIMEOUT_MS = 2400;
+const TIER1_TIMEOUT_MS = 5000;
+const PATH_STEP_TIMEOUT_MS = 2800;
+const RANGE_VERIFY_TIMEOUT_MS = 2000;
 const MIN_FULL_TRACK_DURATION_MS = 60_000;
 const MIN_FULL_TRACK_DURATION_SEC = 60;
+
+const SC_CLIENT_ID_STORAGE_KEY = 'soundway_sc_client_id_v1';
+const SC_CLIENT_ID_TTL_MS = 12 * 60 * 60 * 1000;
+
+const INNERTUBE_ANDROID_VR_CONTEXT = {
+  client: {
+    clientName: 'ANDROID_VR',
+    clientVersion: '1.56.21',
+    deviceMake: 'Oculus',
+    deviceModel: 'Quest 3',
+    osName: 'Android',
+    osVersion: '12L',
+    hl: 'id',
+    gl: 'ID',
+  },
+};
+
+const ANDROID_VR_USER_AGENT =
+  'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 
 const INNERTUBE_IOS_CONTEXT = {
   client: {
@@ -24,25 +51,13 @@ const INNERTUBE_IOS_CONTEXT = {
   },
 };
 
-const INNERTUBE_TV_EMBED_CONTEXT = {
-  client: {
-    clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
-    clientVersion: '2.0',
-    hl: 'id',
-    gl: 'ID',
-  },
-  thirdParty: {
-    embedUrl: 'https://www.youtube.com/',
-  },
-};
-
 const IOS_USER_AGENT =
   'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)';
 
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs = AUDIO_PATH_TIMEOUT_MS): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs = TIER1_TIMEOUT_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -67,7 +82,50 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs = AUDIO_PATH_TIMEOUT_MS):
   });
 }
 
-async function httpGetJson<T>(url: string, timeoutMs = AUDIO_PATH_TIMEOUT_MS): Promise<T | null> {
+async function httpGetText(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = PATH_STEP_TIMEOUT_MS
+): Promise<string | null> {
+  try {
+    if (Capacitor.isNativePlatform()) {
+      const res = await withTimeout(
+        CapacitorHttp.get({
+          url,
+          headers: {
+            'User-Agent': WEB_USER_AGENT,
+            ...headers,
+          },
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
+        }),
+        timeoutMs
+      );
+      if (res.status >= 200 && res.status < 300 && res.data !== undefined && res.data !== null) {
+        return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      }
+      return null;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) return null;
+      return await res.text();
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function httpGetJsonWithStatus<T>(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = PATH_STEP_TIMEOUT_MS
+): Promise<{ status: number; data: T | null }> {
   try {
     if (Capacitor.isNativePlatform()) {
       const res = await withTimeout(
@@ -76,6 +134,7 @@ async function httpGetJson<T>(url: string, timeoutMs = AUDIO_PATH_TIMEOUT_MS): P
           headers: {
             'User-Agent': WEB_USER_AGENT,
             Accept: 'application/json',
+            ...headers,
           },
           connectTimeout: timeoutMs,
           readTimeout: timeoutMs,
@@ -83,9 +142,10 @@ async function httpGetJson<T>(url: string, timeoutMs = AUDIO_PATH_TIMEOUT_MS): P
         timeoutMs
       );
       if (res.status >= 200 && res.status < 300 && res.data) {
-        return (typeof res.data === 'string' ? JSON.parse(res.data) : res.data) as T;
+        const parsed = (typeof res.data === 'string' ? JSON.parse(res.data) : res.data) as T;
+        return { status: res.status, data: parsed };
       }
-      return null;
+      return { status: res.status, data: null };
     }
 
     const ctrl = new AbortController();
@@ -95,21 +155,30 @@ async function httpGetJson<T>(url: string, timeoutMs = AUDIO_PATH_TIMEOUT_MS): P
         signal: ctrl.signal,
         headers: { Accept: 'application/json' },
       });
-      if (!res.ok) return null;
-      return (await res.json()) as T;
+      if (!res.ok) return { status: res.status, data: null };
+      return { status: res.status, data: (await res.json()) as T };
     } finally {
       clearTimeout(timer);
     }
   } catch {
-    return null;
+    return { status: 0, data: null };
   }
+}
+
+async function httpGetJson<T>(
+  url: string,
+  timeoutMs = PATH_STEP_TIMEOUT_MS,
+  headers: Record<string, string> = {}
+): Promise<T | null> {
+  const res = await httpGetJsonWithStatus<T>(url, headers, timeoutMs);
+  return res.data;
 }
 
 async function httpPostJson<T>(
   url: string,
   body: Record<string, unknown>,
   headers: Record<string, string>,
-  timeoutMs = AUDIO_PATH_TIMEOUT_MS
+  timeoutMs = PATH_STEP_TIMEOUT_MS
 ): Promise<T | null> {
   try {
     if (Capacitor.isNativePlatform()) {
@@ -157,7 +226,8 @@ async function httpPostJson<T>(
 
 async function verifyStreamReachable(
   url: string,
-  userAgent: string = WEB_USER_AGENT
+  userAgent: string = WEB_USER_AGENT,
+  referer?: string
 ): Promise<boolean> {
   if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) {
     return false;
@@ -166,14 +236,17 @@ async function verifyStreamReachable(
     return true;
   }
   try {
+    const reqHeaders: Record<string, string> = {
+      Range: 'bytes=0-1024',
+      'User-Agent': userAgent,
+    };
+    if (referer) {
+      reqHeaders.Referer = referer;
+    }
     const res = await withTimeout(
       CapacitorHttp.get({
         url,
-        headers: {
-          Range: 'bytes=0-1024',
-          'User-Agent': userAgent,
-          Referer: 'https://www.youtube.com/',
-        },
+        headers: reqHeaders,
         connectTimeout: RANGE_VERIFY_TIMEOUT_MS,
         readTimeout: RANGE_VERIFY_TIMEOUT_MS,
       }),
@@ -242,10 +315,7 @@ function extractDirectAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null):
   durationSec?: number;
 } | null {
   if (!data?.streamingData) return null;
-  if (
-    data.playabilityStatus?.status &&
-    data.playabilityStatus.status !== 'OK'
-  ) {
+  if (data.playabilityStatus?.status && data.playabilityStatus.status !== 'OK') {
     return null;
   }
 
@@ -313,28 +383,27 @@ interface InnerTubeClientSpec {
   streamUserAgent: string;
 }
 
-const FULL_TRACK_INNERTUBE_CLIENTS: InnerTubeClientSpec[] = [
-  {
-    name: 'IOS',
-    context: INNERTUBE_IOS_CONTEXT,
-    headers: {
-      'User-Agent': IOS_USER_AGENT,
-      'X-YouTube-Client-Name': '5',
-      'X-YouTube-Client-Version': '19.29.1',
-    },
-    streamUserAgent: IOS_USER_AGENT,
+const ANDROID_VR_CLIENT_SPEC: InnerTubeClientSpec = {
+  name: 'ANDROID_VR',
+  context: INNERTUBE_ANDROID_VR_CONTEXT,
+  headers: {
+    'User-Agent': ANDROID_VR_USER_AGENT,
+    'X-YouTube-Client-Name': '28',
+    'X-YouTube-Client-Version': '1.56.21',
   },
-  {
-    name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
-    context: INNERTUBE_TV_EMBED_CONTEXT,
-    headers: {
-      'User-Agent': WEB_USER_AGENT,
-      'X-YouTube-Client-Name': '85',
-      'X-YouTube-Client-Version': '2.0',
-    },
-    streamUserAgent: WEB_USER_AGENT,
+  streamUserAgent: ANDROID_VR_USER_AGENT,
+};
+
+const IOS_CLIENT_SPEC: InnerTubeClientSpec = {
+  name: 'IOS',
+  context: INNERTUBE_IOS_CONTEXT,
+  headers: {
+    'User-Agent': IOS_USER_AGENT,
+    'X-YouTube-Client-Name': '5',
+    'X-YouTube-Client-Version': '19.29.1',
   },
-];
+  streamUserAgent: IOS_USER_AGENT,
+};
 
 async function queryInnerTubePlayerWithClient(
   videoId: string,
@@ -349,7 +418,7 @@ async function queryInnerTubePlayerWithClient(
       racyCheckOk: true,
     },
     spec.headers,
-    AUDIO_PATH_TIMEOUT_MS
+    PATH_STEP_TIMEOUT_MS
   );
   const extracted = extractDirectAudioUrlsFromPlayer(playerData);
   if (!extracted || extracted.urls.length === 0) {
@@ -357,8 +426,12 @@ async function queryInnerTubePlayerWithClient(
   }
 
   const verifiedUrls: string[] = [];
-  for (const candidateUrl of extracted.urls.slice(0, 3)) {
-    const ok = await verifyStreamReachable(candidateUrl, spec.streamUserAgent);
+  for (const candidateUrl of extracted.urls.slice(0, 2)) {
+    const ok = await verifyStreamReachable(
+      candidateUrl,
+      spec.streamUserAgent,
+      'https://www.youtube.com/'
+    );
     if (ok) {
       verifiedUrls.push(candidateUrl);
       if (verifiedUrls.length >= 2) break;
@@ -385,68 +458,229 @@ async function queryInnerTubePlayerWithClient(
 }
 
 /**
- * Jalur Utama Full-Track (3-5 menit):
- * Query YouTube InnerTube /youtubei/v1/player secara paralel dengan klien bebas poToken:
- *  1) IOS (19.29.1, Apple iPhone16,2)
- *  2) TVHTML5_SIMPLY_EMBEDDED_PLAYER (2.0)
- * Memvalidasi approxDurationMs > 60000 dan probe Range: bytes=0-1024 (200/206).
+ * Tier 1 Path 1: YouTube InnerTube ANDROID_VR Client (bypasses poToken & cipher)
+ * Searches videoId via ANDROID_VR and extracts >60s direct audio/mp4 (140) or audio/webm (251).
  */
-async function resolveFromYouTubeInnerTubeFullTrack(
+async function resolveFromYouTubeAndroidVr(
   query: string,
   preferredVideoId?: string
 ): Promise<ResolvedAudioStream> {
-  const fetchAnyClientForVideoId = async (videoId: string): Promise<ResolvedAudioStream> => {
-    return await Promise.any(
-      FULL_TRACK_INNERTUBE_CLIENTS.map((spec) => queryInnerTubePlayerWithClient(videoId, spec))
-    );
+  const resolveVideoIdWithFallbackClient = async (videoId: string): Promise<ResolvedAudioStream> => {
+    try {
+      return await queryInnerTubePlayerWithClient(videoId, ANDROID_VR_CLIENT_SPEC);
+    } catch {
+      return await queryInnerTubePlayerWithClient(videoId, IOS_CLIENT_SPEC);
+    }
   };
 
-  return await withTimeout(
-    (async () => {
-      if (preferredVideoId && preferredVideoId.trim().length >= 6) {
-        try {
-          return await fetchAnyClientForVideoId(preferredVideoId.trim());
-        } catch {
-          // continue to InnerTube search query
-        }
-      }
+  if (preferredVideoId && preferredVideoId.trim().length >= 6) {
+    try {
+      return await resolveVideoIdWithFallbackClient(preferredVideoId.trim());
+    } catch {
+      // Fall through to InnerTube ANDROID_VR search
+    }
+  }
 
-      const searchQuery = /\bofficial audio\b/i.test(query)
-        ? query
-        : `${query} official audio`.trim();
+  const searchQuery = /\bofficial audio\b/i.test(query) ? query : `${query} official audio`.trim();
 
-      const searchData = await httpPostJson<Record<string, unknown>>(
-        'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
-        {
-          context: INNERTUBE_IOS_CONTEXT,
-          query: searchQuery,
-        },
-        {
-          'User-Agent': IOS_USER_AGENT,
-          'X-YouTube-Client-Name': '5',
-          'X-YouTube-Client-Version': '19.29.1',
-        },
-        2000
-      );
+  const searchData = await httpPostJson<Record<string, unknown>>(
+    'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+    {
+      context: INNERTUBE_ANDROID_VR_CONTEXT,
+      query: searchQuery,
+    },
+    ANDROID_VR_CLIENT_SPEC.headers,
+    2200
+  );
 
-      const videoIds = collectInnerTubeVideoIds(searchData, [], 3);
-      if (videoIds.length === 0) {
-        throw new Error('InnerTube search returned no videoId');
-      }
+  const videoIds = collectInnerTubeVideoIds(searchData, [], 3);
+  if (videoIds.length === 0) {
+    throw new Error('InnerTube ANDROID_VR search returned no videoId');
+  }
 
-      return await Promise.any(videoIds.slice(0, 2).map((vid) => fetchAnyClientForVideoId(vid)));
-    })(),
-    AUDIO_PATH_TIMEOUT_MS + 1200
+  return await Promise.any(
+    videoIds.slice(0, 2).map((vid) => resolveVideoIdWithFallbackClient(vid))
   );
 }
 
+function readCachedSoundCloudClientId(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(SC_CLIENT_ID_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { id?: string; expiresAt?: number };
+    if (
+      parsed &&
+      typeof parsed.id === 'string' &&
+      /^[a-zA-Z0-9]{24,48}$/.test(parsed.id) &&
+      typeof parsed.expiresAt === 'number' &&
+      parsed.expiresAt > Date.now()
+    ) {
+      return parsed.id;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeCachedSoundCloudClientId(clientId: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      SC_CLIENT_ID_STORAGE_KEY,
+      JSON.stringify({
+        id: clientId,
+        expiresAt: Date.now() + SC_CLIENT_ID_TTL_MS,
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearCachedSoundCloudClientId(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(SC_CLIENT_ID_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function fetchActiveSoundCloudClientId(): Promise<string> {
+  const cached = readCachedSoundCloudClientId();
+  if (cached) return cached;
+
+  const html = await httpGetText('https://soundcloud.com/', {}, 2200);
+  if (!html) {
+    throw new Error('Unable to reach soundcloud.com');
+  }
+
+  const scriptUrls: string[] = [];
+  const scriptRegex = /src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = scriptRegex.exec(html)) !== null) {
+    if (match[1] && !scriptUrls.includes(match[1])) {
+      scriptUrls.push(match[1]);
+    }
+  }
+
+  const candidateBundles = scriptUrls.slice(-4).reverse();
+  if (candidateBundles.length === 0) {
+    throw new Error('No SoundCloud JS asset bundles found');
+  }
+
+  const clientId = await Promise.any(
+    candidateBundles.map(async (jsUrl) => {
+      const jsBody = await httpGetText(jsUrl, {}, 2200);
+      if (!jsBody) throw new Error('Empty SoundCloud asset');
+      const idMatch =
+        jsBody.match(/client_id\s*:\s*"([a-zA-Z0-9]{32})"/) ||
+        jsBody.match(/client_id=([a-zA-Z0-9]{32})/);
+      if (!idMatch?.[1]) {
+        throw new Error('No client_id in bundle');
+      }
+      return idMatch[1];
+    })
+  );
+
+  writeCachedSoundCloudClientId(clientId);
+  return clientId;
+}
+
 /**
- * Jalur Pelengkap Full-Track: JioSaavn (saavn.dev & jiosaavn-api-privatecvc2).
+ * Tier 1 Path 2: SoundCloud Public v2 API (>60s progressive MP3 stream)
+ */
+async function resolveFromSoundCloudV2(query: string): Promise<ResolvedAudioStream> {
+  let clientId = await fetchActiveSoundCloudClientId();
+
+  const runSearch = async (cid: string) => {
+    const searchUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
+      query
+    )}&client_id=${encodeURIComponent(cid)}&limit=6`;
+    return await httpGetJsonWithStatus<{
+      collection?: Array<{
+        duration?: number;
+        media?: {
+          transcodings?: Array<{
+            url?: string;
+            format?: { protocol?: string; mime_type?: string };
+          }>;
+        };
+      }>;
+    }>(searchUrl, { Referer: 'https://soundcloud.com/' }, 2400);
+  };
+
+  let searchRes = await runSearch(clientId);
+  if (searchRes.status === 401 || searchRes.status === 403) {
+    clearCachedSoundCloudClientId();
+    clientId = await fetchActiveSoundCloudClientId();
+    searchRes = await runSearch(clientId);
+  }
+
+  const items = searchRes.data?.collection || [];
+  const fullTracks = items.filter(
+    (item) =>
+      typeof item.duration === 'number' &&
+      item.duration > MIN_FULL_TRACK_DURATION_MS &&
+      Array.isArray(item.media?.transcodings)
+  );
+
+  if (fullTracks.length === 0) {
+    throw new Error('No full-track SoundCloud v2 results');
+  }
+
+  for (const track of fullTracks.slice(0, 3)) {
+    const transcodings = track.media?.transcodings || [];
+    const progressive =
+      transcodings.find(
+        (t) =>
+          t.url &&
+          t.format?.protocol === 'progressive' &&
+          (!t.format?.mime_type || t.format.mime_type.includes('audio/mpeg'))
+      ) || transcodings.find((t) => t.url && t.format?.protocol === 'progressive');
+
+    if (!progressive?.url) continue;
+
+    const sep = progressive.url.includes('?') ? '&' : '?';
+    const resolveStreamEndpoint = `${progressive.url}${sep}client_id=${encodeURIComponent(clientId)}`;
+    const resolvedJson = await httpGetJson<{ url?: string }>(resolveStreamEndpoint, 2000, {
+      Referer: 'https://soundcloud.com/',
+    });
+    const streamUrl = resolvedJson?.url?.trim();
+    if (!streamUrl || (!streamUrl.startsWith('https://') && !streamUrl.startsWith('http://'))) {
+      continue;
+    }
+
+    const ok = await verifyStreamReachable(streamUrl, WEB_USER_AGENT, 'https://soundcloud.com/');
+    if (!ok) continue;
+
+    return {
+      url: streamUrl,
+      backupUrls: [],
+      source: 'soundcloud',
+      durationSec: Math.round((track.duration || 0) / 1000),
+      headers: {
+        'User-Agent': WEB_USER_AGENT,
+        Referer: 'https://soundcloud.com/',
+      },
+    };
+  }
+
+  throw new Error('No reachable SoundCloud progressive MP3 stream');
+}
+
+/**
+ * Tier 1 Path 3: JioSaavn API (>60s AAC/MP4 full-track stream)
  */
 async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> {
   const endpoints = [
     `https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
-    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`,
+    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(
+      query
+    )}&limit=5`,
   ];
 
   return await Promise.any(
@@ -458,7 +692,7 @@ async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> 
             downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
           }>;
         };
-      }>(endpoint, AUDIO_PATH_TIMEOUT_MS);
+      }>(endpoint, PATH_STEP_TIMEOUT_MS);
 
       const songs = data?.data?.results;
       if (!songs || songs.length === 0) throw new Error('No JioSaavn results');
@@ -468,7 +702,7 @@ async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> 
 
       for (const song of songs) {
         const d = Number(song.duration);
-        if (Number.isFinite(d) && d > 0 && d <= MIN_FULL_TRACK_DURATION_SEC) {
+        if (!Number.isFinite(d) || d <= MIN_FULL_TRACK_DURATION_SEC) {
           continue;
         }
         const urls = song.downloadUrl || [];
@@ -481,17 +715,17 @@ async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> 
           const streamUrl = (item?.url || item?.link || '').replace(/^http:\/\//i, 'https://');
           if (streamUrl && streamUrl.startsWith('https://') && !collectedUrls.includes(streamUrl)) {
             collectedUrls.push(streamUrl);
-            if (!durationSec && Number.isFinite(d) && d > MIN_FULL_TRACK_DURATION_SEC) {
-              durationSec = d;
+            if (!durationSec) {
+              durationSec = Math.round(d);
             }
           }
         }
         if (collectedUrls.length >= 2) break;
       }
 
-      if (collectedUrls.length === 0) throw new Error('No JioSaavn full-track downloadUrl');
+      if (collectedUrls.length === 0) throw new Error('No JioSaavn >60s downloadUrl');
       const reachable = await verifyStreamReachable(collectedUrls[0], WEB_USER_AGENT);
-      if (!reachable) throw new Error('JioSaavn stream failed Range probe');
+      if (!reachable) throw new Error('JioSaavn stream failed Range 0-1024 probe');
 
       return {
         url: collectedUrls[0],
@@ -505,36 +739,8 @@ async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> 
 }
 
 /**
- * Jalur Pelengkap Full-Track: Audius Public API.
- */
-async function resolveFromAudius(query: string): Promise<ResolvedAudioStream> {
-  const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`;
-  const data = await httpGetJson<{
-    data?: Array<{ id?: string; duration?: number }>;
-  }>(url, AUDIO_PATH_TIMEOUT_MS);
-
-  const matches = (data?.data || [])
-    .filter((item) => Boolean(item.id) && (Number(item.duration) || 0) > MIN_FULL_TRACK_DURATION_SEC)
-    .slice(0, 3);
-  if (matches.length === 0) throw new Error('No full-track Audius results');
-
-  const urls = matches.map(
-    (m) => `https://api.audius.co/v1/tracks/${m.id}/stream?app_name=Soundway`
-  );
-  const reachable = await verifyStreamReachable(urls[0], WEB_USER_AGENT);
-  if (!reachable) throw new Error('Audius stream failed Range probe');
-
-  return {
-    url: urls[0],
-    backupUrls: urls.slice(1),
-    source: 'audius',
-    durationSec: Number(matches[0].duration) || undefined,
-    headers: { 'User-Agent': WEB_USER_AGENT },
-  };
-}
-
-/**
- * Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): Deezer Preview.
+ * Tier 2 (Emergency Fallback ONLY if ALL Tier 1 full-track paths throw/fail):
+ * Deezer 30s MP3 preview.
  */
 async function resolveFromDeezer(query: string): Promise<ResolvedAudioStream> {
   const endpoint = `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=3`;
@@ -543,7 +749,7 @@ async function resolveFromDeezer(query: string): Promise<ResolvedAudioStream> {
       preview?: string;
       duration?: number;
     }>;
-  }>(endpoint, AUDIO_PATH_TIMEOUT_MS);
+  }>(endpoint, PATH_STEP_TIMEOUT_MS);
 
   const items = data?.data || [];
   const previews = items
@@ -565,7 +771,8 @@ async function resolveFromDeezer(query: string): Promise<ResolvedAudioStream> {
 }
 
 /**
- * Cadangan Terakhir (hanya jika seluruh sumber full-track gagal): iTunes Store ID Preview.
+ * Tier 2 (Emergency Fallback ONLY if ALL Tier 1 full-track paths throw/fail):
+ * iTunes Store Indonesia 30s M4A preview.
  */
 async function resolveFromItunesIndonesia(query: string): Promise<ResolvedAudioStream> {
   const endpoint = `https://itunes.apple.com/search?term=${encodeURIComponent(
@@ -573,7 +780,7 @@ async function resolveFromItunesIndonesia(query: string): Promise<ResolvedAudioS
   )}&country=ID&media=music&entity=song&limit=3`;
   const itunesData = await httpGetJson<{
     results?: Array<{ previewUrl?: string; trackTimeMillis?: number }>;
-  }>(endpoint, AUDIO_PATH_TIMEOUT_MS);
+  }>(endpoint, PATH_STEP_TIMEOUT_MS);
 
   const results = itunesData?.results || [];
   const itunesUrls = results
@@ -597,11 +804,14 @@ async function resolveFromItunesIndonesia(query: string): Promise<ResolvedAudioS
 }
 
 /**
- * Mesin Pencari & Stream Full-Track Prioritas Ketat:
- *  1. Pacu sumber full-track (YouTube InnerTube IOS + TVHTML5_SIMPLY_EMBEDDED_PLAYER, JioSaavn, Audius)
- *     dan verifikasi Range: bytes=0-1024 (200/206).
- *  2. HANYA gunakan pratinjau 30 detik Deezer/iTunes ID sebagai fallback terakhir apabila
- *     SELURUH sumber full-track gagal.
+ * Two-Tier Sequential Full-Track Resolver:
+ * - TIER 1 (5s timeout, parallel ONLY among >60s full-track sources):
+ *   1) YouTube InnerTube ANDROID_VR (bypasses poToken & cipher)
+ *   2) SoundCloud Public v2 API (dynamic client_id + progressive MP3)
+ *   3) JioSaavn API (320kbps/160kbps >60s)
+ *   Every Tier 1 candidate is verified via Range: bytes=0-1024 (200/206).
+ * - TIER 2 (ONLY runs if ALL Tier 1 sources fail/timeout):
+ *   iTunes ID / Deezer 30s preview emergency fallback.
  */
 export async function resolveAudioStreamMultiSource(
   query: string,
@@ -610,55 +820,35 @@ export async function resolveAudioStreamMultiSource(
   const trimmed = query.trim();
   if (!trimmed) return null;
 
-  const [ytSettled, jioSettled, audiusSettled] = await Promise.allSettled([
-    resolveFromYouTubeInnerTubeFullTrack(trimmed, preferredVideoId),
-    resolveFromJioSaavn(trimmed),
-    resolveFromAudius(trimmed),
-  ]);
-
-  const orderedFullTrack: ResolvedAudioStream[] = [];
-  if (ytSettled.status === 'fulfilled' && ytSettled.value?.url) {
-    orderedFullTrack.push(ytSettled.value);
-  }
-  if (jioSettled.status === 'fulfilled' && jioSettled.value?.url) {
-    orderedFullTrack.push(jioSettled.value);
-  }
-  if (audiusSettled.status === 'fulfilled' && audiusSettled.value?.url) {
-    orderedFullTrack.push(audiusSettled.value);
-  }
-
-  if (orderedFullTrack.length > 0) {
-    const primary = orderedFullTrack[0];
-    const mergedBackups: string[] = [...primary.backupUrls];
-    for (let i = 1; i < orderedFullTrack.length; i++) {
-      const alt = orderedFullTrack[i];
-      if (alt.url && alt.url !== primary.url && !mergedBackups.includes(alt.url)) {
-        mergedBackups.push(alt.url);
-      }
-      for (const u of alt.backupUrls) {
-        if (u && u !== primary.url && !mergedBackups.includes(u)) {
-          mergedBackups.push(u);
-        }
-      }
+  // TIER 1: Full-track sources ONLY (never race 30s previews here)
+  try {
+    const tier1Result = await withTimeout(
+      Promise.any([
+        resolveFromYouTubeAndroidVr(trimmed, preferredVideoId),
+        resolveFromSoundCloudV2(trimmed),
+        resolveFromJioSaavn(trimmed),
+      ]),
+      TIER1_TIMEOUT_MS
+    );
+    if (tier1Result?.url) {
+      return tier1Result;
     }
-    return {
-      ...primary,
-      backupUrls: mergedBackups,
-    };
+  } catch {
+    // All Tier 1 full-track paths failed or timed out -> proceed to Tier 2 emergency fallback
   }
 
-  // Absolute last resort ONLY when all full-track paths failed
-  const [deezerSettled, itunesSettled] = await Promise.allSettled([
-    resolveFromDeezer(trimmed),
+  // TIER 2: Emergency 30s preview fallback ONLY when Tier 1 returned null/threw
+  const [itunesSettled, deezerSettled] = await Promise.allSettled([
     resolveFromItunesIndonesia(trimmed),
+    resolveFromDeezer(trimmed),
   ]);
 
   const orderedPreviews: ResolvedAudioStream[] = [];
-  if (deezerSettled.status === 'fulfilled' && deezerSettled.value?.url) {
-    orderedPreviews.push(deezerSettled.value);
-  }
   if (itunesSettled.status === 'fulfilled' && itunesSettled.value?.url) {
     orderedPreviews.push(itunesSettled.value);
+  }
+  if (deezerSettled.status === 'fulfilled' && deezerSettled.value?.url) {
+    orderedPreviews.push(deezerSettled.value);
   }
 
   if (orderedPreviews.length === 0) return null;

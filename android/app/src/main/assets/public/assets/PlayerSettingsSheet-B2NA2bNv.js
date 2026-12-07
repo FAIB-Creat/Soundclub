@@ -1,6 +1,6 @@
 import { a as __toESM } from "./rolldown-runtime-IU03mCrw.js";
 import { c as require_react, n as useDragControls, o as AnimatePresence, s as require_jsx_runtime, t as motion } from "./vendor_motion-BEVQdJRt.js";
-import { a as formatDuration, c as SlidersHorizontal, f as Disc3, i as estimateTrackBpm, p as createLucideIcon, u as Moon } from "./index-CgcLr2N6.js";
+import { a as formatDuration, c as SlidersHorizontal, f as Disc3, i as estimateTrackBpm, p as createLucideIcon, u as Moon } from "./index-DAk7mXkO.js";
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -611,14 +611,14 @@ function PlayerSettingsSheet({ open, initialTab = "settings", onClose, track, du
 										children: "Dynamic Island di Luar Aplikasi"
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 										className: "text-[11px] text-[#A1A1AA] mt-0.5 leading-snug",
-										children: overlayPermissionGranted ? "Izin overlay aktif · Tampil di atas aplikasi lain" : "Aktifkan \"Tampilkan di atas aplikasi lain\""
+										children: overlayPermissionGranted ? "Izin overlay aktif · Tampil di atas aplikasi lain" : "Tampilkan lirik & kontrol musik saat membuka aplikasi lain"
 									})]
 								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 									type: "button",
 									onClick: onRequestOverlayPermission,
 									disabled: overlayPermissionGranted,
 									className: `min-h-[36px] px-3 rounded-xl text-xs font-semibold shrink-0 transition-all ${overlayPermissionGranted ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-[#F4F4F5] text-[#0A0A0C] hover:bg-white active:scale-95"}`,
-									children: overlayPermissionGranted ? "Aktif" : "Izinkan"
+									children: overlayPermissionGranted ? "Aktif" : "Aktifkan Dynamic Island"
 								})]
 							}),
 							capsuleDismissedTemp && onRestoreCapsule && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {

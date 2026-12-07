@@ -78,8 +78,9 @@ interface MusicPlaybackPluginInterface {
   setLyricLine(options: { lyric: string }): Promise<void>;
   getState(): Promise<NativeTakeoverSnapshot>;
   getIslandCapability(): Promise<NativeIslandCapability>;
+  checkOverlayPermission(): Promise<{ granted: boolean }>;
   canDrawOverlays(): Promise<{ granted: boolean }>;
-  requestOverlayPermission(): Promise<void>;
+  requestOverlayPermission(): Promise<{ granted?: boolean } | void>;
   setCapsuleMode(options: { mode: string }): Promise<void>;
   moveToBackground(): Promise<void>;
   addListener(
@@ -582,14 +583,19 @@ export async function getNativeIslandCapability(): Promise<NativeIslandCapabilit
 export async function canDrawOverlayPermission(): Promise<boolean> {
   if (!isNativeAndroidPlatform()) return false;
   try {
-    const res = await MusicPlayback.canDrawOverlays();
+    const res = await MusicPlayback.checkOverlayPermission();
     return Boolean(res?.granted);
   } catch {
     try {
-      const res = await SoundwayBackground.canDrawOverlays();
+      const res = await MusicPlayback.canDrawOverlays();
       return Boolean(res?.granted);
     } catch {
-      return false;
+      try {
+        const res = await SoundwayBackground.canDrawOverlays();
+        return Boolean(res?.granted);
+      } catch {
+        return false;
+      }
     }
   }
 }

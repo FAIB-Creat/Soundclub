@@ -541,7 +541,7 @@ export function PlayerSettingsSheet({
                           <p className="text-[11px] text-[#A1A1AA] mt-0.5 leading-snug">
                             {overlayPermissionGranted
                               ? 'Izin overlay aktif · Tampil di atas aplikasi lain'
-                              : 'Aktifkan "Tampilkan di atas aplikasi lain"'}
+                              : 'Tampilkan lirik & kontrol musik saat membuka aplikasi lain'}
                           </p>
                         </div>
                         <button
@@ -554,7 +554,7 @@ export function PlayerSettingsSheet({
                               : 'bg-[#F4F4F5] text-[#0A0A0C] hover:bg-white active:scale-95'
                           }`}
                         >
-                          {overlayPermissionGranted ? 'Aktif' : 'Izinkan'}
+                          {overlayPermissionGranted ? 'Aktif' : 'Aktifkan Dynamic Island'}
                         </button>
                       </div>
                     )}
