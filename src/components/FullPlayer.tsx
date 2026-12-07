@@ -811,6 +811,12 @@ export const FullPlayer = memo(function FullPlayer({
 
   // Interactive Lyrics + Bilingual ID state
   const [lyricsOpen, setLyricsOpen] = useState(false);
+
+  useEffect(() => {
+    const onCloseLyrics = () => setLyricsOpen(false);
+    window.addEventListener('soundway:close-lyrics', onCloseLyrics);
+    return () => window.removeEventListener('soundway:close-lyrics', onCloseLyrics);
+  }, []);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [lyricsData, setLyricsData] = useState<LyricsResult | null>(() =>
     getCachedLyrics(track.title, track.artist)

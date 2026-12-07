@@ -595,18 +595,9 @@ export function PlayerSettingsSheet({
                     <span className="text-xs text-[#71717A] font-mono tabular-nums whitespace-nowrap">
                       Soundway · v{APP_VERSION}
                     </span>
-                    {onCheckUpdates && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          onCheckUpdates();
-                        }}
-                        className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[#E4E4E7] hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
-                      >
-                        Cek Pembaruan
-                      </button>
-                    )}
+                    <span className="text-[11px] text-[#71717A]">
+                      Pembaruan otomatis aktif
+                    </span>
                   </footer>
                 </>
               ) : (

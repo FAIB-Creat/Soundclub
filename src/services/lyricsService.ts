@@ -365,6 +365,40 @@ function parseEnhancedWordsSegment(
   };
 }
 
+const LYRIC_CREDIT_OR_URL_RE =
+  /^(?:lyricist|composer|arranger|producer|mixed by|mastered by|作词|作曲|编曲|制作人|词：|曲：|https?:\/\/|www\.)/i;
+const LYRIC_URL_FRAGMENT_RE = /(?:https?:\/\/\S+|www\.\S+|\b\S+\.(?:com|net|org|io|me)\b)/gi;
+
+export function sanitizeLyricsLine(text: string): string {
+  if (!text) return '';
+  let cleaned = text
+    .replace(/\[(?:ar|ti|al|au|by|offset|length|re|ve):[^\]]*\]/gi, '')
+    .replace(LYRIC_URL_FRAGMENT_RE, '')
+    .replace(/[\u0000-\u001F\u007F\uFFFD]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || LYRIC_CREDIT_OR_URL_RE.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function sanitizeLyrics(lrc: string): string {
+  if (!lrc) return '';
+  return lrc
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => {
+      if (!line) return false;
+      if (/^\[(?:ar|ti|al|au|by|offset|length|re|ve):/i.test(line)) return false;
+      const body = line.replace(/\[[^\]]*\]/g, '').trim();
+      if (!body) return false;
+      if (LYRIC_CREDIT_OR_URL_RE.test(body)) return false;
+      return true;
+    })
+    .join('\n');
+}
+
 export function parseLrcLyrics(lrc: string): SyncedLyricLine[] {
   if (!lrc) return [];
   const lines = lrc.split(/\r?\n/);
@@ -398,14 +432,15 @@ export function parseLrcLyrics(lrc: string): SyncedLyricLine[] {
       // Line contains <mm:ss.xx> or inline [mm:ss.xx] per-word/syllable timestamps
       const lineTime = leadingTimes[0];
       const { cleanText, words } = parseEnhancedWordsSegment(rawBody, lineTime);
-      if (!cleanText) continue;
+      const sanitized = sanitizeLyricsLine(cleanText);
+      if (!sanitized) continue;
       parsed.push({
         time: lineTime,
-        text: cleanText,
+        text: sanitized,
         ...(words && words.length > 0 ? { words } : {}),
       });
     } else {
-      const cleanText = rawBody.replace(/\s+/g, ' ').trim();
+      const cleanText = sanitizeLyricsLine(rawBody);
       if (!cleanText) continue;
       for (const time of leadingTimes) {
         parsed.push({

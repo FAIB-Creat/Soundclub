@@ -749,12 +749,15 @@ class SoundclubAudioEngine {
       const rawDur =
         Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.state.duration;
       const dur = this.getEffectiveTrackDuration(rawDur);
-      if (cur > 0.5) {
+      const isActuallyPlaying = !el.paused && !this.state.isLoading && this.state.isPlaying;
+      if (isActuallyPlaying && cur > 0.5) {
         slot.resumeAtSec = cur;
         this.clearStallWatchdog();
       }
       const prevDur = this.state.duration;
-      this.state.currentTime = cur;
+      if (isActuallyPlaying) {
+        this.state.currentTime = cur;
+      }
       this.state.duration = dur;
       if (
         !el.paused &&

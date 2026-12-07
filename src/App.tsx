@@ -250,9 +250,26 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('beranda');
   const [selectedMood, setSelectedMood] = useState<MoodCategory>('Viral TikTok');
 
-  const [homeTracks, setHomeTracks] = useState<Track[]>(
-    () => STARTER_TRACKS_BY_MOOD['Viral TikTok'] || []
-  );
+  const [homeTracks, setHomeTracks] = useState<Track[]>(() => {
+    try {
+      const raw = localStorage.getItem('soundway_home_tracks_cache_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { timestamp?: number; tracks?: Track[] };
+        if (
+          parsed &&
+          typeof parsed.timestamp === 'number' &&
+          Date.now() - parsed.timestamp < 6 * 60 * 60 * 1000 &&
+          Array.isArray(parsed.tracks) &&
+          parsed.tracks.length >= 6
+        ) {
+          return parsed.tracks;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
+  });
   const [isHomeLoading, setIsHomeLoading] = useState(false);
 
   const [youtubeTrendingTracks, setYoutubeTrendingTracks] = useState<Track[]>(
@@ -296,6 +313,16 @@ export default function App() {
   const personalizedTracksRef = useRef<Track[]>(personalizedTracks);
   useEffect(() => {
     homeTracksRef.current = homeTracks;
+    if (homeTracks.length >= 6) {
+      try {
+        localStorage.setItem(
+          'soundway_home_tracks_cache_v1',
+          JSON.stringify({ timestamp: Date.now(), tracks: homeTracks })
+        );
+      } catch {
+        // ignore quota errors
+      }
+    }
   }, [homeTracks]);
   useEffect(() => {
     viralTracksRef.current = deduplicateTracks([
@@ -709,6 +736,52 @@ export default function App() {
     readStoredCapsuleCorner
   );
   const [capsuleDismissedTemp, setCapsuleDismissedTemp] = useState(false);
+
+  // Android Back Button & Gesture Navigation Stack
+  useEffect(() => {
+    const handleBack = (ev: Event) => {
+      if (ev.defaultPrevented) return;
+      if (effectsOpen) {
+        setEffectsOpen(false);
+        return;
+      }
+      if (playerSettingsOpen) {
+        setPlayerSettingsOpen(false);
+        return;
+      }
+      if (updateSheetOpen) {
+        setUpdateSheetOpen(false);
+        return;
+      }
+      if (fullPlayerOpen) {
+        const lyricsEl = document.querySelector('[data-lyrics-panel="open"]');
+        if (lyricsEl) {
+          window.dispatchEvent(new CustomEvent('soundway:close-lyrics'));
+          return;
+        }
+        setFullPlayerOpen(false);
+        return;
+      }
+      if (activeTab !== 'beranda') {
+        setActiveTab('beranda');
+        return;
+      }
+      try {
+        (window as unknown as { Capacitor?: { Plugins?: { SoundwayBackground?: { moveToBackground?: () => void } } } })
+          ?.Capacitor?.Plugins?.SoundwayBackground?.moveToBackground?.();
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('soundway:back', handleBack);
+    return () => window.removeEventListener('soundway:back', handleBack);
+  }, [
+    effectsOpen,
+    playerSettingsOpen,
+    updateSheetOpen,
+    fullPlayerOpen,
+    activeTab,
+  ]);
   const [activeTrackLyrics, setActiveTrackLyrics] = useState<SyncedLyricLine[]>([]);
   const [activeMatchedLyricDuration, setActiveMatchedLyricDuration] = useState<number | undefined>(
     undefined

@@ -68,7 +68,7 @@ const INVIDIOUS_INSTANCES = [
   'https://yewtu.be',
 ];
 
-const PARALLEL_RACE_TIMEOUT_MS = 2000;
+const PARALLEL_RACE_TIMEOUT_MS = 2500;
 
 export const CLIENT_STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 
@@ -3910,7 +3910,49 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
 
     const jioSaavnClientPromise = resolveJioSaavnStreamClient();
 
-    // Tier 1: parallel 2.0s tight match on Piped/Invidious search+stream raced directly against JioSaavn full-track .mp4
+    const resolveAudiusStreamClient = async (): Promise<{
+      urls: string[];
+      duration: number;
+    } | null> => {
+      try {
+        const cleanQuery = `${track.title} ${track.artist}`.trim();
+        const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(cleanQuery)}&app_name=Soundway`;
+        const res = await fetchJsonWithTimeout<{
+          data?: Array<{
+            id?: string;
+            title?: string;
+            duration?: number;
+            user?: { name?: string };
+          }>;
+        }>(url, PARALLEL_RACE_TIMEOUT_MS, signal);
+        if (!res.ok || !res.data?.data?.length) return null;
+        for (const item of res.data.data.slice(0, 5)) {
+          if (!item.id) continue;
+          const dur = Number(item.duration) || 0;
+          if (officialDuration > 20 && dur > 0 && !isStrictVerifiedStreamDuration(dur, officialDuration, HARD_MAX_DURATION_DIFF_SEC)) {
+            continue;
+          }
+          const normItemTitle = (item.title || '').toLowerCase();
+          const normTrackTitle = track.title.toLowerCase().split('(')[0].trim();
+          if (normItemTitle.includes(normTrackTitle) || normTrackTitle.includes(normItemTitle)) {
+            return {
+              urls: [`https://api.audius.co/v1/tracks/${item.id}/stream?app_name=Soundway`],
+              duration: dur || officialDuration || track.duration,
+            };
+          }
+        }
+        return null;
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        return null;
+      }
+    };
+
+    const audiusClientPromise = resolveAudiusStreamClient();
+
+    // Tier 1: parallel 2.5s tight match on Piped/Invidious search+stream raced directly against JioSaavn & Audius
     let tierIds: string[] = collectedVideoIds.length > 0 ? [...collectedVideoIds] : [];
     const tier1PipedTask = (async (): Promise<{ urls: string[]; duration: number }> => {
       if (tierIds.length === 0) {
@@ -3929,6 +3971,10 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         tier1PipedTask,
         jioSaavnClientPromise.then((res) => {
           if (!res || res.urls.length === 0) throw new Error('No JioSaavn stream');
+          return res;
+        }),
+        audiusClientPromise.then((res) => {
+          if (!res || res.urls.length === 0) throw new Error('No Audius stream');
           return res;
         }),
       ]);

@@ -133,6 +133,26 @@ public class SoundwayBackgroundPlugin extends Plugin {
         }
     }
 
+    @PluginMethod
+    public void getIslandCapability(PluginCall call) {
+        com.getcapacitor.JSObject ret = new com.getcapacitor.JSObject();
+        ret.put("hasNativeIsland", DeviceIslandDetector.hasNativeSystemIsland(getContext()));
+        ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void moveToBackground(PluginCall call) {
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(() -> {
+                try {
+                    getActivity().moveTaskToBack(true);
+                } catch (Exception ignored) {}
+            });
+        }
+        call.resolve();
+    }
+
     private static long getLongArg(PluginCall call, String key, long fallback) {
         Double val = call.getDouble(key);
         if (val == null || Double.isNaN(val) || Double.isInfinite(val)) {

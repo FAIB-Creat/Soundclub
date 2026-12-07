@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 
 export const SPLASH_SEEN_SESSION_KEY = 'soundway_splash_seen_v1';
-export const STUDIO_SPLASH_DURATION_MS = 1500;
+export const STUDIO_SPLASH_DURATION_MS = 550;
 
 const STUDIO_EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -37,15 +37,15 @@ export function StudioSplashScreen({ onComplete }: StudioSplashScreenProps) {
     markStudioSplashSeenThisSession();
 
     if (prefersReducedMotion) {
-      const exitTimer = window.setTimeout(() => setIsExiting(true), 420);
-      const doneTimer = window.setTimeout(() => onComplete(), 700);
+      const exitTimer = window.setTimeout(() => setIsExiting(true), 250);
+      const doneTimer = window.setTimeout(() => onComplete(), 400);
       return () => {
         window.clearTimeout(exitTimer);
         window.clearTimeout(doneTimer);
       };
     }
 
-    const exitTimer = window.setTimeout(() => setIsExiting(true), 1140);
+    const exitTimer = window.setTimeout(() => setIsExiting(true), 350);
     const doneTimer = window.setTimeout(() => onComplete(), STUDIO_SPLASH_DURATION_MS);
 
     return () => {
