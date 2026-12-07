@@ -2,6 +2,10 @@ import type { CapsuleCornerPosition, CapsuleDisplayMode } from '../types/music';
 
 export const CAPSULE_MODE_STORAGE_KEY = 'soundway_capsule_mode';
 export const CAPSULE_CORNER_STORAGE_KEY = 'soundway_capsule_corner';
+export const CAPSULE_OFFSET_Y_STORAGE_KEY = 'soundway_capsule_offset_y_dp';
+export const DEFAULT_CAPSULE_OFFSET_Y_DP = 13;
+export const MIN_CAPSULE_OFFSET_Y_DP = 6;
+export const MAX_CAPSULE_OFFSET_Y_DP = 26;
 export const CAPSULE_AUTO_SHRINK_MS = 4000;
 export const CAPSULE_EXPANDED_AUTO_COLLAPSE_MS = 5000;
 
@@ -282,3 +286,34 @@ export function persistCapsuleCorner(corner: CapsuleCornerPosition): void {
     // ignore storage errors
   }
 }
+
+export function clampCapsuleOffsetY(offsetDp: number): number {
+  if (!Number.isFinite(offsetDp)) return DEFAULT_CAPSULE_OFFSET_Y_DP;
+  return Math.max(MIN_CAPSULE_OFFSET_Y_DP, Math.min(MAX_CAPSULE_OFFSET_Y_DP, Math.round(offsetDp)));
+}
+
+export function readStoredCapsuleOffsetY(): number {
+  if (typeof window === 'undefined') return DEFAULT_CAPSULE_OFFSET_Y_DP;
+  try {
+    const raw = localStorage.getItem(CAPSULE_OFFSET_Y_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        return clampCapsuleOffsetY(parsed);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_CAPSULE_OFFSET_Y_DP;
+}
+
+export function persistCapsuleOffsetY(offsetDp: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(CAPSULE_OFFSET_Y_STORAGE_KEY, String(clampCapsuleOffsetY(offsetDp)));
+  } catch {
+    // ignore storage errors
+  }
+}
+

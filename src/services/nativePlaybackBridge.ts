@@ -28,6 +28,8 @@ export interface NativePlaybackSyncPayload {
   durationMs: number;
   playbackSpeed: number;
   lyricLine?: string;
+  nextLyricLine?: string;
+  deviceLabel?: string;
   nextTitle?: string;
   nextArtist?: string;
   nextArtworkUrl?: string;
@@ -76,7 +78,8 @@ interface MusicPlaybackPluginInterface {
   stop(): Promise<void>;
   setVolume(options: { volume: number }): Promise<void>;
   setPlaybackSpeed(options: { speed: number }): Promise<void>;
-  setLyricLine(options: { lyric: string }): Promise<void>;
+  setLyricLine(options: { lyric: string; nextLyric?: string }): Promise<void>;
+  setIslandOffsetY(options: { offsetDp: number }): Promise<void>;
   getState(): Promise<NativeTakeoverSnapshot>;
   getIslandCapability(): Promise<NativeIslandCapability>;
   checkOverlayPermission(): Promise<{ granted: boolean }>;
@@ -578,12 +581,20 @@ export function setNativePlaybackSpeed(speed: number): void {
   void MusicPlayback.setPlaybackSpeed({ speed: sessionPlaybackSpeed }).catch(() => {});
 }
 
-export function syncNativeLyricLine(lyric: string): void {
+export function syncNativeLyricLine(lyric: string, nextLyric = ''): void {
   if (!isNativeAndroidPlatform()) return;
   const clean = lyric.trim();
-  if (clean === lastLyricSent) return;
-  lastLyricSent = clean;
-  void MusicPlayback.setLyricLine({ lyric: clean }).catch(() => {});
+  const cleanNext = nextLyric.trim();
+  const sig = `${clean}\n${cleanNext}`;
+  if (sig === lastLyricSent) return;
+  lastLyricSent = sig;
+  void MusicPlayback.setLyricLine({ lyric: clean, nextLyric: cleanNext }).catch(() => {});
+}
+
+export function syncNativeIslandOffsetY(offsetDp: number): void {
+  if (!isNativeAndroidPlatform()) return;
+  const clamped = Math.max(6, Math.min(26, Math.round(Number.isFinite(offsetDp) ? offsetDp : 13)));
+  void MusicPlayback.setIslandOffsetY({ offsetDp: clamped }).catch(() => {});
 }
 
 export async function getNativeIslandCapability(): Promise<NativeIslandCapability | null> {
@@ -654,6 +665,8 @@ export function syncNativePlaybackState(
     durationSec: number;
     playbackSpeed?: number;
     lyricLine?: string;
+    nextLyricLine?: string;
+    deviceLabel?: string;
     nextTrack?: Track | null;
     nextStreamUrl?: string;
     force?: boolean;
@@ -682,7 +695,9 @@ export function syncNativePlaybackState(
       : 1;
   const coreSig = `${track.id}|${options.isPlaying ? 1 : 0}|${options.streamUrl}|${durMs}|${speed}|${
     options.lyricLine || ''
-  }|${options.nextTrack?.id || ''}|${options.nextStreamUrl || ''}`;
+  }|${options.nextLyricLine || ''}|${options.deviceLabel || ''}|${options.nextTrack?.id || ''}|${
+    options.nextStreamUrl || ''
+  }`;
 
   if (!options.force && coreSig === lastSyncSig && now - lastPosSyncAt < 900) {
     return;
@@ -702,6 +717,8 @@ export function syncNativePlaybackState(
     durationMs: durMs,
     playbackSpeed: speed,
     ...(options.lyricLine !== undefined ? { lyricLine: options.lyricLine } : {}),
+    ...(options.nextLyricLine !== undefined ? { nextLyricLine: options.nextLyricLine } : {}),
+    ...(options.deviceLabel !== undefined ? { deviceLabel: options.deviceLabel } : {}),
     nextTitle: options.nextTrack?.title || '',
     nextArtist: options.nextTrack?.artist || '',
     nextArtworkUrl: options.nextTrack?.artworkUrl || '',

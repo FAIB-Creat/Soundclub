@@ -64,6 +64,7 @@ import {
   requestOverlayPermission,
   stopNativePlaybackService,
   syncNativeCapsuleMode,
+  syncNativeIslandOffsetY,
   syncNativeLyricLine,
   syncNativePlaybackState,
   type NativeIslandCapability,
@@ -83,11 +84,14 @@ import type {
 import {
   CAPSULE_CORNER_STORAGE_KEY,
   CAPSULE_MODE_STORAGE_KEY,
+  CAPSULE_OFFSET_Y_STORAGE_KEY,
   detectSystemCapsuleCapability,
   persistCapsuleCorner,
   persistCapsuleMode,
+  persistCapsuleOffsetY,
   readStoredCapsuleCorner,
   readStoredCapsuleMode,
+  readStoredCapsuleOffsetY,
   resolveEffectiveCapsuleMode,
 } from './utils/capsuleDisplay';
 import {
@@ -403,6 +407,7 @@ export default function App() {
         'soundway_auto_skip',
         CAPSULE_MODE_STORAGE_KEY,
         CAPSULE_CORNER_STORAGE_KEY,
+        CAPSULE_OFFSET_Y_STORAGE_KEY,
         'soundway_overlay_prompt_dismissed_v1',
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
@@ -767,6 +772,7 @@ export default function App() {
   const [capsuleCorner, setCapsuleCorner] = useState<CapsuleCornerPosition>(
     readStoredCapsuleCorner
   );
+  const [islandOffsetDp, setIslandOffsetDp] = useState<number>(readStoredCapsuleOffsetY);
   const [capsuleDismissedTemp, setCapsuleDismissedTemp] = useState(false);
 
   const isNativeAndroid = useMemo(() => isNativeAndroidPlatform(), []);
@@ -841,7 +847,7 @@ export default function App() {
     activeTrackLyricsRef.current = activeTrackLyrics;
     activeMatchedLyricDurationRef.current = activeMatchedLyricDuration;
     if (activeTrackLyrics.length === 0) {
-      syncNativeLyricLine('');
+      syncNativeLyricLine('', '');
     }
   }, [activeTrackLyrics, activeMatchedLyricDuration]);
 
@@ -924,6 +930,11 @@ export default function App() {
     persistCapsuleCorner(capsuleCorner);
   }, [capsuleCorner]);
 
+  useEffect(() => {
+    persistCapsuleOffsetY(islandOffsetDp);
+    syncNativeIslandOffsetY(islandOffsetDp);
+  }, [islandOffsetDp]);
+
   const [sleepTimerState, setSleepTimerState] = useState<{
     preset: SleepTimerPreset;
     totalMs: number;
@@ -939,12 +950,20 @@ export default function App() {
   const engineEffectRef = useRef<SoundEffectMode>(engineState.effect);
   const engineIsLoadingRef = useRef(engineState.isLoading);
   const engineIsPlayingRef = useRef(engineState.isPlaying);
+  const engineDeviceLabelRef = useRef(engineState.deviceStatus.deviceLabel);
   useEffect(() => {
     engineDurationRef.current = engineState.duration;
     engineEffectRef.current = engineState.effect;
     engineIsLoadingRef.current = engineState.isLoading;
     engineIsPlayingRef.current = engineState.isPlaying;
-  }, [engineState.duration, engineState.effect, engineState.isLoading, engineState.isPlaying]);
+    engineDeviceLabelRef.current = engineState.deviceStatus.deviceLabel;
+  }, [
+    engineState.duration,
+    engineState.effect,
+    engineState.isLoading,
+    engineState.isPlaying,
+    engineState.deviceStatus.deviceLabel,
+  ]);
 
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [audioToast, setAudioToast] = useState<string | null>(null);
@@ -1236,6 +1255,7 @@ export default function App() {
 
       const lines = activeTrackLyricsRef.current;
       let activeLyricLine = '';
+      let nextLyricLine = '';
       if (lines.length > 0) {
         const durOffset = computeDurationDeltaOffset(
           effectiveDur > 20 ? effectiveDur : undefined,
@@ -1245,8 +1265,12 @@ export default function App() {
         const timeline = evaluateLyricsTimeline(lines, calibratedTime, effectiveDur);
         if (timeline.mode === 'line' && timeline.activeIndex >= 0) {
           activeLyricLine = lines[timeline.activeIndex]?.text?.trim() || '';
+          nextLyricLine = lines[timeline.activeIndex + 1]?.text?.trim() || '';
+        } else {
+          const upcomingIdx = Math.max(0, timeline.activeIndex + 1);
+          nextLyricLine = lines[upcomingIdx]?.text?.trim() || '';
         }
-        syncNativeLyricLine(activeLyricLine);
+        syncNativeLyricLine(activeLyricLine, nextLyricLine);
       }
 
       if (effectiveDur > 0) {
@@ -1270,6 +1294,8 @@ export default function App() {
             durationSec: effectiveDur,
             playbackSpeed: clock.playbackRate,
             lyricLine: activeLyricLine,
+            nextLyricLine,
+            deviceLabel: engineDeviceLabelRef.current,
             nextTrack,
             nextStreamUrl: nextCached?.streamUrl || '',
           });
@@ -2045,11 +2071,18 @@ export default function App() {
       positionSec: clock.time,
       durationSec: engineState.duration > 0 ? engineState.duration : currentTrack?.duration || 0,
       playbackSpeed: clock.playbackRate,
+      deviceLabel: engineState.deviceStatus.deviceLabel,
       nextTrack,
       nextStreamUrl: nextCached?.streamUrl || '',
       force: true,
     });
-  }, [currentTrack, engineState.isPlaying, engineState.duration, effectiveCapsule.showActiveLyricsInCapsule]);
+  }, [
+    currentTrack,
+    engineState.isPlaying,
+    engineState.duration,
+    engineState.deviceStatus.deviceLabel,
+    effectiveCapsule.showActiveLyricsInCapsule,
+  ]);
 
   useEffect(() => {
     const syncBackgroundMediaSession = () => {
@@ -2067,6 +2100,7 @@ export default function App() {
           positionSec: clock.time,
           durationSec: dur,
           playbackSpeed: clock.playbackRate,
+          deviceLabel: engineDeviceLabelRef.current,
           force: true,
         });
       }
@@ -2641,6 +2675,8 @@ export default function App() {
               isNativeAndroid={isNativeAndroid}
               overlayPermissionGranted={overlayPermissionGranted}
               onRequestOverlayPermission={() => void requestOverlayPermission()}
+              islandOffsetDp={islandOffsetDp}
+              onChangeIslandOffsetDp={setIslandOffsetDp}
               sleepTimer={
                 sleepTimerState
                   ? {

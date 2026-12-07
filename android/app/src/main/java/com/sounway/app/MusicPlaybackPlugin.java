@@ -106,6 +106,7 @@ public class MusicPlaybackPlugin extends Plugin {
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
+        intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
 
         startServiceSafely(context, intent);
         call.resolve();
@@ -188,11 +189,37 @@ public class MusicPlaybackPlugin extends Plugin {
         Context context = getContext();
         if (context != null) {
             String lyric = call.getString("lyric", "");
+            String nextLyric = call.getString("nextLyric", "");
             Intent intent = new Intent(context, MusicPlaybackService.class);
             intent.setAction(MusicPlaybackService.ACTION_SET_LYRIC);
             intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, lyric != null ? lyric : "");
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, nextLyric != null ? nextLyric : "");
             try {
                 context.startService(intent);
+            } catch (Exception ignored) {}
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setIslandOffsetY(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            Double rawObj = call.getDouble("offsetDp", 13.0);
+            int rawDp = rawObj != null ? (int) Math.round(rawObj) : 13;
+            int clampedDp = Math.max(6, Math.min(26, rawDp));
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            prefs.edit()
+                .putInt(SoundwayBootReceiver.KEY_ISLAND_OFFSET_DP, clampedDp)
+                .apply();
+            Intent intent = new Intent(ctx, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_OFFSET);
+            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_OFFSET_DP, clampedDp);
+            try {
+                ctx.startService(intent);
             } catch (Exception ignored) {}
         }
         call.resolve();

@@ -92,6 +92,8 @@ public class SoundwayBackgroundPlugin extends Plugin {
         Float speedObj = call.getFloat("playbackSpeed", 1.0f);
         intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
         intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, call.getString("lyricLine", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, call.getString("nextLyricLine", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));

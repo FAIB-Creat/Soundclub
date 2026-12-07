@@ -6,58 +6,53 @@ export interface ResolvedAudioStream {
   source:
     | 'youtube_innertube'
     | 'soundcloud'
-    | 'jiosaavn'
-    | 'audius'
+    | 'piped'
+    | 'invidious'
     | 'deezer'
-    | 'itunes'
-    | 'piped';
+    | 'itunes';
   durationSec?: number;
   headers?: Record<string, string>;
 }
 
-const TIER1_TIMEOUT_MS = 8500;
+const TIER1_TIMEOUT_MS = 6500;
 const YOUTUBE_SEARCH_TIMEOUT_MS = 2800;
-const YOUTUBE_PLAYER_TIMEOUT_MS = 6000;
-const PATH_STEP_TIMEOUT_MS = 3200;
+const YOUTUBE_EMBED_TIMEOUT_MS = 2200;
+const YOUTUBE_PLAYER_TIMEOUT_MS = 3500;
+const PATH_STEP_TIMEOUT_MS = 3000;
 const RANGE_VERIFY_TIMEOUT_MS = 2000;
-const MIN_FULL_TRACK_DURATION_MS = 60_000;
-const MIN_FULL_TRACK_DURATION_SEC = 60;
+const MIN_FULL_TRACK_DURATION_MS = 65_000;
+const MIN_FULL_TRACK_DURATION_SEC = 65;
 
 const SC_CLIENT_ID_STORAGE_KEY = 'soundway_sc_client_id_v1';
 const SC_CLIENT_ID_TTL_MS = 12 * 60 * 60 * 1000;
 
-const INNERTUBE_ANDROID_VR_CONTEXT = {
-  client: {
-    clientName: 'ANDROID_VR',
-    clientVersion: '1.56.21',
-    deviceMake: 'Oculus',
-    deviceModel: 'Quest 3',
-    osName: 'Android',
-    osVersion: '12L',
-    hl: 'id',
-    gl: 'ID',
-  },
+const INNERTUBE_ANDROID_VR_CLIENT = {
+  clientName: 'ANDROID_VR',
+  clientVersion: '1.56.21',
+  deviceMake: 'Oculus',
+  deviceModel: 'Quest 3',
+  osName: 'Android',
+  osVersion: '12L',
+  hl: 'id',
+  gl: 'ID',
 };
 
 const ANDROID_VR_USER_AGENT =
   'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) Cronet/122.0.6261.105';
 
-const INNERTUBE_IOS_CONTEXT = {
-  client: {
-    clientName: 'IOS',
-    clientVersion: '19.29.1',
-    deviceMake: 'Apple',
-    deviceModel: 'iPhone16,2',
-    hl: 'id',
-    gl: 'ID',
-  },
-};
-
-const IOS_USER_AGENT =
-  'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iPhone OS 17_5_1 like Mac OS X)';
+const TVHTML5_EMBED_USER_AGENT =
+  'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
 
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+const PIPED_INSTANCES = [
+  'https://pipedapi.kavin.rocks',
+  'https://api.piped.private.coffee',
+  'https://pipedapi.adminforge.de',
+];
+
+const INVIDIOUS_INSTANCE = 'https://inv.nadeko.net';
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs = TIER1_TIMEOUT_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -239,7 +234,7 @@ async function verifyStreamReachable(
   }
   try {
     const reqHeaders: Record<string, string> = {
-      Range: 'bytes=0-1024',
+      Range: 'bytes=0-2048',
       'User-Agent': userAgent,
     };
     if (referer) {
@@ -260,18 +255,63 @@ async function verifyStreamReachable(
   }
 }
 
-function extractVideoIdsFromYouTubeHtml(html: string, limit = 3): string[] {
+function parseClockLengthSeconds(raw?: string): number | null {
+  if (!raw) return null;
+  const parts = raw
+    .trim()
+    .split(':')
+    .map((p) => Number(p.replace(/\D+/g, '')));
+  if (parts.some((n) => !Number.isFinite(n))) return null;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return null;
+}
+
+function extractVideoIdsFromInnerTubeSearch(payload: unknown, limit = 4): string[] {
   const ids: string[] = [];
-  if (!html) return ids;
-  const regex = /"videoId":"([a-zA-Z0-9_-]{11})"/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(html)) !== null) {
-    const vid = match[1];
-    if (vid && !ids.includes(vid)) {
-      ids.push(vid);
-      if (ids.length >= limit) break;
+  const visited = new Set<unknown>();
+
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== 'object' || ids.length >= limit) return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(item);
+        if (ids.length >= limit) break;
+      }
+      return;
     }
-  }
+
+    const record = node as Record<string, unknown>;
+    const videoRenderer = record.videoRenderer as Record<string, unknown> | undefined;
+    if (videoRenderer && typeof videoRenderer.videoId === 'string') {
+      const vid = videoRenderer.videoId.trim();
+      const lengthObj = videoRenderer.lengthText as { simpleText?: string } | undefined;
+      const parsedLen = parseClockLengthSeconds(lengthObj?.simpleText);
+      const isShort = parsedLen !== null && parsedLen <= MIN_FULL_TRACK_DURATION_SEC;
+      if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !isShort && !ids.includes(vid)) {
+        ids.push(vid);
+      }
+    }
+
+    if (typeof record.videoId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(record.videoId)) {
+      const vid = record.videoId;
+      if (!ids.includes(vid) && !record.reelWatchEndpoint) {
+        ids.push(vid);
+      }
+    }
+
+    for (const val of Object.values(record)) {
+      if (val && typeof val === 'object') {
+        walk(val);
+        if (ids.length >= limit) break;
+      }
+    }
+  };
+
+  walk(payload);
   return ids;
 }
 
@@ -367,115 +407,187 @@ function extractDirectAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null):
   return { urls, durationSec };
 }
 
-interface InnerTubeClientSpec {
-  name: string;
-  context: Record<string, unknown>;
-  headers: Record<string, string>;
-  streamUserAgent: string;
+async function fetchYouTubeVisitorData(videoId: string): Promise<string | undefined> {
+  const embedHtml = await httpGetText(
+    `https://www.youtube.com/embed/${encodeURIComponent(videoId)}`,
+    {
+      'User-Agent': WEB_USER_AGENT,
+      Referer: 'https://www.youtube.com/',
+    },
+    YOUTUBE_EMBED_TIMEOUT_MS
+  );
+  if (!embedHtml) return undefined;
+  const match =
+    embedHtml.match(/"VISITOR_DATA":"([^"]+)"/) ||
+    embedHtml.match(/"visitorData":"([^"]+)"/);
+  return match?.[1]?.trim() || undefined;
 }
 
-const ANDROID_VR_CLIENT_SPEC: InnerTubeClientSpec = {
-  name: 'ANDROID_VR',
-  context: INNERTUBE_ANDROID_VR_CONTEXT,
-  headers: {
-    'User-Agent': ANDROID_VR_USER_AGENT,
-    'X-YouTube-Client-Name': '28',
-    'X-YouTube-Client-Version': '1.56.21',
-    'Content-Type': 'application/json',
-  },
-  streamUserAgent: ANDROID_VR_USER_AGENT,
-};
-
-const IOS_CLIENT_SPEC: InnerTubeClientSpec = {
-  name: 'IOS',
-  context: INNERTUBE_IOS_CONTEXT,
-  headers: {
-    'User-Agent': IOS_USER_AGENT,
-    'X-YouTube-Client-Name': '5',
-    'X-YouTube-Client-Version': '19.29.1',
-    'Content-Type': 'application/json',
-  },
-  streamUserAgent: IOS_USER_AGENT,
-};
-
-async function queryInnerTubePlayerWithClient(
+async function queryInnerTubePlayerClient(
   videoId: string,
-  spec: InnerTubeClientSpec
+  clientMode: 'ANDROID_VR' | 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+  visitorData?: string
 ): Promise<ResolvedAudioStream> {
+  const isAndroidVr = clientMode === 'ANDROID_VR';
+  const context = isAndroidVr
+    ? {
+        client: {
+          ...INNERTUBE_ANDROID_VR_CLIENT,
+          ...(visitorData ? { visitorData } : {}),
+        },
+      }
+    : {
+        client: {
+          clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+          clientVersion: '2.0',
+          hl: 'id',
+          gl: 'ID',
+          ...(visitorData ? { visitorData } : {}),
+        },
+        thirdParty: {
+          embedUrl: 'https://www.youtube.com/',
+        },
+      };
+
+  const headers: Record<string, string> = isAndroidVr
+    ? {
+        'User-Agent': ANDROID_VR_USER_AGENT,
+        'X-YouTube-Client-Name': '28',
+        'X-YouTube-Client-Version': '1.56.21',
+        'Content-Type': 'application/json',
+      }
+    : {
+        'User-Agent': TVHTML5_EMBED_USER_AGENT,
+        'X-YouTube-Client-Name': '85',
+        'X-YouTube-Client-Version': '2.0',
+        Origin: 'https://www.youtube.com',
+        Referer: 'https://www.youtube.com/',
+        'Content-Type': 'application/json',
+      };
+
+  const streamUserAgent = isAndroidVr ? ANDROID_VR_USER_AGENT : TVHTML5_EMBED_USER_AGENT;
+
   const playerData = await httpPostJson<InnerTubePlayerResponse>(
     'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
     {
-      context: spec.context,
+      context,
       videoId,
+      ...(isAndroidVr
+        ? {}
+        : {
+            playbackContext: {
+              contentPlaybackContext: {
+                signatureTimestamp: 20073,
+              },
+            },
+          }),
     },
-    spec.headers,
+    headers,
     YOUTUBE_PLAYER_TIMEOUT_MS
   );
+
   const extracted = extractDirectAudioUrlsFromPlayer(playerData);
   if (!extracted || extracted.urls.length === 0) {
-    throw new Error(`InnerTube ${spec.name} returned no >60s audio url`);
+    throw new Error(`InnerTube ${clientMode} returned no >65s audio url`);
+  }
+
+  let verifiedPrimary: string | null = null;
+  const remainingBackups: string[] = [];
+  for (const candidateUrl of extracted.urls.slice(0, 3)) {
+    if (!verifiedPrimary) {
+      const ok = await verifyStreamReachable(
+        candidateUrl,
+        streamUserAgent,
+        'https://www.youtube.com/'
+      );
+      if (ok) {
+        verifiedPrimary = candidateUrl;
+        continue;
+      }
+    }
+    remainingBackups.push(candidateUrl);
+  }
+
+  if (!verifiedPrimary) {
+    throw new Error(`InnerTube ${clientMode} stream failed Range 0-2048 verification`);
   }
 
   return {
-    url: extracted.urls[0],
-    backupUrls: extracted.urls.slice(1),
+    url: verifiedPrimary,
+    backupUrls: remainingBackups,
     source: 'youtube_innertube',
     durationSec: extracted.durationSec,
     headers: {
-      'User-Agent': spec.streamUserAgent,
+      'User-Agent': streamUserAgent,
       Referer: 'https://www.youtube.com/',
     },
   };
 }
 
-async function resolveVideoIdDualClients(videoId: string): Promise<ResolvedAudioStream> {
+async function resolveVideoIdWithVisitorData(videoId: string): Promise<ResolvedAudioStream> {
+  const visitorData = await fetchYouTubeVisitorData(videoId);
   return await withTimeout(
     Promise.any([
-      queryInnerTubePlayerWithClient(videoId, ANDROID_VR_CLIENT_SPEC),
-      queryInnerTubePlayerWithClient(videoId, IOS_CLIENT_SPEC),
+      queryInnerTubePlayerClient(videoId, 'ANDROID_VR', visitorData),
+      queryInnerTubePlayerClient(videoId, 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', visitorData),
     ]),
-    YOUTUBE_PLAYER_TIMEOUT_MS
+    YOUTUBE_PLAYER_TIMEOUT_MS + YOUTUBE_EMBED_TIMEOUT_MS
   );
 }
 
+async function searchYouTubeInnerTubeVideoIds(query: string): Promise<string[]> {
+  const searchQuery = /official audio/i.test(query) ? query : `${query} official audio`;
+  const searchPayload = await httpPostJson<Record<string, unknown>>(
+    'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+    {
+      context: {
+        client: {
+          ...INNERTUBE_ANDROID_VR_CLIENT,
+        },
+      },
+      query: searchQuery,
+    },
+    {
+      'User-Agent': ANDROID_VR_USER_AGENT,
+      'X-YouTube-Client-Name': '28',
+      'X-YouTube-Client-Version': '1.56.21',
+      'Content-Type': 'application/json',
+    },
+    YOUTUBE_SEARCH_TIMEOUT_MS
+  );
+
+  if (!searchPayload) return [];
+  return extractVideoIdsFromInnerTubeSearch(searchPayload, 3);
+}
+
 /**
- * Tier 1 Path 1:
- * Step A: Fetch YouTube search HTML via CapacitorHttp.get and extract first valid 11-char videoId.
- * Step B: Extract unencrypted >60s full-track audio in parallel via ANDROID_VR + IOS clients (6000ms timeout).
+ * Tier 1 Source 1:
+ * YouTube InnerTube JSON Search + /embed/{videoId} VISITOR_DATA + parallel
+ * ANDROID_VR & TVHTML5_SIMPLY_EMBEDDED_PLAYER full-track audio (>65s).
  */
-async function resolveFromYouTubeAndroidVr(
+async function resolveFromYouTubeInnerTube(
   query: string,
   preferredVideoId?: string
 ): Promise<ResolvedAudioStream> {
   if (preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())) {
     try {
-      return await resolveVideoIdDualClients(preferredVideoId.trim());
+      return await resolveVideoIdWithVisitorData(preferredVideoId.trim());
     } catch {
-      // Fall through to HTML videoId search lookup
+      // Fall through to InnerTube JSON search lookup
     }
   }
 
-  const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
-  const html = await httpGetText(
-    searchUrl,
-    {
-      'User-Agent': WEB_USER_AGENT,
-      'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8',
-    },
-    YOUTUBE_SEARCH_TIMEOUT_MS
-  );
-
-  const videoIds = html ? extractVideoIdsFromYouTubeHtml(html, 3) : [];
+  const videoIds = await searchYouTubeInnerTubeVideoIds(query);
   if (videoIds.length === 0) {
-    throw new Error('YouTube HTML search returned no 11-char videoId');
+    throw new Error('YouTube InnerTube JSON search returned no >65s videoId');
   }
 
   try {
-    return await resolveVideoIdDualClients(videoIds[0]);
+    return await resolveVideoIdWithVisitorData(videoIds[0]);
   } catch (err) {
     if (videoIds.length > 1) {
       return await Promise.any(
-        videoIds.slice(1).map((vid) => resolveVideoIdDualClients(vid))
+        videoIds.slice(1).map((vid) => resolveVideoIdWithVisitorData(vid))
       );
     }
     throw err;
@@ -570,7 +682,7 @@ async function fetchActiveSoundCloudClientId(): Promise<string> {
 }
 
 /**
- * Tier 1 Path 2: SoundCloud Public v2 API (>60s progressive MP3 stream)
+ * Tier 1 Source 2: SoundCloud Public v2 API (>65s progressive MP3 stream)
  */
 async function resolveFromSoundCloudV2(query: string): Promise<ResolvedAudioStream> {
   let clientId = await fetchActiveSoundCloudClientId();
@@ -578,7 +690,7 @@ async function resolveFromSoundCloudV2(query: string): Promise<ResolvedAudioStre
   const runSearch = async (cid: string) => {
     const searchUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
       query
-    )}&client_id=${encodeURIComponent(cid)}&limit=6`;
+    )}&client_id=${encodeURIComponent(cid)}&limit=5`;
     return await httpGetJsonWithStatus<{
       collection?: Array<{
         duration?: number;
@@ -608,7 +720,7 @@ async function resolveFromSoundCloudV2(query: string): Promise<ResolvedAudioStre
   );
 
   if (fullTracks.length === 0) {
-    throw new Error('No full-track SoundCloud v2 results');
+    throw new Error('No >65s SoundCloud v2 results');
   }
 
   for (const track of fullTracks.slice(0, 3)) {
@@ -651,70 +763,192 @@ async function resolveFromSoundCloudV2(query: string): Promise<ResolvedAudioStre
   throw new Error('No reachable SoundCloud progressive MP3 stream');
 }
 
+function extractVideoIdFromPipedUrl(rawUrl?: string): string | null {
+  if (!rawUrl) return null;
+  const match = rawUrl.match(/(?:v=|\/)([a-zA-Z0-9_-]{11})(?:[&?#]|$)/);
+  return match?.[1] || null;
+}
+
+async function resolveFromSinglePipedInstance(
+  baseUrl: string,
+  query: string,
+  preferredVideoId?: string
+): Promise<ResolvedAudioStream> {
+  let targetVideoId =
+    preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())
+      ? preferredVideoId.trim()
+      : null;
+
+  if (!targetVideoId) {
+    const searchData = await httpGetJson<{
+      items?: Array<{ url?: string; duration?: number; type?: string }>;
+    }>(
+      `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=music_songs`,
+      PATH_STEP_TIMEOUT_MS
+    );
+    const items = Array.isArray(searchData?.items) ? searchData.items : [];
+    const candidate = items.find(
+      (item) =>
+        typeof item.duration === 'number' &&
+        item.duration > MIN_FULL_TRACK_DURATION_SEC &&
+        Boolean(extractVideoIdFromPipedUrl(item.url))
+    );
+    targetVideoId = extractVideoIdFromPipedUrl(candidate?.url);
+  }
+
+  if (!targetVideoId) {
+    throw new Error(`No >65s Piped search hit on ${baseUrl}`);
+  }
+
+  const streamData = await httpGetJson<{
+    duration?: number;
+    audioStreams?: Array<{
+      url?: string;
+      mimeType?: string;
+      bitrate?: number;
+      codec?: string;
+    }>;
+  }>(`${baseUrl}/streams/${encodeURIComponent(targetVideoId)}`, PATH_STEP_TIMEOUT_MS);
+
+  const durationSec = Number(streamData?.duration || 0);
+  if (!Number.isFinite(durationSec) || durationSec <= MIN_FULL_TRACK_DURATION_SEC) {
+    throw new Error(`Piped stream duration <= 65s on ${baseUrl}`);
+  }
+
+  const audioStreams = Array.isArray(streamData?.audioStreams)
+    ? streamData.audioStreams
+        .filter((s) => s && typeof s.url === 'string' && s.url.startsWith('http'))
+        .sort((a, b) => {
+          const rank = (mime?: string) => {
+            const m = (mime || '').toLowerCase();
+            if (m.includes('mp4') || m.includes('m4a')) return 100;
+            if (m.includes('webm') || m.includes('opus')) return 70;
+            return 30;
+          };
+          const diff = rank(b.mimeType) - rank(a.mimeType);
+          return diff !== 0 ? diff : (b.bitrate || 0) - (a.bitrate || 0);
+        })
+    : [];
+
+  if (audioStreams.length === 0) {
+    throw new Error(`No Piped audioStreams on ${baseUrl}`);
+  }
+
+  const urls = audioStreams.map((s) => s.url as string);
+  const verified = await verifyStreamReachable(urls[0], WEB_USER_AGENT);
+  if (!verified) {
+    throw new Error(`Piped stream unreachable on ${baseUrl}`);
+  }
+
+  return {
+    url: urls[0],
+    backupUrls: urls.slice(1, 3),
+    source: 'piped',
+    durationSec: Math.round(durationSec),
+    headers: { 'User-Agent': WEB_USER_AGENT },
+  };
+}
+
+async function resolveFromInvidiousInstance(
+  baseUrl: string,
+  query: string,
+  preferredVideoId?: string
+): Promise<ResolvedAudioStream> {
+  let targetVideoId =
+    preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())
+      ? preferredVideoId.trim()
+      : null;
+
+  if (!targetVideoId) {
+    const results = await httpGetJson<
+      Array<{ videoId?: string; lengthSeconds?: number }>
+    >(
+      `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
+      PATH_STEP_TIMEOUT_MS
+    );
+    const list = Array.isArray(results) ? results : [];
+    const match = list.find(
+      (item) =>
+        item.videoId &&
+        /^[a-zA-Z0-9_-]{11}$/.test(item.videoId) &&
+        typeof item.lengthSeconds === 'number' &&
+        item.lengthSeconds > MIN_FULL_TRACK_DURATION_SEC
+    );
+    targetVideoId = match?.videoId || null;
+  }
+
+  if (!targetVideoId) {
+    throw new Error(`No >65s Invidious search hit on ${baseUrl}`);
+  }
+
+  const videoData = await httpGetJson<{
+    lengthSeconds?: number;
+    adaptiveFormats?: Array<{
+      url?: string;
+      type?: string;
+      bitrate?: string | number;
+    }>;
+  }>(`${baseUrl}/api/v1/videos/${encodeURIComponent(targetVideoId)}`, PATH_STEP_TIMEOUT_MS);
+
+  const durationSec = Number(videoData?.lengthSeconds || 0);
+  if (!Number.isFinite(durationSec) || durationSec <= MIN_FULL_TRACK_DURATION_SEC) {
+    throw new Error(`Invidious duration <= 65s on ${baseUrl}`);
+  }
+
+  const audioFormats = Array.isArray(videoData?.adaptiveFormats)
+    ? videoData.adaptiveFormats
+        .filter(
+          (f) =>
+            f &&
+            typeof f.url === 'string' &&
+            f.url.startsWith('http') &&
+            (f.type || '').toLowerCase().startsWith('audio/')
+        )
+        .sort((a, b) => {
+          const rank = (t?: string) => {
+            const lower = (t || '').toLowerCase();
+            if (lower.includes('mp4') || lower.includes('m4a')) return 100;
+            if (lower.includes('webm') || lower.includes('opus')) return 70;
+            return 30;
+          };
+          const diff = rank(b.type) - rank(a.type);
+          if (diff !== 0) return diff;
+          return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+        })
+    : [];
+
+  if (audioFormats.length === 0) {
+    throw new Error(`No Invidious audio formats on ${baseUrl}`);
+  }
+
+  const urls = audioFormats.map((f) => f.url as string);
+  const verified = await verifyStreamReachable(urls[0], WEB_USER_AGENT);
+  if (!verified) {
+    throw new Error(`Invidious stream unreachable on ${baseUrl}`);
+  }
+
+  return {
+    url: urls[0],
+    backupUrls: urls.slice(1, 3),
+    source: 'invidious',
+    durationSec: Math.round(durationSec),
+    headers: { 'User-Agent': WEB_USER_AGENT },
+  };
+}
+
 /**
- * Tier 1 Path 3: JioSaavn API (>60s AAC/MP4 full-track stream)
+ * Tier 1 Source 3: Public Piped / Invidious Full-Track Instances (>65s)
  */
-async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> {
-  const endpoints = [
-    `https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
-    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(
-      query
-    )}&limit=5`,
-  ];
-
-  return await Promise.any(
-    endpoints.map(async (endpoint) => {
-      const data = await httpGetJson<{
-        data?: {
-          results?: Array<{
-            duration?: number | string;
-            downloadUrl?: Array<{ quality?: string; url?: string; link?: string }>;
-          }>;
-        };
-      }>(endpoint, PATH_STEP_TIMEOUT_MS);
-
-      const songs = data?.data?.results;
-      if (!songs || songs.length === 0) throw new Error('No JioSaavn results');
-
-      const collectedUrls: string[] = [];
-      let durationSec: number | undefined;
-
-      for (const song of songs) {
-        const d = Number(song.duration);
-        if (!Number.isFinite(d) || d <= MIN_FULL_TRACK_DURATION_SEC) {
-          continue;
-        }
-        const urls = song.downloadUrl || [];
-        const ordered = [
-          urls.find((u) => u.quality === '320kbps'),
-          urls.find((u) => u.quality === '160kbps'),
-          urls[urls.length - 1],
-        ].filter(Boolean);
-        for (const item of ordered) {
-          const streamUrl = (item?.url || item?.link || '').replace(/^http:\/\//i, 'https://');
-          if (streamUrl && streamUrl.startsWith('https://') && !collectedUrls.includes(streamUrl)) {
-            collectedUrls.push(streamUrl);
-            if (!durationSec) {
-              durationSec = Math.round(d);
-            }
-          }
-        }
-        if (collectedUrls.length >= 2) break;
-      }
-
-      if (collectedUrls.length === 0) throw new Error('No JioSaavn >60s downloadUrl');
-      const reachable = await verifyStreamReachable(collectedUrls[0], WEB_USER_AGENT);
-      if (!reachable) throw new Error('JioSaavn stream failed Range 0-1024 probe');
-
-      return {
-        url: collectedUrls[0],
-        backupUrls: collectedUrls.slice(1),
-        source: 'jiosaavn' as const,
-        durationSec,
-        headers: { 'User-Agent': WEB_USER_AGENT },
-      };
-    })
-  );
+async function resolveFromPipedAndInvidious(
+  query: string,
+  preferredVideoId?: string
+): Promise<ResolvedAudioStream> {
+  return await Promise.any([
+    ...PIPED_INSTANCES.map((instance) =>
+      resolveFromSinglePipedInstance(instance, query, preferredVideoId)
+    ),
+    resolveFromInvidiousInstance(INVIDIOUS_INSTANCE, query, preferredVideoId),
+  ]);
 }
 
 /**
@@ -784,11 +1018,11 @@ async function resolveFromItunesIndonesia(query: string): Promise<ResolvedAudioS
 
 /**
  * Two-Tier Sequential Full-Track Resolver:
- * - TIER 1 (5s timeout, parallel ONLY among >60s full-track sources):
- *   1) YouTube InnerTube ANDROID_VR (bypasses poToken & cipher)
+ * - TIER 1 (6500ms timeout, parallel ONLY among >65s full-track sources):
+ *   1) YouTube InnerTube JSON Search + VISITOR_DATA Player (ANDROID_VR & TVHTML5_SIMPLY_EMBEDDED_PLAYER)
  *   2) SoundCloud Public v2 API (dynamic client_id + progressive MP3)
- *   3) JioSaavn API (320kbps/160kbps >60s)
- *   Every Tier 1 candidate is verified via Range: bytes=0-1024 (200/206).
+ *   3) Public Piped / Invidious Full-Track Instances (kavin.rocks, private.coffee, adminforge.de, inv.nadeko.net)
+ *   Every Tier 1 candidate is verified via Range: bytes=0-2048 (200/206).
  * - TIER 2 (ONLY runs if ALL Tier 1 sources fail/timeout):
  *   iTunes ID / Deezer 30s preview emergency fallback.
  */
@@ -799,24 +1033,27 @@ export async function resolveAudioStreamMultiSource(
   const trimmed = query.trim();
   if (!trimmed) return null;
 
-  // TIER 1: Full-track sources ONLY (never race 30s previews here)
+  // TIER 1: Full-track sources ONLY (never accept duration <= 65s)
   try {
     const tier1Result = await withTimeout(
       Promise.any([
-        resolveFromYouTubeAndroidVr(trimmed, preferredVideoId),
+        resolveFromYouTubeInnerTube(trimmed, preferredVideoId),
         resolveFromSoundCloudV2(trimmed),
-        resolveFromJioSaavn(trimmed),
+        resolveFromPipedAndInvidious(trimmed, preferredVideoId),
       ]),
       TIER1_TIMEOUT_MS
     );
-    if (tier1Result?.url) {
+    if (
+      tier1Result?.url &&
+      (!tier1Result.durationSec || tier1Result.durationSec > MIN_FULL_TRACK_DURATION_SEC)
+    ) {
       return tier1Result;
     }
   } catch {
     // All Tier 1 full-track paths failed or timed out -> proceed to Tier 2 emergency fallback
   }
 
-  // TIER 2: Emergency 30s preview fallback ONLY when Tier 1 returned null/threw
+  // TIER 2: Emergency 30s preview fallback ONLY when Tier 1 fails
   const [itunesSettled, deezerSettled] = await Promise.allSettled([
     resolveFromItunesIndonesia(trimmed),
     resolveFromDeezer(trimmed),
