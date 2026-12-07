@@ -89,14 +89,14 @@ async function resolveFromJioSaavn(query: string): Promise<ResolvedAudioStream> 
 }
 
 async function resolveFromAudius(query: string): Promise<ResolvedAudioStream> {
-  const url = `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`;
+  const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=Soundway`;
   const data = await httpGetJson<{
     data?: Array<{ id?: string; duration?: number }>;
   }>(url, 6000);
   const first = data?.data?.find((item) => Boolean(item.id));
   if (!first?.id) throw new Error('No Audius results');
   return {
-    url: `https://discoveryprovider.audius.co/v1/tracks/${first.id}/stream?app_name=Soundway`,
+    url: `https://api.audius.co/v1/tracks/${first.id}/stream?app_name=Soundway`,
     source: 'audius',
     durationSec: Number(first.duration) || undefined,
     headers: { 'User-Agent': DEFAULT_HEADERS['User-Agent'] },
@@ -140,7 +140,7 @@ async function resolveFromPiped(query: string): Promise<ResolvedAudioStream> {
 async function resolveFromItunesFallback(query: string): Promise<ResolvedAudioStream | null> {
   const itunesData = await httpGetJson<{
     results?: Array<{ previewUrl?: string; trackTimeMillis?: number }>;
-  }>(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&limit=5`, 5000);
+  }>(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=ID&entity=song&limit=5`, 5000);
   const itunesMatch = itunesData?.results?.find((r) => Boolean(r.previewUrl));
   if (itunesMatch?.previewUrl) {
     return {

@@ -1,4 +1,4 @@
-export const APP_VERSION = "4.6.4";
+export const APP_VERSION = "4.6.6";
 
 export interface ChangelogEntry {
   version: string;
