@@ -3,14 +3,11 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ChevronUp, Disc3, Headphones, Pause, Play, SkipForward } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
 import {
-  createInitialAutoSyncAnchorState,
   createInitialKaraokeTrackerState,
-  stepAutoVocalOnsetAlignment,
   stepKaraokeWordTracker,
 } from '../services/karaokeSync';
 import {
   buildLineWordTimings,
-  computeDurationDeltaOffset,
   evaluateLyricsTimeline,
   filterMandarinLyricLines,
   filterMandarinPlainLyrics,
@@ -106,7 +103,7 @@ export const DynamicIsland = memo(function DynamicIsland({
   glowColor = '#E4E4E7',
   activeLyricText = '',
   syncedLines = [],
-  matchedLyricDuration,
+  matchedLyricDuration: _matchedLyricDuration,
   trackDuration = 0,
   showActiveLyrics = false,
   onDismissTemporary,
@@ -130,9 +127,6 @@ export const DynamicIsland = memo(function DynamicIsland({
   const expandedCollapseTimerRef = useRef<number | null>(null);
   const activeWordSpansRef = useRef<Array<HTMLSpanElement | null>>([]);
   const karaokeTrackerRef = useRef(createInitialKaraokeTrackerState());
-  const autoSyncAnchorRef = useRef(createInitialAutoSyncAnchorState());
-  const vocalOnsetLockedRef = useRef(false);
-  const smoothedVocalRef = useRef(0);
   const activeLineIdxRef = useRef(-1);
   const isLineGapRef = useRef(false);
   const syncSweepRef = useRef<(() => void) | null>(null);
@@ -174,11 +168,7 @@ export const DynamicIsland = memo(function DynamicIsland({
 
     const updateCollapsedLyric = (timeSec: number, durSec: number) => {
       const totalDur = durSec > 20 ? durSec : trackDuration > 20 ? trackDuration : currentTrack.duration;
-      const offset = computeDurationDeltaOffset(
-        durSec > 20 ? durSec : undefined,
-        matchedLyricDuration
-      );
-      const calibrated = Math.max(0, timeSec - offset);
+      const calibrated = Math.max(0, timeSec);
       const timeline = evaluateLyricsTimeline(
         cleanSyncedLines,
         calibrated,
@@ -220,7 +210,6 @@ export const DynamicIsland = memo(function DynamicIsland({
     currentTrack,
     showActiveLyrics,
     cleanSyncedLines,
-    matchedLyricDuration,
     trackDuration,
   ]);
 
@@ -273,9 +262,6 @@ export const DynamicIsland = memo(function DynamicIsland({
   // Reset lyrics trackers when track changes
   useEffect(() => {
     karaokeTrackerRef.current = createInitialKaraokeTrackerState();
-    autoSyncAnchorRef.current = createInitialAutoSyncAnchorState();
-    vocalOnsetLockedRef.current = false;
-    smoothedVocalRef.current = 0;
     activeLineIdxRef.current = -1;
     isLineGapRef.current = false;
     setLiveCollapsedActiveWordIdx(-1);
@@ -386,84 +372,9 @@ export const DynamicIsland = memo(function DynamicIsland({
           : 0;
       const measuredEngineDur = audioDur || (trackDuration > 20 ? trackDuration : 0);
       const totalDur = measuredEngineDur || currentTrack.duration;
-      const durationOffset = computeDurationDeltaOffset(
-        measuredEngineDur,
-        matchedLyricDuration
-      );
+      const calibratedTime = liveTime;
 
-      const vocalMetrics = frozen
-        ? {
-            energy: 0,
-            peak: 0,
-            bassEnergy: 0,
-            vocalDelta: 0,
-            spectralFlux: 0,
-            ambientFloor: 0.06,
-            isVocalActive: false,
-            isVocalBurst: false,
-            sustainedIntensity: 0,
-            hasLiveAudioData: false,
-          }
-        : soundclubEngine.getVocalBandMetrics();
-
-      if (frozen) {
-        smoothedVocalRef.current = 0;
-      } else {
-        const targetVocal = Math.max(vocalMetrics.energy, vocalMetrics.peak * 0.65);
-        const coeff = targetVocal > smoothedVocalRef.current ? 0.44 : 0.18;
-        smoothedVocalRef.current += (targetVocal - smoothedVocalRef.current) * coeff;
-      }
-
-      const firstWordStartSec =
-        cleanSyncedLines[0]?.words?.[0]?.startTime ?? cleanSyncedLines[0].time;
-      if (autoSyncAnchorRef.current.trackKey !== currentTrack.id) {
-        autoSyncAnchorRef.current = createInitialAutoSyncAnchorState(
-          currentTrack.id,
-          firstWordStartSec
-        );
-      }
-
-      const anchorStatus = stepAutoVocalOnsetAlignment(autoSyncAnchorRef.current, {
-        audioTimeSec: liveTime,
-        firstWordStartSec,
-        vocal: vocalMetrics,
-        frozen,
-      });
-
-      const effectiveAutoOffset =
-        anchorStatus.locked && autoSyncAnchorRef.current.measuredVocalStartSec !== null
-          ? anchorStatus.autoSyncOffset
-          : durationOffset;
-      const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
-
-      if (calibratedTime < Math.max(0.35, cleanSyncedLines[0].time - 0.25)) {
-        vocalOnsetLockedRef.current = false;
-      } else if (
-        !vocalMetrics.hasLiveAudioData ||
-        (vocalMetrics.isVocalActive &&
-          calibratedTime >= Math.max(0, cleanSyncedLines[0].time - 0.8)) ||
-        calibratedTime >= cleanSyncedLines[0].time + 0.45
-      ) {
-        vocalOnsetLockedRef.current = true;
-      }
-
-      const sustainThreshold = Math.max(0.055, vocalMetrics.ambientFloor * 1.12);
-      const isVocalHoldingNote =
-        !frozen &&
-        vocalMetrics.hasLiveAudioData &&
-        (vocalMetrics.isVocalActive ||
-          vocalMetrics.energy > sustainThreshold ||
-          vocalMetrics.sustainedIntensity > 0.06);
-
-      const timeline = evaluateLyricsTimeline(cleanSyncedLines, calibratedTime, totalDur, {
-        hasLiveVocalData: vocalMetrics.hasLiveAudioData,
-        isVocalActive: vocalMetrics.isVocalActive,
-        isVocalSustaining: isVocalHoldingNote,
-        vocalEnergy: vocalMetrics.energy,
-        sustainThreshold,
-        vocalOnsetLocked: vocalOnsetLockedRef.current,
-        inInterlude: isLineGapRef.current,
-      });
+      const timeline = evaluateLyricsTimeline(cleanSyncedLines, calibratedTime, totalDur);
 
       if (timeline.activeIndex !== activeLineIdxRef.current) {
         activeLineIdxRef.current = timeline.activeIndex;
@@ -479,7 +390,7 @@ export const DynamicIsland = memo(function DynamicIsland({
 
       const meta =
         timeline.activeIndex >= 0 ? wordMetaPerLine[timeline.activeIndex] : undefined;
-      if (meta && meta.words.length > 0 && timeline.mode === 'line') {
+      if (meta && meta.hasEnhancedTimestamps && meta.words.length > 0 && timeline.mode === 'line') {
         const activeLine = cleanSyncedLines[timeline.activeIndex];
         const schedules = resolveLineWordSchedules(meta, activeLine.time, timeline.singDuration);
         const stepRes = stepKaraokeWordTracker(karaokeTrackerRef.current, {
@@ -490,39 +401,33 @@ export const DynamicIsland = memo(function DynamicIsland({
           dtSec: frameDtSec,
           nowMs: now,
           frozen,
-          vocal: vocalMetrics,
+          vocal: {
+            energy: 0,
+            peak: 0,
+            bassEnergy: 0,
+            vocalDelta: 0,
+            spectralFlux: 0,
+            ambientFloor: 0,
+            isVocalActive: false,
+            isVocalBurst: false,
+            sustainedIntensity: 0,
+            hasLiveAudioData: false,
+          },
           nextLineStartTime: timeline.nextLineStartTime,
         });
 
         const spans = activeWordSpansRef.current;
-        const env = frozen ? 0 : smoothedVocalRef.current;
         const wordCount = stepRes.wordProgresses.length;
         for (let wPos = 0; wPos < wordCount; wPos++) {
           const span = spans[wPos];
           if (!span) continue;
-          const isLastWordHold = wPos === wordCount - 1 && stepRes.isLastWordVocalHold;
-          const wordProg = isLastWordHold ? 1 : stepRes.wordProgresses[wPos];
+          const wordProg = stepRes.wordProgresses[wPos];
           const pct = (Math.max(0, Math.min(1, wordProg)) * 100).toFixed(2);
           span.style.setProperty('--p', `${pct}%`);
 
-          const isBeingSung = isLastWordHold || (wordProg > 0.01 && wordProg < 0.99);
+          const isBeingSung = wordProg > 0.01 && wordProg < 0.99;
           if (isBeingSung) {
-            const glowAlpha = Math.min(
-              0.96,
-              (isLastWordHold ? 0.52 : 0.36) + env * 0.58 + stepRes.sustainGlow * 0.24
-            ).toFixed(2);
-            const glowColorStr =
-              isLastWordHold || stepRes.isSustainingVocal
-                ? `rgba(255,240,198,${glowAlpha})`
-                : `rgba(255,255,255,${glowAlpha})`;
-            const glowRadius = Math.round(
-              (isLastWordHold ? 7 : 4) + env * 10 + stepRes.sustainGlow * 6
-            );
-            span.style.filter = `brightness(${(
-              (isLastWordHold ? 1.12 : 1.06) +
-              env * 0.22 +
-              stepRes.sustainGlow * 0.14
-            ).toFixed(2)}) drop-shadow(0 0 ${glowRadius}px ${glowColorStr})`;
+            span.style.filter = 'brightness(1.10) drop-shadow(0 0 6px rgba(255,255,255,0.45))';
           } else {
             span.style.filter = '';
           }
@@ -571,7 +476,6 @@ export const DynamicIsland = memo(function DynamicIsland({
     currentTrack,
     cleanSyncedLines,
     wordMetaPerLine,
-    matchedLyricDuration,
     trackDuration,
   ]);
 

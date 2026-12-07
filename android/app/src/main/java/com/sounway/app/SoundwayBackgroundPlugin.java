@@ -44,12 +44,12 @@ public class SoundwayBackgroundPlugin extends Plugin {
     @Override
     public void load() {
         super.load();
-        MusicPlaybackService.setActionListener(serviceActionListener);
+        MusicPlaybackService.addActionListener(serviceActionListener);
     }
 
     @Override
     protected void handleOnDestroy() {
-        MusicPlaybackService.setActionListener(null);
+        MusicPlaybackService.removeActionListener(serviceActionListener);
         super.handleOnDestroy();
     }
 
@@ -93,7 +93,10 @@ public class SoundwayBackgroundPlugin extends Plugin {
         intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
         intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, call.getString("lyricLine", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, call.getString("nextLyricLine", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_WORD, call.getString("lyricWord", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, call.getString("engineMode", "native"));
+        intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));

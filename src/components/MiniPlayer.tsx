@@ -9,7 +9,6 @@ import {
 import { Pause, Play, SkipBack, SkipForward } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
 import {
-  computeDurationDeltaOffset,
   evaluateLyricsTimeline,
   fetchTrackLyrics,
   getCachedLyrics,
@@ -206,11 +205,7 @@ export const MiniPlayer = memo(function MiniPlayer({
       const timeSec = progTime !== undefined ? progTime : clock.time;
       const effDur = progDur && progDur > 20 ? progDur : duration;
       const totalDur = effDur > 20 ? effDur : track.duration;
-      const durationOffset = computeDurationDeltaOffset(
-        effDur > 20 ? effDur : undefined,
-        lyricsData?.matchedDuration
-      );
-      const calibratedTime = Math.max(0, timeSec - durationOffset);
+      const calibratedTime = Math.max(0, timeSec);
       const timeline = evaluateLyricsTimeline(lines, calibratedTime, totalDur);
 
       if (timeline.mode === 'line' && timeline.activeIndex >= 0) {

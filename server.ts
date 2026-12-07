@@ -2722,7 +2722,7 @@ async function startServer() {
         const withinStrict =
           officialDuration <= 20 ||
           candDurSec <= 20 ||
-          isWithinStrictDurationTolerance(candDurSec, officialDuration, 1.5);
+          isWithinStrictDurationTolerance(candDurSec, officialDuration, 3);
         return { cand: c, candDurSec, matchScore, durDiff, withinStrict };
       })
       .filter((entry) => entry.withinStrict && entry.matchScore >= 0)
@@ -2815,7 +2815,7 @@ async function startServer() {
         const withinStrict =
           officialDuration <= 20 ||
           songDurSec <= 20 ||
-          isWithinStrictDurationTolerance(songDurSec, officialDuration, 1.5);
+          isWithinStrictDurationTolerance(songDurSec, officialDuration, 3);
         return { song: s, songArtist, songDurSec, matchScore, durDiff, withinStrict };
       })
       .filter((entry) => entry.matchScore > 0 && entry.withinStrict)
@@ -2979,7 +2979,7 @@ async function startServer() {
       officialDuration <= 20 ||
       !lrclibRecord?.duration ||
       lrclibRecord.duration <= 20 ||
-      isWithinStrictDurationTolerance(lrclibRecord.duration, officialDuration, 1.5);
+      isWithinStrictDurationTolerance(lrclibRecord.duration, officialDuration, 3);
 
     let chosenLines: SyncedLyricLine[] = [];
     let chosenPlain = '';

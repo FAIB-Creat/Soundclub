@@ -22,7 +22,6 @@ import {
 import { soundclubEngine } from '../audio/soundclubEngine';
 import {
   buildLineWordTimings,
-  computeDurationDeltaOffset,
   evaluateLyricsTimeline,
   fetchTrackLyrics,
   getCachedLyrics,
@@ -34,9 +33,7 @@ import {
   type LyricsTranslationResult,
 } from '../services/lyricsService';
 import {
-  createInitialAutoSyncAnchorState,
   createInitialKaraokeTrackerState,
-  stepAutoVocalOnsetAlignment,
   stepKaraokeWordTracker,
 } from '../services/karaokeSync';
 import type {
@@ -591,10 +588,7 @@ export const FullPlayer = memo(function FullPlayer({
   const userScrollingUntilRef = useRef(0);
   const relockTimerRef = useRef<number | null>(null);
   const needsInstantJumpRef = useRef(true);
-  const vocalOnsetLockedRef = useRef(false);
-  const smoothedVocalRef = useRef(0);
   const karaokeTrackerRef = useRef(createInitialKaraokeTrackerState());
-  const autoSyncAnchorRef = useRef(createInitialAutoSyncAnchorState());
   const prevPaintedLineRef = useRef<number>(-1);
 
   const [activeLyricIndex, setActiveLyricIndex] = useState<number>(-1);
@@ -621,10 +615,7 @@ export const FullPlayer = memo(function FullPlayer({
     lineWholeSpanRefs.current = [];
     userScrollingUntilRef.current = 0;
     needsInstantJumpRef.current = true;
-    vocalOnsetLockedRef.current = false;
-    smoothedVocalRef.current = 0;
     karaokeTrackerRef.current = createInitialKaraokeTrackerState();
-    autoSyncAnchorRef.current = createInitialAutoSyncAnchorState(track.id);
     prevPaintedLineRef.current = -1;
     activeLyricIndexRef.current = -1;
     isLyricGapRef.current = false;
@@ -656,7 +647,7 @@ export const FullPlayer = memo(function FullPlayer({
       (!expectedDur ||
         expectedDur <= 20 ||
         !cached.matchedDuration ||
-        Math.abs(cached.matchedDuration - expectedDur) <= 2)
+        Math.abs(cached.matchedDuration - expectedDur) <= 3)
     ) {
       setLyricsData(cached);
       setLyricsLoading(false);
@@ -813,80 +804,9 @@ export const FullPlayer = memo(function FullPlayer({
         audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 20 ? audioEl.duration : 0;
       const measuredEngineDur = audioDur || (duration > 20 ? duration : 0);
       const totalDur = measuredEngineDur || track.duration;
-      const durationOffset = computeDurationDeltaOffset(
-        measuredEngineDur,
-        lyricsData?.matchedDuration
-      );
+      const calibratedTime = liveTime;
 
-      const vocalMetrics = frozen
-        ? {
-            energy: 0,
-            peak: 0,
-            bassEnergy: 0,
-            vocalDelta: 0,
-            spectralFlux: 0,
-            ambientFloor: 0.06,
-            isVocalActive: false,
-            isVocalBurst: false,
-            sustainedIntensity: 0,
-            hasLiveAudioData: false,
-          }
-        : soundclubEngine.getVocalBandMetrics();
-
-      if (frozen) {
-        smoothedVocalRef.current = 0;
-      } else {
-        const targetVocal = Math.max(vocalMetrics.energy, vocalMetrics.peak * 0.65);
-        const coeff = targetVocal > smoothedVocalRef.current ? 0.44 : 0.18;
-        smoothedVocalRef.current += (targetVocal - smoothedVocalRef.current) * coeff;
-      }
-
-      const firstWordStartSec =
-        lyricsData?.wordTimeline?.[0]?.start ?? lines[0]?.words?.[0]?.startTime ?? lines[0].time;
-      if (autoSyncAnchorRef.current.trackKey !== track.id) {
-        autoSyncAnchorRef.current = createInitialAutoSyncAnchorState(track.id, firstWordStartSec);
-      }
-
-      const anchorStatus = stepAutoVocalOnsetAlignment(autoSyncAnchorRef.current, {
-        audioTimeSec: liveTime,
-        firstWordStartSec,
-        vocal: vocalMetrics,
-        frozen,
-      });
-
-      const effectiveAutoOffset =
-        anchorStatus.locked && autoSyncAnchorRef.current.measuredVocalStartSec !== null
-          ? anchorStatus.autoSyncOffset
-          : durationOffset;
-      const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
-
-      if (calibratedTime < Math.max(0.35, lines[0].time - 0.25)) {
-        vocalOnsetLockedRef.current = false;
-      } else if (
-        !vocalMetrics.hasLiveAudioData ||
-        (vocalMetrics.isVocalActive && calibratedTime >= Math.max(0, lines[0].time - 0.8)) ||
-        calibratedTime >= lines[0].time + 0.45
-      ) {
-        vocalOnsetLockedRef.current = true;
-      }
-
-      const sustainThreshold = Math.max(0.06, vocalMetrics.ambientFloor * 1.12);
-      const isVocalHoldingNote =
-        !frozen &&
-        vocalMetrics.hasLiveAudioData &&
-        (vocalMetrics.isVocalActive ||
-          vocalMetrics.energy > sustainThreshold ||
-          vocalMetrics.sustainedIntensity > 0.08);
-
-      const timeline = evaluateLyricsTimeline(lines, calibratedTime, totalDur, {
-        hasLiveVocalData: vocalMetrics.hasLiveAudioData,
-        isVocalActive: vocalMetrics.isVocalActive,
-        isVocalSustaining: isVocalHoldingNote,
-        vocalEnergy: vocalMetrics.energy,
-        sustainThreshold,
-        vocalOnsetLocked: vocalOnsetLockedRef.current,
-        inInterlude: isLyricGapRef.current,
-      });
+      const timeline = evaluateLyricsTimeline(lines, calibratedTime, totalDur);
 
       if (timeline.activeIndex !== activeLyricIndexRef.current) {
         activeLyricIndexRef.current = timeline.activeIndex;
@@ -907,7 +827,7 @@ export const FullPlayer = memo(function FullPlayer({
       }
 
       const meta = timeline.activeIndex >= 0 ? wordMetaPerLine[timeline.activeIndex] : undefined;
-      if (meta && meta.words.length > 0 && timeline.mode === 'line') {
+      if (meta && meta.hasEnhancedTimestamps && meta.words.length > 0 && timeline.mode === 'line') {
         prevPaintedLineRef.current = timeline.activeIndex;
         const activeLine = lines[timeline.activeIndex];
         const schedules = resolveLineWordSchedules(meta, activeLine.time, timeline.singDuration);
@@ -919,57 +839,48 @@ export const FullPlayer = memo(function FullPlayer({
           dtSec: frameDtSec,
           nowMs: now,
           frozen,
-          vocal: vocalMetrics,
+          vocal: {
+            energy: 0,
+            peak: 0,
+            bassEnergy: 0,
+            vocalDelta: 0,
+            spectralFlux: 0,
+            ambientFloor: 0,
+            isVocalActive: false,
+            isVocalBurst: false,
+            sustainedIntensity: 0,
+            hasLiveAudioData: false,
+          },
           nextLineStartTime: timeline.nextLineStartTime,
         });
 
         const activeSpans = lineWordSpanRefs.current[timeline.activeIndex];
         if (activeSpans) {
-          const env = frozen ? 0 : smoothedVocalRef.current;
           const wordCount = stepRes.wordProgresses.length;
           for (let wPos = 0; wPos < wordCount; wPos++) {
             const span = activeSpans[wPos];
             if (!span) continue;
-            const isLastWordHold = wPos === wordCount - 1 && stepRes.isLastWordVocalHold;
-            const wordProg = isLastWordHold ? 1 : stepRes.wordProgresses[wPos];
+            const wordProg = stepRes.wordProgresses[wPos];
             const pct = (Math.max(0, Math.min(1, wordProg)) * 100).toFixed(2);
             span.style.setProperty('--p', `${pct}%`);
 
-            const isBeingSung = isLastWordHold || (wordProg > 0.01 && wordProg < 0.99);
+            const isBeingSung = wordProg > 0.01 && wordProg < 0.99;
             if (isBeingSung) {
-              const glowAlpha = Math.min(
-                0.96,
-                (isLastWordHold ? 0.52 : 0.36) + env * 0.58 + stepRes.sustainGlow * 0.24
-              ).toFixed(2);
-              const glowColorStr =
-                isLastWordHold || stepRes.isSustainingVocal
-                  ? `rgba(255,240,198,${glowAlpha})`
-                  : `rgba(255,255,255,${glowAlpha})`;
-              const glowRadius = Math.round(
-                (isLastWordHold ? 8 : 5) + env * 12 + stepRes.sustainGlow * 7
-              );
-              span.style.filter = `brightness(${(
-                (isLastWordHold ? 1.12 : 1.06) +
-                env * 0.25 +
-                stepRes.sustainGlow * 0.16
-              ).toFixed(2)}) drop-shadow(0 0 ${glowRadius}px ${glowColorStr})`;
+              span.style.filter = 'brightness(1.12) drop-shadow(0 0 8px rgba(255,255,255,0.48))';
             } else {
               span.style.filter = '';
             }
           }
         }
       } else if (timeline.activeIndex >= 0 && timeline.mode === 'line') {
-        // Line-Only fallback: warm whole-line highlight pulsing gently with live 280-3500Hz vocal energy
+        // Line-Only fallback: highlight the active line cleanly without fake word-timing math
         prevPaintedLineRef.current = timeline.activeIndex;
         const wholeEl = lineWholeSpanRefs.current[timeline.activeIndex];
         if (wholeEl) {
-          const env = frozen ? 0.12 : smoothedVocalRef.current;
-          const glowAlpha = Math.min(0.65, 0.16 + env * 0.52).toFixed(2);
-          wholeEl.style.textShadow = `0 0 ${Math.round(8 + env * 18)}px rgba(255,255,255,${glowAlpha})`;
-          wholeEl.style.filter = `brightness(${(1 + env * 0.18).toFixed(2)})`;
+          wholeEl.style.textShadow = '0 0 12px rgba(255,255,255,0.28)';
+          wholeEl.style.filter = '';
         }
       } else if (timeline.mode !== 'line' && timeline.activeIndex >= 0) {
-        // Smooth vocal release: fade glow gently via CSS 300ms ease-out without snapping --p to 0%
         const spans = lineWordSpanRefs.current[timeline.activeIndex];
         if (spans) {
           for (let i = 0; i < spans.length; i++) {
@@ -1349,7 +1260,6 @@ export const FullPlayer = memo(function FullPlayer({
                             type="button"
                             onClick={() => {
                               userScrollingUntilRef.current = 0;
-                              vocalOnsetLockedRef.current = idx > 0;
                               onSeek(Math.max(0, line.time));
                             }}
                             style={{ transition: 'all 300ms ease-out' }}

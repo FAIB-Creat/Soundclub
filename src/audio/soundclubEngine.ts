@@ -19,6 +19,7 @@ import {
   setNativePlaybackSpeed,
   setNativeVolume,
   stopNativePlaybackImmediateForSwitch,
+  syncRemotePlayPauseToFallbackHtml5,
   unlockNativeFailoverHtmlAudio,
   type NativePlaybackStateEvent,
 } from '../services/nativePlaybackBridge';
@@ -535,6 +536,8 @@ class SoundclubAudioEngine {
   private officialDurationSec = 0;
   private lyricBounds: LyricBoundaryTimes = {};
   private introTrimApplied = false;
+  private introSeekResolvedForToken = false;
+  private hasStartedPlaybackForToken = false;
   private introMusicDetected = false;
   private userSeekedManually = false;
   private introSilenceMs = 0;
@@ -543,6 +546,7 @@ class SoundclubAudioEngine {
   private preEndFadeStarted = false;
   private hasObservedWebAudioSignal = false;
 
+  private activePlaySessionId = 0;
   private nativeAudioActive = false;
   private nativeActiveUrl = '';
   private nativeLastTickPerfMs = 0;
@@ -865,11 +869,14 @@ class SoundclubAudioEngine {
         try {
           el.currentTime = slot.resumeAtSec;
           this.state.currentTime = slot.resumeAtSec;
+          this.introSeekResolvedForToken = true;
+          this.introTrimApplied = true;
         } catch {
           // ignore seek error
         }
-      } else {
+      } else if (!this.hasStartedPlaybackForToken && !this.introSeekResolvedForToken) {
         this.tryApplyLrcIntroSkipForActiveTrack();
+        this.introSeekResolvedForToken = true;
       }
       slot.awaitingMetadataIntroCheck = false;
       this.emit();
@@ -945,11 +952,10 @@ class SoundclubAudioEngine {
       } else {
         this.enforceSlotVolumeLock(slot);
       }
+      this.hasStartedPlaybackForToken = true;
+      this.introSeekResolvedForToken = true;
       this.state.isPlaying = true;
       this.state.isLoading = false;
-      if (slot.resumeAtSec <= 1) {
-        this.tryApplyLrcIntroSkipForActiveTrack();
-      }
       this.startTrimAndOutroMonitor();
       this.emit();
     });
@@ -1782,6 +1788,29 @@ class SoundclubAudioEngine {
     );
   }
 
+  private resolveInitialSkipIntroSec(track: Track | null): number {
+    if (!this.state.autoSkipIntroOutro || this.userSeekedManually || !track) return 0;
+    const durCap = Math.max(45, track.officialDuration || track.duration || this.state.duration || 210);
+    const segments = track.skipSegments || [];
+    let targetSec = 0;
+    for (const seg of segments) {
+      if (
+        !seg ||
+        !Number.isFinite(seg.start) ||
+        !Number.isFinite(seg.end) ||
+        seg.end <= seg.start + 0.5
+      ) {
+        continue;
+      }
+      const key = `${seg.start.toFixed(2)}:${seg.end.toFixed(2)}`;
+      if (seg.start <= 1.5 && seg.end < durCap - 5) {
+        this.skippedSegmentKeys.add(key);
+        targetSec = Math.max(targetSec, seg.end);
+      }
+    }
+    return targetSec;
+  }
+
   private checkSponsorBlockSkip(curSec: number): boolean {
     if (!this.state.autoSkipIntroOutro) return false;
     const segments = this.currentTrackMeta?.skipSegments;
@@ -1797,7 +1826,8 @@ class SoundclubAudioEngine {
       }
       const key = `${seg.start.toFixed(2)}:${seg.end.toFixed(2)}`;
       if (this.skippedSegmentKeys.has(key)) continue;
-      if (curSec >= seg.start && curSec < seg.end - 0.35) {
+      // Forward-only mid-track/outro SponsorBlock skip; intro (<= 1.5s) is resolved once before playback begins
+      if (seg.start > 1.5 && curSec >= seg.start && curSec < seg.end - 0.35 && seg.end > curSec + 0.5) {
         this.skippedSegmentKeys.add(key);
         const wasUserSeeked = this.userSeekedManually;
         this.seekTo(seg.end);
@@ -1815,6 +1845,8 @@ class SoundclubAudioEngine {
     this.lyricBounds = {};
     this.trackLyricLines = [];
     this.introTrimApplied = false;
+    this.introSeekResolvedForToken = false;
+    this.hasStartedPlaybackForToken = false;
     this.introMusicDetected = false;
     this.userSeekedManually = false;
     this.introSilenceMs = 0;
@@ -1889,8 +1921,12 @@ class SoundclubAudioEngine {
   }
 
   private tryApplyLrcIntroSkipForActiveTrack(): void {
+    if (this.hasStartedPlaybackForToken || this.introSeekResolvedForToken) {
+      return;
+    }
     if (this.state.smartHookActive) {
       if (this.tryApplySmartHookForActiveTrack()) {
+        this.introSeekResolvedForToken = true;
         return;
       }
     }
@@ -2019,7 +2055,14 @@ class SoundclubAudioEngine {
         this.emit();
       }
     }
-    this.tryApplyLrcIntroSkipForActiveTrack();
+    if (
+      !this.hasStartedPlaybackForToken &&
+      !this.introSeekResolvedForToken &&
+      !this.state.isPlaying &&
+      this.state.currentTime < 0.8
+    ) {
+      this.tryApplyLrcIntroSkipForActiveTrack();
+    }
   }
 
   private stopTrimAndOutroMonitor(): void {
@@ -3028,6 +3071,7 @@ class SoundclubAudioEngine {
     effectOverride?: SoundEffectMode
   ): void {
     this.ensureAudioContext();
+    this.activePlaySessionId = token;
     this.stopAllChannelsWithMicroFade(token);
     this.tempoBlendFactor = 1.0;
     this.activeTrackBpm = estimateTrackBpm(track);
@@ -3060,6 +3104,7 @@ class SoundclubAudioEngine {
   ): void {
     this.ensureAudioContext();
     this.activePlaybackToken = token;
+    this.activePlaySessionId = token;
     this.ytActiveToken = -1;
     this.outgoingTrackBpm = this.activeTrackBpm;
     this.activeTrackBpm = estimateTrackBpm(track);
@@ -3178,6 +3223,7 @@ class SoundclubAudioEngine {
 
     const token =
       typeof forcedToken === 'number' ? forcedToken : ++this.activePlaybackToken;
+    this.activePlaySessionId = token;
     this.stopAllChannelsImmediate(token);
     this.currentTrackMeta = track;
     this.loadedTrackId = track.id;
@@ -3245,6 +3291,7 @@ class SoundclubAudioEngine {
 
   public applyExternalNativeState(playing: boolean): void {
     if (this.activeBackend !== 'native_android') return;
+    syncRemotePlayPauseToFallbackHtml5(playing);
     this.userIntentPlay = playing;
     this.wantsPlay = playing;
     this.state.isLoading = false;
@@ -3282,6 +3329,7 @@ class SoundclubAudioEngine {
     this.state.currentTime = nextPos;
     this.state.duration = nextDur;
     if (nextPlaying && !nextLoading) {
+      this.hasStartedPlaybackForToken = true;
       this.nativeLastTickPerfMs =
         typeof performance !== 'undefined' ? performance.now() : Date.now();
       this.startNativeProgressTicker();
@@ -3295,6 +3343,14 @@ class SoundclubAudioEngine {
 
   private handleNativePlaybackEvent(event: NativePlaybackStateEvent): void {
     if (this.activeBackend !== 'native_android') return;
+    if (
+      typeof event.playSessionId === 'number' &&
+      event.playSessionId > 0 &&
+      this.activePlaySessionId > 0 &&
+      event.playSessionId !== this.activePlaySessionId
+    ) {
+      return;
+    }
     const durSec =
       event.durationMs > 1000
         ? event.durationMs / 1000
@@ -3319,6 +3375,8 @@ class SoundclubAudioEngine {
         const wasPlaying = this.state.isPlaying;
         const wasLoading = this.state.isLoading;
         const prevDur = this.state.duration;
+        this.hasStartedPlaybackForToken = true;
+        this.introSeekResolvedForToken = true;
         this.state.isLoading = false;
         this.state.isPlaying = nextPlaying;
         this.userIntentPlay = nextPlaying;
@@ -3496,12 +3554,15 @@ class SoundclubAudioEngine {
       }
       if (token !== this.activePlaybackToken) return;
       if (nativeUrls.length > 0) {
+        const initialIntroSkipSec = this.resolveInitialSkipIntroSec(track);
+        this.introSeekResolvedForToken = true;
+        this.introTrimApplied = true;
         this.activeBackend = 'native_android';
         this.stopAndClearAllHtml5Audio();
         this.nativeAudioActive = true;
         this.nativeActiveUrl = nativeUrls[0];
         this.nativeLastTickPerfMs = 0;
-        this.state.currentTime = 0;
+        this.state.currentTime = initialIntroSkipSec;
         this.state.duration = this.officialDurationSec || track.duration || 210;
         this.state.isLoading = true;
         this.state.isPlaying = false;
@@ -3513,10 +3574,11 @@ class SoundclubAudioEngine {
             headers: resolvedNativeHeaders,
             headersByUrl: resolvedNativeHeadersByUrl,
             track,
-            positionSec: 0,
+            positionSec: initialIntroSkipSec,
             durationSec: this.state.duration,
             playbackSpeed: getPlaybackRateForEffect(this.state.effect) * this.tempoBlendFactor,
             volume: this.getMasterVolumeScale(),
+            playSessionId: this.activePlaySessionId || token,
           });
         } catch (err) {
           if (token === this.activePlaybackToken) {
@@ -3537,7 +3599,8 @@ class SoundclubAudioEngine {
     if (!slot) return;
 
     if (this.currentUrls.length > 0) {
-      await this.tryLoadUrlAtIndex(0, token);
+      const initialIntroSkipSec = this.resolveInitialSkipIntroSec(track);
+      await this.tryLoadUrlAtIndex(0, token, initialIntroSkipSec);
       return;
     }
 

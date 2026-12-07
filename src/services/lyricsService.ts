@@ -983,7 +983,7 @@ function scoreClientLyricCandidate(
   let durDiff = 0;
   if (hasExpected && candDurationSec > 20) {
     durDiff = Math.abs(candDurationSec - (expectedDuration as number));
-    if (durDiff > 6.5) {
+    if (durDiff > 3) {
       return { ok: false, score: -1, durDiff };
     }
   }
@@ -1400,7 +1400,7 @@ export function isStrictLyricRecordMatch(
   const hasExpectedDuration =
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
   if (hasExpectedDuration && typeof record.duration === 'number' && record.duration > 0) {
-    if (Math.abs(record.duration - (expectedDuration as number)) > 4) {
+    if (Math.abs(record.duration - (expectedDuration as number)) > 3) {
       return false;
     }
   }
@@ -1454,18 +1454,14 @@ export function pickBestSearchMatch(
         score += 30;
       }
 
-      // 3. Strict Studio Duration Precision Match (<= 10s verified above, <= 2s strongly prioritized)
+      // 3. Strict Studio Duration Precision Match (<= 3s verified above, <= 1.5s strongly prioritized)
       let durationDiff = Number.POSITIVE_INFINITY;
       if (hasExpectedDuration && typeof r.duration === 'number' && r.duration > 0) {
         durationDiff = Math.abs(r.duration - (expectedDuration as number));
-        if (durationDiff <= 2) {
+        if (durationDiff <= 1.5) {
           score += r.syncedLyrics ? 160 - durationDiff * 10 : 80 - durationDiff * 6;
-        } else if (durationDiff <= 3) {
-          score += r.syncedLyrics ? 105 - durationDiff * 6 : 55 - durationDiff * 4;
-        } else if (durationDiff <= 5) {
-          score += 44 - durationDiff * 2;
         } else {
-          score += 18;
+          score += r.syncedLyrics ? 105 - durationDiff * 6 : 55 - durationDiff * 4;
         }
       }
 
@@ -1499,7 +1495,7 @@ export async function fetchTrackLyrics(
     cached &&
     (!hasExpectedDuration ||
       !cached.matchedDuration ||
-      Math.abs(cached.matchedDuration - (expectedDuration as number)) <= 1.5)
+      Math.abs(cached.matchedDuration - (expectedDuration as number)) <= 3)
   ) {
     return sanitizeLyricsResultForLanguage(cached, title, artist);
   }
@@ -1915,24 +1911,10 @@ export interface VocalTimelineOptions {
 }
 
 export function computeDurationDeltaOffset(
-  audioDuration?: number,
-  lrcMatchedDuration?: number
+  _audioDuration?: number,
+  _lrcMatchedDuration?: number
 ): number {
-  if (
-    typeof audioDuration !== 'number' ||
-    !Number.isFinite(audioDuration) ||
-    audioDuration <= 20 ||
-    typeof lrcMatchedDuration !== 'number' ||
-    !Number.isFinite(lrcMatchedDuration) ||
-    lrcMatchedDuration <= 20
-  ) {
-    return 0;
-  }
-  const delta = audioDuration - lrcMatchedDuration;
-  if (Math.abs(delta) < 0.25 || Math.abs(delta) > 8) {
-    return 0;
-  }
-  return delta;
+  return 0;
 }
 
 export function computeExactEnhancedWordProgress(
@@ -1962,7 +1944,7 @@ export function computeExactEnhancedWordProgress(
     return 1;
   }
 
-  const spanSec = Math.max(0.08, wInfo.exactEndTime - wInfo.exactStartTime);
+  const spanSec = Math.max(0.04, wInfo.exactEndTime - wInfo.exactStartTime);
   return Math.max(0, Math.min(1, (liveTime - wInfo.exactStartTime) / spanSec));
 }
 
@@ -1970,35 +1952,19 @@ export function computePrecisionWordProgress(
   wInfo: WordTimingSlot,
   _lineProgress: number,
   liveTime: number,
-  smoothedVocalEnergy: number,
+  _smoothedVocalEnergy: number,
   isBreak: boolean,
-  vocalHoldInitialWord = false,
-  isFirstWordInLine = false
+  _vocalHoldInitialWord = false,
+  _isFirstWordInLine = false
 ): number {
   if (isBreak) return 1;
-  if (vocalHoldInitialWord && isFirstWordInLine) {
-    return 0;
-  }
-
   if (
     typeof wInfo.exactStartTime !== 'number' ||
     typeof wInfo.exactEndTime !== 'number'
   ) {
     return 0;
   }
-
-  const rawProg = computeExactEnhancedWordProgress(wInfo, liveTime);
-  const clamped = Math.max(0, Math.min(1, rawProg));
-  if (clamped <= 0 || clamped >= 1) return clamped;
-
-  // Real-time vocal-sustain hold from 280-3500Hz formant energy:
-  // While singer holds a sustained vowel/vibrato, prolong the bright trailing glow smoothly.
-  if (smoothedVocalEnergy > 0.14) {
-    const sustainHold = Math.min(0.55, (smoothedVocalEnergy - 0.14) * 0.72);
-    return Math.max(0, Math.min(0.96, Math.pow(clamped, 1 + sustainHold)));
-  }
-
-  return clamped;
+  return Math.max(0, Math.min(1, computeExactEnhancedWordProgress(wInfo, liveTime)));
 }
 
 export interface LyricsTimelineState {
@@ -2048,26 +2014,6 @@ export function evaluateLyricsTimeline(
     };
   }
 
-  // Real-time Vocal Onset Auto-Hold: hold line 0 progression while waiting for 280-3500Hz vocals
-  if (
-    vocalOptions?.hasLiveVocalData &&
-    !vocalOptions.vocalOnsetLocked &&
-    !vocalOptions.isVocalActive &&
-    time < lines[0].time + 1.8
-  ) {
-    const denom = Math.max(1.2, lines[0].time || 1.8);
-    return {
-      mode: 'intro_break',
-      activeIndex: -1,
-      breakAfterIndex: -1,
-      lineProgress: 0,
-      breakProgress: Math.max(0, Math.min(1, time / denom)),
-      singDuration: 0,
-      naturalLineEnd: lines[0].time,
-      nextLineStartTime: lines[0].time,
-    };
-  }
-
   let resolvedIdx = -1;
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].time <= lookahead) {
@@ -2093,7 +2039,6 @@ export function evaluateLyricsTimeline(
     }
   }
 
-  // Never truncate a line before nextLineStartTime - 0.10s using a static duration guess
   const naturalLineEnd = nextLine
     ? Math.max(activeLine.time + 0.35, nextLine.time - 0.1)
     : totalDuration && totalDuration > activeLine.time
@@ -2110,42 +2055,16 @@ export function evaluateLyricsTimeline(
     const silenceAfterWordEnd = nextLine.time - wordEndAnchor;
     const hasInstrumentalInterlude = rawGap > 4 || silenceAfterWordEnd > 4;
 
-    const sustainThreshold = vocalOptions?.sustainThreshold ?? 0.06;
-    const isVocalHoldingNote = Boolean(
-      vocalOptions?.hasLiveVocalData &&
-        (vocalOptions.isVocalSustaining ||
-          vocalOptions.isVocalActive ||
-          (typeof vocalOptions.vocalEnergy === 'number' &&
-            vocalOptions.vocalEnergy > sustainThreshold))
-    );
-
-    // Keep line active while singer sustains vocal energy right up until nextLine.time - 0.10s
-    const canEnterInterludeNow = vocalOptions?.hasLiveVocalData
-      ? !isVocalHoldingNote && time < nextLine.time - 0.1
-      : lookahead < nextLine.time;
-
-    const holdInterludeUntilVocal =
-      Boolean(vocalOptions?.inInterlude) &&
-      Boolean(vocalOptions?.hasLiveVocalData) &&
-      !isVocalHoldingNote &&
-      time < nextLine.time + 0.9;
-
-    const interludeBoundaryTime = vocalOptions?.hasLiveVocalData
-      ? hasEnhancedTimestamps
-        ? Math.min(naturalLineEnd, lastExactWordEnd)
-        : Math.min(naturalLineEnd, activeLine.time + 3.2)
-      : hasEnhancedTimestamps
+    const interludeBoundaryTime = hasEnhancedTimestamps
       ? Math.min(naturalLineEnd, lastExactWordEnd + 0.35)
       : Math.min(naturalLineEnd, activeLine.time + 4.8);
 
     if (
-      (hasInstrumentalInterlude &&
-        time >= interludeBoundaryTime &&
-        canEnterInterludeNow) ||
-      holdInterludeUntilVocal
+      hasInstrumentalInterlude &&
+      time >= interludeBoundaryTime &&
+      lookahead < nextLine.time
     ) {
-      const prevIdx =
-        holdInterludeUntilVocal && time >= nextLine.time ? Math.max(0, resolvedIdx - 1) : resolvedIdx;
+      const prevIdx = resolvedIdx;
       const prevLine = lines[prevIdx];
       const breakLen = Math.max(0.5, nextLine.time - interludeBoundaryTime);
       return {

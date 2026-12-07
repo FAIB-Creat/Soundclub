@@ -6,6 +6,7 @@ import { syncMediaSessionMetadata, syncMediaSessionPosition } from './mediaSessi
 export interface NativeMediaActionEvent {
   action: 'play' | 'pause' | 'next' | 'prev' | 'seekTo' | 'stop' | 'ended';
   positionSec?: number;
+  positionMs?: number;
 }
 
 export interface NativePlaybackStateEvent {
@@ -14,6 +15,7 @@ export interface NativePlaybackStateEvent {
   positionMs: number;
   durationMs: number;
   streamUrl?: string;
+  playSessionId?: number;
   error?: string;
 }
 
@@ -31,7 +33,10 @@ export interface NativePlaybackSyncPayload {
   playbackSpeed: number;
   lyricLine?: string;
   nextLyricLine?: string;
+  lyricWord?: string;
   deviceLabel?: string;
+  engineMode?: 'native' | 'html5';
+  playSessionId?: number;
   nextTitle?: string;
   nextArtist?: string;
   nextArtworkUrl?: string;
@@ -57,6 +62,7 @@ export interface NativeIslandCapability {
 }
 
 interface MusicPlaybackPluginInterface {
+  syncPlaybackState(options: NativePlaybackSyncPayload): Promise<void>;
   play(options: {
     url: string;
     backupUrls?: string[];
@@ -70,6 +76,7 @@ interface MusicPlaybackPluginInterface {
     durationMs?: number;
     playbackSpeed?: number;
     volume?: number;
+    playSessionId?: number;
     nextTitle?: string;
     nextArtist?: string;
     nextArtworkUrl?: string;
@@ -82,7 +89,7 @@ interface MusicPlaybackPluginInterface {
   stop(): Promise<void>;
   setVolume(options: { volume: number }): Promise<void>;
   setPlaybackSpeed(options: { speed: number }): Promise<void>;
-  setLyricLine(options: { lyric: string; nextLyric?: string }): Promise<void>;
+  setLyricLine(options: { lyric: string; nextLyric?: string; lyricWord?: string }): Promise<void>;
   setIslandOffsetY(options: { offsetDp: number }): Promise<void>;
   setIslandBounds(options: {
     x: number;
@@ -103,6 +110,10 @@ interface MusicPlaybackPluginInterface {
   addListener(
     eventName: 'playbackState' | 'playbackStateChanged',
     listenerFunc: (event: NativePlaybackStateEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'remoteControlAction',
+    listenerFunc: (event: NativeMediaActionEvent) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -148,11 +159,13 @@ export function markUserToggleAction(): void {
   lastUserToggleAt = Date.now();
 }
 
-// --- Dual-Engine Failover State (Native MusicPlayback <-> HTML5 <audio>) ---
+// --- Strict Single-Engine Failover State (Native MusicPlayback OR HTML5 <audio>) ---
 type BridgeEngineMode = 'native' | 'html5';
 
 let bridgeSessionSeq = 0;
+let sessionPlaySessionId = 0;
 let activeEngine: BridgeEngineMode = 'native';
+let lockedEngine: BridgeEngineMode | null = null;
 let nativeConfirmedPlaying = false;
 let nativeBaselinePosMs = 0;
 let failoverWatchdogTimer: number | null = null;
@@ -172,6 +185,28 @@ let fallbackAudioEl: HTMLAudioElement | null = null;
 let fallbackHlsInstance: Hls | null = null;
 let htmlAudioUnlocked = false;
 let nativeBridgeListenerAttached = false;
+
+export function syncRemotePlayPauseToFallbackHtml5(playing: boolean): boolean {
+  if (activeEngine !== 'html5' || !fallbackAudioEl) {
+    return false;
+  }
+  const src = fallbackAudioEl.getAttribute('src') || '';
+  if (!src || src.startsWith('data:')) {
+    return false;
+  }
+  try {
+    if (playing) {
+      if (fallbackAudioEl.paused) {
+        void fallbackAudioEl.play().catch(() => {});
+      }
+    } else if (!fallbackAudioEl.paused) {
+      fallbackAudioEl.pause();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isPreviewStreamUrl(url: string): boolean {
   const lower = url.toLowerCase();
@@ -248,9 +283,13 @@ export function getPlaybackProgressSnapshot(): BridgeProgressSnapshot {
 }
 
 function emitPlaybackStateEvent(event: NativePlaybackStateEvent): void {
+  const withSession: NativePlaybackStateEvent =
+    typeof event.playSessionId === 'number'
+      ? event
+      : { ...event, playSessionId: sessionPlaySessionId };
   playbackStateSubscribers.forEach((cb) => {
     try {
-      cb(event);
+      cb(withSession);
     } catch {
       // ignore subscriber errors
     }
@@ -369,6 +408,7 @@ export function stopNativePlaybackImmediateForSwitch(): void {
   clearHtmlStallWatchdog();
   stopFallbackHtmlAudio();
   activeEngine = 'native';
+  lockedEngine = null;
   nativeConfirmedPlaying = false;
   sessionPositionSec = 0;
   unlockNativeFailoverHtmlAudio();
@@ -382,8 +422,8 @@ function ensureNativeListenerAttached(): void {
   nativeBridgeListenerAttached = true;
   void MusicPlayback.addListener('playbackStateChanged', (event) => {
     if (!event) return;
-    // Ignore native events if HTML5 failover already took over for this candidate
-    if (activeEngine !== 'native') {
+    // Strict single-engine lock: ignore native events once HTML5 is active/locked
+    if (activeEngine !== 'native' || lockedEngine === 'html5') {
       return;
     }
 
@@ -396,10 +436,11 @@ function ensureNativeListenerAttached(): void {
     }
 
     if (event.state === 'PLAYING') {
-      // Confirm native playback healthy ONLY once positionMs genuinely advances (>= 250ms)
       if ((event.positionMs || 0) >= nativeBaselinePosMs + 250) {
         nativeConfirmedPlaying = true;
+        lockedEngine = 'native';
         clearFailoverWatchdog();
+        stopFallbackHtmlAudio();
       }
       emitPlaybackStateEvent(event);
       return;
@@ -422,8 +463,7 @@ function ensureNativeListenerAttached(): void {
         'native',
         event.error || 'Native MediaPlayer error'
       );
-      if (candidateUrls.length > 0 && idx < candidateUrls.length) {
-        // Silently failover SAME URL to unlocked HTML5 <audio> before advancing
+      if (lockedEngine !== 'native' && candidateUrls.length > 0 && idx < candidateUrls.length) {
         activateHtml5ForCurrentCandidate(seq, idx);
         return;
       }
@@ -492,8 +532,12 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
       ? `MediaError(${audio.error.code}${audio.error.message ? ': ' + audio.error.message : ''})`
       : reason;
     recordCandidateDiagnostic(idx, targetUrl, 'html5', mediaErrDetail);
-    // Silently advance to next URL in [primaryUrl, ...backupUrls]
-    void startNativeCandidateAt(seq, idx + 1);
+    // Keep strict single-engine lock if HTML5 already locked; otherwise try next URL via native
+    if (lockedEngine === 'html5') {
+      tryHtml5CandidateOnCurrentUrl(seq, idx + 1);
+    } else {
+      void startNativeCandidateAt(seq, idx + 1);
+    }
   };
 
   audio.onloadedmetadata = () => {
@@ -515,7 +559,15 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
   };
 
   audio.onplaying = () => {
-    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    if (
+      seq !== bridgeSessionSeq ||
+      activeEngine !== 'html5' ||
+      candidateIndex !== idx ||
+      lockedEngine === 'native'
+    ) {
+      return;
+    }
+    lockedEngine = 'html5';
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
     const baselineTimeSec = audio.currentTime || 0;
@@ -644,7 +696,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
 }
 
 function activateHtml5ForCurrentCandidate(seq: number, idx: number): void {
-  if (seq !== bridgeSessionSeq) return;
+  if (seq !== bridgeSessionSeq || lockedEngine === 'native') return;
   if (activeEngine === 'html5' && candidateIndex === idx) return;
   clearFailoverWatchdog();
   activeEngine = 'html5';
@@ -658,6 +710,10 @@ function activateHtml5ForCurrentCandidate(seq: number, idx: number): void {
 
 async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
   if (seq !== bridgeSessionSeq) return;
+  if (lockedEngine === 'html5') {
+    tryHtml5CandidateOnCurrentUrl(seq, idx);
+    return;
+  }
   clearFailoverWatchdog();
   stopFallbackHtmlAudio();
 
@@ -684,6 +740,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       if (
         seq !== bridgeSessionSeq ||
         nativeConfirmedPlaying ||
+        lockedEngine === 'native' ||
         activeEngine !== 'native' ||
         candidateIndex !== idx
       ) {
@@ -717,6 +774,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       durationMs: Math.max(0, Math.round(sessionDurationSec * 1000)),
       playbackSpeed: sessionPlaybackSpeed,
       volume: sessionVolume,
+      playSessionId: sessionPlaySessionId,
       nextTitle: sessionNextMeta.title,
       nextArtist: sessionNextMeta.artist,
       nextArtworkUrl: sessionNextMeta.artworkUrl,
@@ -724,7 +782,12 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       nextDurationMs: sessionNextMeta.durationMs,
     });
   } catch (err) {
-    if (seq === bridgeSessionSeq && activeEngine === 'native' && candidateIndex === idx) {
+    if (
+      seq === bridgeSessionSeq &&
+      lockedEngine !== 'native' &&
+      activeEngine === 'native' &&
+      candidateIndex === idx
+    ) {
       clearFailoverWatchdog();
       recordCandidateDiagnostic(
         idx,
@@ -755,6 +818,7 @@ export async function playNativeStream(options: {
   durationSec?: number;
   playbackSpeed?: number;
   volume?: number;
+  playSessionId?: number;
   nextTrack?: Track | null;
   nextStreamUrl?: string;
 }): Promise<void> {
@@ -762,10 +826,15 @@ export async function playNativeStream(options: {
   ensureNativeListenerAttached();
 
   const mySeq = ++bridgeSessionSeq;
+  sessionPlaySessionId =
+    typeof options.playSessionId === 'number' && options.playSessionId > 0
+      ? options.playSessionId
+      : mySeq;
   clearFailoverWatchdog();
   stopFallbackHtmlAudio();
 
   activeEngine = 'native';
+  lockedEngine = null;
   nativeConfirmedPlaying = false;
   lastUserToggleAt = 0;
   diagnosticReasons = [];
@@ -892,14 +961,19 @@ export function setNativePlaybackSpeed(speed: number): void {
   void MusicPlayback.setPlaybackSpeed({ speed: sessionPlaybackSpeed }).catch(() => {});
 }
 
-export function syncNativeLyricLine(lyric: string, nextLyric = ''): void {
+export function syncNativeLyricLine(lyric: string, nextLyric = '', lyricWord = ''): void {
   if (!isNativeAndroidPlatform()) return;
   const clean = lyric.trim();
   const cleanNext = nextLyric.trim();
-  const sig = `${clean}\n${cleanNext}`;
+  const cleanWord = lyricWord.trim();
+  const sig = `${clean}\n${cleanNext}\n${cleanWord}`;
   if (sig === lastLyricSent) return;
   lastLyricSent = sig;
-  void MusicPlayback.setLyricLine({ lyric: clean, nextLyric: cleanNext }).catch(() => {});
+  void MusicPlayback.setLyricLine({
+    lyric: clean,
+    nextLyric: cleanNext,
+    lyricWord: cleanWord,
+  }).catch(() => {});
 }
 
 let lastIslandBoundsSig = '';
@@ -1013,7 +1087,10 @@ export function syncNativePlaybackState(
     playbackSpeed?: number;
     lyricLine?: string;
     nextLyricLine?: string;
+    lyricWord?: string;
     deviceLabel?: string;
+    engineMode?: 'native' | 'html5';
+    playSessionId?: number;
     nextTrack?: Track | null;
     nextStreamUrl?: string;
     force?: boolean;
@@ -1040,11 +1117,17 @@ export function syncNativePlaybackState(
     options.playbackSpeed > 0
       ? options.playbackSpeed
       : 1;
-  const coreSig = `${track.id}|${options.isPlaying ? 1 : 0}|${options.streamUrl}|${durMs}|${speed}|${
+  const engineMode: 'native' | 'html5' =
+    options.engineMode || (activeEngine === 'html5' ? 'html5' : 'native');
+  const resolvedSessionId =
+    typeof options.playSessionId === 'number' && options.playSessionId > 0
+      ? options.playSessionId
+      : sessionPlaySessionId;
+  const coreSig = `${track.id}|${options.isPlaying ? 1 : 0}|${engineMode}|${options.streamUrl}|${durMs}|${speed}|${
     options.lyricLine || ''
-  }|${options.nextLyricLine || ''}|${options.deviceLabel || ''}|${options.nextTrack?.id || ''}|${
-    options.nextStreamUrl || ''
-  }`;
+  }|${options.nextLyricLine || ''}|${options.lyricWord || ''}|${options.deviceLabel || ''}|${
+    options.nextTrack?.id || ''
+  }|${options.nextStreamUrl || ''}`;
 
   if (!options.force && coreSig === lastSyncSig && now - lastPosSyncAt < 900) {
     return;
@@ -1052,7 +1135,7 @@ export function syncNativePlaybackState(
   lastSyncSig = coreSig;
   lastPosSyncAt = now;
 
-  void SoundwayBackground.syncPlaybackState({
+  const payload: NativePlaybackSyncPayload = {
     title: track.title || 'Soundway',
     artist: track.artist || 'Pemutar Musik',
     album: track.album || 'Soundway',
@@ -1066,7 +1149,10 @@ export function syncNativePlaybackState(
     playbackSpeed: speed,
     ...(options.lyricLine !== undefined ? { lyricLine: options.lyricLine } : {}),
     ...(options.nextLyricLine !== undefined ? { nextLyricLine: options.nextLyricLine } : {}),
+    ...(options.lyricWord !== undefined ? { lyricWord: options.lyricWord } : {}),
     ...(options.deviceLabel !== undefined ? { deviceLabel: options.deviceLabel } : {}),
+    engineMode,
+    playSessionId: resolvedSessionId,
     nextTitle: options.nextTrack?.title || '',
     nextArtist: options.nextTrack?.artist || '',
     nextArtworkUrl: options.nextTrack?.artworkUrl || '',
@@ -1074,7 +1160,11 @@ export function syncNativePlaybackState(
     nextDurationMs: options.nextTrack?.duration
       ? Math.round(options.nextTrack.duration * 1000)
       : 0,
-  }).catch(() => {});
+  };
+
+  void MusicPlayback.syncPlaybackState(payload).catch(() => {
+    void SoundwayBackground.syncPlaybackState(payload).catch(() => {});
+  });
 }
 
 export function stopNativePlaybackService(): void {
@@ -1083,6 +1173,7 @@ export function stopNativePlaybackService(): void {
   clearFailoverWatchdog();
   stopFallbackHtmlAudio();
   activeEngine = 'native';
+  lockedEngine = null;
   nativeConfirmedPlaying = false;
   lastSyncSig = '';
   lastLyricSent = '';
@@ -1144,10 +1235,27 @@ export function registerNativeMediaActionHandlers(handlers: {
   }
 
   let disposed = false;
-  let handle: PluginListenerHandle | null = null;
+  let bgHandle: PluginListenerHandle | null = null;
+  let remoteHandle: PluginListenerHandle | null = null;
+  let lastActionSig = '';
+  let lastActionAt = 0;
 
-  void SoundwayBackground.addListener('mediaAction', (event) => {
-    if (disposed || !event) return;
+  const dispatchAction = (event?: NativeMediaActionEvent | null) => {
+    if (disposed || !event || !event.action) return;
+    const resolvedSeekSec =
+      typeof event.positionSec === 'number' && Number.isFinite(event.positionSec)
+        ? Math.max(0, event.positionSec)
+        : typeof event.positionMs === 'number' && Number.isFinite(event.positionMs)
+        ? Math.max(0, event.positionMs / 1000)
+        : 0;
+    const sig = `${event.action}:${event.action === 'seekTo' ? Math.round(resolvedSeekSec) : ''}`;
+    const now = Date.now();
+    if (sig === lastActionSig && now - lastActionAt < 140) {
+      return;
+    }
+    lastActionSig = sig;
+    lastActionAt = now;
+
     switch (event.action) {
       case 'play':
         handlers.onPlay();
@@ -1162,9 +1270,7 @@ export function registerNativeMediaActionHandlers(handlers: {
         handlers.onPrev();
         break;
       case 'seekTo':
-        if (typeof event.positionSec === 'number' && Number.isFinite(event.positionSec)) {
-          handlers.onSeekTo(Math.max(0, event.positionSec));
-        }
+        handlers.onSeekTo(resolvedSeekSec);
         break;
       case 'stop':
         if (handlers.onStop) {
@@ -1177,21 +1283,37 @@ export function registerNativeMediaActionHandlers(handlers: {
         handlers.onEnded?.();
         break;
     }
-  })
+  };
+
+  void MusicPlayback.addListener('remoteControlAction', dispatchAction)
     .then((listenerHandle) => {
       if (disposed) {
         void listenerHandle.remove().catch(() => {});
       } else {
-        handle = listenerHandle;
+        remoteHandle = listenerHandle;
+      }
+    })
+    .catch(() => {});
+
+  void SoundwayBackground.addListener('mediaAction', dispatchAction)
+    .then((listenerHandle) => {
+      if (disposed) {
+        void listenerHandle.remove().catch(() => {});
+      } else {
+        bgHandle = listenerHandle;
       }
     })
     .catch(() => {});
 
   return () => {
     disposed = true;
-    if (handle) {
-      void handle.remove().catch(() => {});
-      handle = null;
+    if (remoteHandle) {
+      void remoteHandle.remove().catch(() => {});
+      remoteHandle = null;
+    }
+    if (bgHandle) {
+      void bgHandle.remove().catch(() => {});
+      bgHandle = null;
     }
   };
 }

@@ -33,7 +33,6 @@ import {
   type MultiPlatformChartsResult,
 } from './services/musicCatalog';
 import {
-  computeDurationDeltaOffset,
   evaluateLyricsTimeline,
   extractLyricBoundaryTimes,
   fetchTrackLyrics,
@@ -1186,15 +1185,7 @@ export default function App() {
     const unsubEngine = soundclubEngine.subscribe((snap) => {
       masterVolumeRef.current = snap.masterVolume;
       setMasterVolume(snap.masterVolume);
-      const guardedSnap: EngineSnapshot =
-        userIntentPlayRef.current &&
-        soundclubEngine.getUserIntentPlay() &&
-        !snap.isPlaying &&
-        currentTrackRef.current &&
-        soundclubEngine.hasActiveSourceForTrack(currentTrackRef.current.id)
-          ? { ...snap, isPlaying: true }
-          : snap;
-      setEngineState(guardedSnap);
+      setEngineState(snap);
     });
     const unsubAutoDisable = soundclubEngine.subscribeEightDAutoDisable((msg) => {
       showAudioToast(msg);
@@ -1303,21 +1294,33 @@ export default function App() {
       const lines = activeTrackLyricsRef.current;
       let activeLyricLine = '';
       let nextLyricLine = '';
+      let activeLyricWord = '';
       if (lines.length > 0) {
-        const durOffset = computeDurationDeltaOffset(
-          effectiveDur > 20 ? effectiveDur : undefined,
-          activeMatchedLyricDurationRef.current
-        );
-        const calibratedTime = Math.max(0, currentTime - durOffset);
-        const timeline = evaluateLyricsTimeline(lines, calibratedTime, effectiveDur);
+        const timeline = evaluateLyricsTimeline(lines, currentTime, effectiveDur);
         if (timeline.mode === 'line' && timeline.activeIndex >= 0) {
-          activeLyricLine = lines[timeline.activeIndex]?.text?.trim() || '';
+          const activeLineObj = lines[timeline.activeIndex];
+          activeLyricLine = activeLineObj?.text?.trim() || '';
           nextLyricLine = lines[timeline.activeIndex + 1]?.text?.trim() || '';
+          if (activeLineObj?.words && activeLineObj.words.length > 0) {
+            const matchedWord = activeLineObj.words.find(
+              (w) => currentTime >= w.startTime && currentTime <= w.endTime
+            );
+            if (matchedWord) {
+              activeLyricWord = matchedWord.text.trim();
+            } else {
+              for (let wi = activeLineObj.words.length - 1; wi >= 0; wi--) {
+                if (currentTime >= activeLineObj.words[wi].startTime) {
+                  activeLyricWord = activeLineObj.words[wi].text.trim();
+                  break;
+                }
+              }
+            }
+          }
         } else {
           const upcomingIdx = Math.max(0, timeline.activeIndex + 1);
           nextLyricLine = lines[upcomingIdx]?.text?.trim() || '';
         }
-        syncNativeLyricLine(activeLyricLine, nextLyricLine);
+        syncNativeLyricLine(activeLyricLine, nextLyricLine, activeLyricWord);
       }
 
       if (effectiveDur > 0) {
@@ -1343,7 +1346,9 @@ export default function App() {
             playbackSpeed: clock.playbackRate,
             lyricLine: activeLyricLine,
             nextLyricLine,
+            lyricWord: activeLyricWord,
             deviceLabel: engineDeviceLabelRef.current,
+            playSessionId: playSessionIdRef.current,
             nextTrack,
             nextStreamUrl: nextCached?.streamUrl || '',
           });
@@ -1505,7 +1510,9 @@ export default function App() {
           durationSec: optimisticDur,
           lyricLine: '',
           nextLyricLine: '',
+          lyricWord: '',
           deviceLabel: engineDeviceLabelRef.current,
+          playSessionId: sessionId,
           force: true,
         });
       }
@@ -2136,6 +2143,7 @@ export default function App() {
       durationSec: engineState.duration > 0 ? engineState.duration : currentTrack?.duration || 0,
       playbackSpeed: clock.playbackRate,
       deviceLabel: engineState.deviceStatus.deviceLabel,
+      playSessionId: playSessionIdRef.current,
       nextTrack,
       nextStreamUrl: nextCached?.streamUrl || '',
       force: true,
@@ -2166,6 +2174,7 @@ export default function App() {
           durationSec: dur,
           playbackSpeed: clock.playbackRate,
           deviceLabel: engineDeviceLabelRef.current,
+          playSessionId: playSessionIdRef.current,
           force: true,
         });
       }

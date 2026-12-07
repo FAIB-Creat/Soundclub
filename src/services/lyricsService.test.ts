@@ -135,126 +135,39 @@ test('parseKrcLyrics parses KuGou KRC syllable tags, merges contiguous syllables
   assert.deepEqual(resolveLineWordSchedules(plainMeta, 10.0, 2.6), []);
 });
 
-test('KaraokeTracker Vocal Energy Gate holds next word on silence and releases on vocal onset burst', () => {
+test('KaraokeTracker drives word progress strictly from real wordStartMs & wordDurationMs with zero math estimation', () => {
   const parsed = parseLrcLyrics('[00:10.00]<00:10.00>Hold <00:10.50>me <00:11.00>close <00:11.80>');
   const meta = buildLineWordTimings(parsed[0].text, parsed[0].words);
   const schedules = resolveLineWordSchedules(meta, 10.0, 1.8);
   const state = createInitialKaraokeTrackerState();
 
-  // At t=10.0s, singer is silent / taking a breath -> word 0 must be held at 0
-  const silentRes = stepKaraokeWordTracker(state, {
+  const startRes = stepKaraokeWordTracker(state, {
     lineIndex: 0,
     wordMeta: meta,
     schedules,
-    calibratedTime: 10.05,
-    dtSec: 0.05,
+    calibratedTime: 10.25,
+    dtSec: 0.016,
     nowMs: 1000,
     frozen: false,
-    vocal: makeVocal({
-      energy: 0.04,
-      peak: 0.05,
-      ambientFloor: 0.06,
-      isVocalActive: false,
-      isVocalBurst: false,
-    }),
+    vocal: makeVocal({ energy: 0.04, peak: 0.05, ambientFloor: 0.06, isVocalActive: false }),
   });
-  assert.equal(silentRes.isHoldingOnGate, true);
-  assert.equal(silentRes.wordProgresses[0], 0);
+  assert.equal(startRes.isHoldingOnGate, false);
+  assert.ok(Math.abs(startRes.wordProgresses[0] - 0.5) < 0.01);
+  assert.equal(startRes.wordProgresses[1], 0);
 
-  // Vocal burst enters at t=10.12s -> gate releases and word 0 begins sweeping smoothly from 0
-  const burstRes = stepKaraokeWordTracker(state, {
+  const midCloseRes = stepKaraokeWordTracker(state, {
     lineIndex: 0,
     wordMeta: meta,
     schedules,
-    calibratedTime: 10.12,
+    calibratedTime: 11.4,
     dtSec: 0.016,
-    nowMs: 1070,
+    nowMs: 1200,
     frozen: false,
-    vocal: makeVocal({
-      energy: 0.32,
-      peak: 0.55,
-      vocalDelta: 0.14,
-      spectralFlux: 0.25,
-      isVocalActive: true,
-      isVocalBurst: true,
-    }),
+    vocal: makeVocal({ isVocalActive: true, sustainedIntensity: 0.85 }),
   });
-  assert.equal(burstRes.isHoldingOnGate, false);
-  assert.ok(burstRes.wordProgresses[0] > 0 && burstRes.wordProgresses[0] < 0.2);
-});
-
-test('KaraokeTracker Dynamic Sweep Velocity & Vocal Sustain Hold throttles sweep during active vocal belting', () => {
-  const parsed = parseLrcLyrics('[00:00.00]<00:00.00>Shine <00:01.00>forever <00:02.00>');
-  const meta = buildLineWordTimings(parsed[0].text, parsed[0].words);
-  const schedules = resolveLineWordSchedules(meta, 0.0, 2.0);
-
-  const rapidState = createInitialKaraokeTrackerState();
-  const sustainState = createInitialKaraokeTrackerState();
-
-  // Initialize both at t=0.05s
-  stepKaraokeWordTracker(rapidState, {
-    lineIndex: 0,
-    wordMeta: meta,
-    schedules,
-    calibratedTime: 0.05,
-    dtSec: 0.016,
-    nowMs: 100,
-    frozen: false,
-    vocal: makeVocal({ isVocalActive: true, isVocalBurst: true }),
-  });
-  stepKaraokeWordTracker(sustainState, {
-    lineIndex: 0,
-    wordMeta: meta,
-    schedules,
-    calibratedTime: 0.05,
-    dtSec: 0.016,
-    nowMs: 100,
-    frozen: false,
-    vocal: makeVocal({ isVocalActive: true, isVocalBurst: true }),
-  });
-
-  // Advance rapid staccato vs sustained belting for 120ms
-  let rapidProg = 0;
-  let sustainProg = 0;
-  for (let i = 1; i <= 6; i++) {
-    const t = 0.05 + i * 0.02;
-    rapidProg = stepKaraokeWordTracker(rapidState, {
-      lineIndex: 0,
-      wordMeta: meta,
-      schedules,
-      calibratedTime: t,
-      dtSec: 0.02,
-      nowMs: 100 + i * 20,
-      frozen: false,
-      vocal: makeVocal({
-        isVocalActive: true,
-        isVocalBurst: true,
-        vocalDelta: 0.08,
-        sustainedIntensity: 0,
-      }),
-    }).wordProgresses[0];
-
-    sustainProg = stepKaraokeWordTracker(sustainState, {
-      lineIndex: 0,
-      wordMeta: meta,
-      schedules,
-      calibratedTime: t,
-      dtSec: 0.02,
-      nowMs: 100 + i * 20,
-      frozen: false,
-      vocal: makeVocal({
-        isVocalActive: true,
-        isVocalBurst: false,
-        vocalDelta: 0.0,
-        sustainedIntensity: 0.85,
-      }),
-    }).wordProgresses[0];
-  }
-
-  assert.ok(
-    rapidProg > sustainProg + 0.05,
-    `expected rapid delivery (${rapidProg}) to sweep faster than sustained belting (${sustainProg})`
-  );
+  assert.equal(midCloseRes.wordProgresses[0], 1);
+  assert.equal(midCloseRes.wordProgresses[1], 1);
+  assert.ok(Math.abs(midCloseRes.wordProgresses[2] - 0.5) < 0.01);
 });
 
 test('parseYrcLyrics parses NetEase word/syllable YRC timestamps, skips metadata/credits, and clamps cleanly', () => {
@@ -302,118 +215,16 @@ test('buildServerWordTimeline preserves Line-Only LRC without guessing and popul
   assert.ok(lastWordLine0.end <= 13.5, `expected end <= 13.5, got ${lastWordLine0.end}`);
 });
 
-test('stepAutoVocalOnsetAlignment silently detects late (+1.1s) and early (-0.8s) vocal spikes within ±2.5s window', () => {
-  // Scenario 1: Audio intro has extra 1.1s before singing starts (lyric expects 10.0s, real vocal at 11.1s)
-  const lateAnchor = createInitialAutoSyncAnchorState('track_late', 10.0);
-  const silentIntro = stepAutoVocalOnsetAlignment(lateAnchor, {
-    audioTimeSec: 9.8,
-    firstWordStartSec: 10.0,
-    frozen: false,
-    vocal: makeVocal({ energy: 0.04, peak: 0.05, isVocalActive: false, isVocalBurst: false }),
-  });
-  assert.equal(silentIntro.locked, false);
-  assert.equal(silentIntro.autoSyncOffset, 0);
-
-  const lateSpike = stepAutoVocalOnsetAlignment(lateAnchor, {
+test('stepAutoVocalOnsetAlignment keeps autoSyncOffset locked at 0 without shifting authoritative clock', () => {
+  const anchor = createInitialAutoSyncAnchorState('track_exact', 10.0);
+  const res = stepAutoVocalOnsetAlignment(anchor, {
     audioTimeSec: 11.1,
     firstWordStartSec: 10.0,
     frozen: false,
     vocal: makeVocal({ energy: 0.28, peak: 0.45, isVocalActive: true, isVocalBurst: true }),
   });
-  assert.equal(lateSpike.locked, true);
-  assert.equal(lateSpike.justLocked, true);
-  assert.ok(Math.abs(lateSpike.autoSyncOffset - 1.1) < 0.01);
-
-  // Scenario 2: Audio has trimmed silence (-0.8s early: lyric expects 10.0s, real vocal starts at 9.2s)
-  const earlyAnchor = createInitialAutoSyncAnchorState('track_early', 10.0);
-  const earlySpike = stepAutoVocalOnsetAlignment(earlyAnchor, {
-    audioTimeSec: 9.2,
-    firstWordStartSec: 10.0,
-    frozen: false,
-    vocal: makeVocal({ energy: 0.3, peak: 0.5, isVocalActive: true, isVocalBurst: true }),
-  });
-  assert.equal(earlySpike.locked, true);
-  assert.ok(Math.abs(earlySpike.autoSyncOffset - -0.8) < 0.01);
-
-  // Scrubbing back before window resets the anchor cleanly
-  const resetAfterScrub = stepAutoVocalOnsetAlignment(earlyAnchor, {
-    audioTimeSec: 2.0,
-    firstWordStartSec: 10.0,
-    frozen: false,
-    vocal: makeVocal({ energy: 0.03, isVocalActive: false, isVocalBurst: false }),
-  });
-  assert.equal(resetAfterScrub.locked, false);
-  assert.equal(resetAfterScrub.autoSyncOffset, 0);
-});
-
-test('stepKaraokeWordTracker holds final word at 100% with warm sustain glow during vibrato/long note until vocal releases or next line nears', () => {
-  const parsed = parseLrcLyrics('[00:10.00]<00:10.00>Hold <00:10.50>me <00:11.00>close <00:11.80>');
-  const meta = buildLineWordTimings(parsed[0].text, parsed[0].words);
-  const schedules = resolveLineWordSchedules(meta, 10.0, 5.88);
-  const state = createInitialKaraokeTrackerState();
-
-  // Reach near the final word smoothly
-  stepKaraokeWordTracker(state, {
-    lineIndex: 0,
-    wordMeta: meta,
-    schedules,
-    calibratedTime: 11.4,
-    dtSec: 0.016,
-    nowMs: 1000,
-    frozen: false,
-    vocal: makeVocal({ isVocalActive: true, energy: 0.25 }),
-    nextLineStartTime: 16.0,
-  });
-
-  // Past lastWord.endSec (11.80s) while singer holds long note / vibrato (sustainedIntensity may fluctuate low)
-  const holdRes = stepKaraokeWordTracker(state, {
-    lineIndex: 0,
-    wordMeta: meta,
-    schedules,
-    calibratedTime: 12.6,
-    dtSec: 0.016,
-    nowMs: 2200,
-    frozen: false,
-    vocal: makeVocal({
-      isVocalActive: true,
-      energy: 0.28,
-      ambientFloor: 0.06,
-      sustainedIntensity: 0.01,
-    }),
-    nextLineStartTime: 16.0,
-  });
-  assert.equal(holdRes.isLastWordVocalHold, true);
-  assert.equal(holdRes.wordProgresses[meta.words.length - 1], 1);
-  assert.equal(holdRes.isSustainingVocal, true);
-  assert.ok(holdRes.sustainGlow >= 0.5);
-
-  // Near nextLineStartTime - 0.10s (15.92s), sustain hold releases cleanly
-  const cutoffRes = stepKaraokeWordTracker(state, {
-    lineIndex: 0,
-    wordMeta: meta,
-    schedules,
-    calibratedTime: 15.92,
-    dtSec: 0.016,
-    nowMs: 5500,
-    frozen: false,
-    vocal: makeVocal({ isVocalActive: true, energy: 0.28 }),
-    nextLineStartTime: 16.0,
-  });
-  assert.equal(cutoffRes.isLastWordVocalHold, false);
-
-  // When vocal energy drops earlier (t = 13.5s), hold also releases smoothly
-  const releasedRes = stepKaraokeWordTracker(state, {
-    lineIndex: 0,
-    wordMeta: meta,
-    schedules,
-    calibratedTime: 13.5,
-    dtSec: 0.016,
-    nowMs: 3100,
-    frozen: false,
-    vocal: makeVocal({ isVocalActive: false, energy: 0.03, ambientFloor: 0.06, sustainedIntensity: 0 }),
-    nextLineStartTime: 16.0,
-  });
-  assert.equal(releasedRes.isLastWordVocalHold, false);
+  assert.equal(res.locked, true);
+  assert.equal(res.autoSyncOffset, 0);
 });
 
 test('CJK Mandarin guard blocks leaked Chinese lines on non-CJK songs and server NetEase excludes tv=1/tlyric', () => {
@@ -490,14 +301,13 @@ test('stepKaraokeWordTracker never stalls at 50% on final syllable during sustai
     });
   }
 
-  // At t = 11.66s (end of last word "terindah"), previous words and final word must reach 100% (never stuck at ~50%)
+  // At t = 11.66s (end of last word "terindah"), all words must reach 100%
   assert.equal(lastRes.wordProgresses[0], 1);
   assert.equal(lastRes.wordProgresses[1], 1);
   assert.equal(lastRes.wordProgresses[2], 1);
-  assert.equal(lastRes.isLastWordVocalHold, true);
 });
 
-test('isStrictLyricRecordMatch and pickBestSearchMatch reject wrong artist, wrong title, and >10s duration mismatch', () => {
+test('isStrictLyricRecordMatch and pickBestSearchMatch reject wrong artist, wrong title, and >3s duration mismatch', () => {
   const validRecord = {
     trackName: 'Komang',
     artistName: 'Raim Laode',
@@ -505,7 +315,7 @@ test('isStrictLyricRecordMatch and pickBestSearchMatch reject wrong artist, wron
     syncedLyrics: '[00:10.00]Dari kejauhan tergambar cerita tentang kita',
   };
   assert.equal(isStrictLyricRecordMatch(validRecord, 'Komang', 'Raim Laode', 225), true);
-  assert.equal(isStrictLyricRecordMatch(validRecord, 'Komang', 'Raim Laode', 232), true);
+  assert.equal(isStrictLyricRecordMatch(validRecord, 'Komang', 'Raim Laode', 226), false);
 
   // Wrong artist must be rejected even if title & duration match
   assert.equal(

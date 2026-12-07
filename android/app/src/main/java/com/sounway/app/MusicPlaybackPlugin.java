@@ -49,16 +49,86 @@ public class MusicPlaybackPlugin extends Plugin {
             notifyListeners("playbackState", payload);
         };
 
+    private final MusicPlaybackService.ActionListener remoteActionListener = (action, seekPositionMs) -> {
+        JSObject payload = new JSObject();
+        payload.put("action", action);
+        if ("seekTo".equals(action)) {
+            payload.put("positionMs", seekPositionMs);
+            payload.put("positionSec", seekPositionMs / 1000.0d);
+        }
+        notifyListeners("remoteControlAction", payload);
+    };
+
     @Override
     public void load() {
         super.load();
         MusicPlaybackService.setStateListener(serviceStateListener);
+        MusicPlaybackService.addActionListener(remoteActionListener);
     }
 
     @Override
     protected void handleOnDestroy() {
         MusicPlaybackService.setStateListener(null);
+        MusicPlaybackService.removeActionListener(remoteActionListener);
         super.handleOnDestroy();
+    }
+
+    @PluginMethod
+    public void syncPlaybackState(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            call.resolve();
+            return;
+        }
+        boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
+        if (isPlaying) {
+            maybeRequestPostNotificationPermission(context);
+        }
+
+        ArrayList<String> backupUrls = new ArrayList<>();
+        JSArray backupsArr = call.getArray("backupUrls");
+        if (backupsArr != null) {
+            for (int i = 0; i < backupsArr.length(); i++) {
+                try {
+                    String candidate = backupsArr.getString(i);
+                    if (candidate != null && (candidate.startsWith("https://") || candidate.startsWith("http://"))) {
+                        backupUrls.add(candidate);
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+
+        Intent intent = new Intent(context, MusicPlaybackService.class);
+        intent.setAction(MusicPlaybackService.ACTION_SYNC);
+        intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_STREAM_URL, call.getString("streamUrl", ""));
+        intent.putStringArrayListExtra(MusicPlaybackService.EXTRA_BACKUP_URLS, backupUrls);
+        intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, isPlaying);
+        intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
+        intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
+        Float speedObj = call.getFloat("playbackSpeed", 1.0f);
+        intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
+        intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, call.getString("lyricLine", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, call.getString("nextLyricLine", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_WORD, call.getString("lyricWord", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
+        intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, call.getString("engineMode", "native"));
+        intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
+        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
+        JSObject headersObj = call.getObject("headers");
+        if (headersObj != null) {
+            intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
+        }
+
+        startServiceSafely(context, intent);
+        call.resolve();
     }
 
     @PluginMethod
@@ -102,6 +172,8 @@ public class MusicPlaybackPlugin extends Plugin {
         intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
         Float volObj = call.getFloat("volume", 0.8f);
         intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, volObj != null ? volObj : 0.8f);
+        intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
+        intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, "native");
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
@@ -199,10 +271,12 @@ public class MusicPlaybackPlugin extends Plugin {
         if (context != null) {
             String lyric = call.getString("lyric", "");
             String nextLyric = call.getString("nextLyric", "");
+            String lyricWord = call.getString("lyricWord", "");
             Intent intent = new Intent(context, MusicPlaybackService.class);
             intent.setAction(MusicPlaybackService.ACTION_SET_LYRIC);
             intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, lyric != null ? lyric : "");
             intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, nextLyric != null ? nextLyric : "");
+            intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_WORD, lyricWord != null ? lyricWord : "");
             try {
                 context.startService(intent);
             } catch (Exception ignored) {}
