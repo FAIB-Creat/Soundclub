@@ -14,6 +14,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.PixelFormat;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -104,6 +105,7 @@ public class MusicPlaybackService extends Service {
     public interface StateListener {
         void onPlaybackStateChanged(
             String stateName,
+            boolean isPlaying,
             long positionMs,
             long durationMs,
             String streamUrl,
@@ -210,8 +212,7 @@ public class MusicPlaybackService extends Service {
     // Lightweight outside-app Dynamic Island overlay (only when device has no native OEM island)
     private View overlayPillView;
     private ImageView overlayArtView;
-    private TextView overlayTitleView;
-    private TextView overlaySubtitleView;
+    private TextView overlayLineView;
     private ImageButton overlayActionView;
     private boolean overlayAttached = false;
 
@@ -774,7 +775,7 @@ public class MusicPlaybackService extends Service {
             if (streamUrl.contains("c=ANDROID_VR")) {
                 headers.put(
                     "User-Agent",
-                    "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                    "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) Cronet/122.0.6261.105"
                 );
             } else if (streamUrl.contains("c=IOS")) {
                 headers.put(
@@ -1024,6 +1025,7 @@ public class MusicPlaybackService extends Service {
         if (listener == null) return;
         listener.onPlaybackStateChanged(
             stateName,
+            isPlaying,
             estimatedPositionMs(),
             currentDurationMs,
             currentStreamUrl,
@@ -1188,7 +1190,7 @@ public class MusicPlaybackService extends Service {
     }
 
     private void updateOutsideAppOverlay() {
-        mainHandler.post(() -> {
+        Runnable applyOverlay = () -> {
             SharedPreferences prefs = getSharedPreferences(
                 SoundwayBootReceiver.PREFS_NAME,
                 Context.MODE_PRIVATE
@@ -1212,11 +1214,13 @@ public class MusicPlaybackService extends Service {
             if (!overlayAttached) {
                 attachOutsideAppOverlay();
             }
-            if (overlayTitleView != null) {
-                overlayTitleView.setText(currentTitle);
-            }
-            if (overlaySubtitleView != null) {
-                overlaySubtitleView.setText(!currentLyricLine.isEmpty() ? currentLyricLine : currentArtist);
+            if (overlayLineView != null) {
+                String lineText = !currentLyricLine.isEmpty() ? currentLyricLine : currentTitle;
+                CharSequence existing = overlayLineView.getText();
+                if (existing == null || !lineText.equals(existing.toString())) {
+                    overlayLineView.setText(lineText);
+                    overlayLineView.setSelected(true);
+                }
             }
             if (overlayActionView != null) {
                 overlayActionView.setImageResource(
@@ -1227,29 +1231,32 @@ public class MusicPlaybackService extends Service {
             if (overlayArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
                 overlayArtView.setImageBitmap(cachedArtworkBitmap);
             }
-        });
+        };
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyOverlay.run();
+        } else {
+            mainHandler.post(applyOverlay);
+        }
     }
 
     private void attachOutsideAppOverlay() {
         if (overlayAttached || windowManager == null) return;
         try {
-            int padH = dp(12);
-            int padV = dp(7);
             LinearLayout pill = new LinearLayout(this);
             pill.setOrientation(LinearLayout.HORIZONTAL);
             pill.setGravity(Gravity.CENTER_VERTICAL);
-            pill.setPadding(padH, padV, padH, padV);
+            pill.setPadding(dp(6), 0, dp(6), 0);
             pill.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.parseColor("#F50B0B0E"));
-            bg.setCornerRadius(dp(28));
-            bg.setStroke(dp(1), Color.parseColor("#26FFFFFF"));
+            bg.setColor(Color.parseColor("#000000"));
+            bg.setCornerRadius(dp(100));
+            bg.setStroke(dp(1), Color.parseColor("#2C2C32"));
             pill.setBackground(bg);
 
             ImageView art = new ImageView(this);
-            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(30), dp(30));
-            artLp.setMarginEnd(dp(9));
+            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(22), dp(22));
             art.setLayoutParams(artLp);
             art.setScaleType(ImageView.ScaleType.CENTER_CROP);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -1265,34 +1272,31 @@ public class MusicPlaybackService extends Service {
                 art.setImageBitmap(cachedArtworkBitmap);
             }
 
-            LinearLayout textCol = new LinearLayout(this);
-            textCol.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(dp(160), LinearLayout.LayoutParams.WRAP_CONTENT);
-            textCol.setLayoutParams(textLp);
-
-            TextView titleTv = new TextView(this);
-            titleTv.setTextColor(Color.parseColor("#F4F4F5"));
-            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            titleTv.setSingleLine(true);
-            titleTv.setEllipsize(TextUtils.TruncateAt.END);
-
-            TextView subTv = new TextView(this);
-            subTv.setTextColor(Color.parseColor("#B4B4BE"));
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            subTv.setSingleLine(true);
-            subTv.setEllipsize(TextUtils.TruncateAt.END);
-
-            textCol.addView(titleTv);
-            textCol.addView(subTv);
+            TextView lineTv = new TextView(this);
+            LinearLayout.LayoutParams lineLp = new LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            );
+            lineLp.setMarginStart(dp(6));
+            lineLp.setMarginEnd(dp(6));
+            lineTv.setLayoutParams(lineLp);
+            lineTv.setTextColor(Color.parseColor("#FFFFFF"));
+            lineTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            lineTv.setTypeface(Typeface.DEFAULT_BOLD);
+            lineTv.setSingleLine(true);
+            lineTv.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+            lineTv.setMarqueeRepeatLimit(-1);
+            lineTv.setHorizontallyScrolling(true);
+            lineTv.setSelected(true);
 
             ImageButton actionBtn = new ImageButton(this);
-            LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(dp(32), dp(32));
-            actionLp.setMarginStart(dp(6));
+            LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(dp(22), dp(22));
             actionBtn.setLayoutParams(actionLp);
             actionBtn.setBackgroundColor(Color.TRANSPARENT);
             actionBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            actionBtn.setColorFilter(Color.parseColor("#F4F4F5"));
-            actionBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
+            actionBtn.setColorFilter(Color.parseColor("#FFFFFF"));
+            actionBtn.setPadding(dp(2), dp(2), dp(2), dp(2));
             actionBtn.setImageResource(
                 isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play
             );
@@ -1303,7 +1307,7 @@ public class MusicPlaybackService extends Service {
             });
 
             pill.addView(art);
-            pill.addView(textCol);
+            pill.addView(lineTv);
             pill.addView(actionBtn);
 
             pill.setOnClickListener(v -> {
@@ -1320,8 +1324,8 @@ public class MusicPlaybackService extends Service {
                 : WindowManager.LayoutParams.TYPE_PHONE;
 
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                dp(205),
+                dp(34),
                 windowType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -1333,13 +1337,12 @@ public class MusicPlaybackService extends Service {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             }
             lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            lp.y = DeviceIslandDetector.getOverlayTopOffsetPx(this);
+            lp.y = dp(6);
 
             windowManager.addView(pill, lp);
             overlayPillView = pill;
             overlayArtView = art;
-            overlayTitleView = titleTv;
-            overlaySubtitleView = subTv;
+            overlayLineView = lineTv;
             overlayActionView = actionBtn;
             overlayAttached = true;
         } catch (Exception ignored) {
@@ -1354,8 +1357,7 @@ public class MusicPlaybackService extends Service {
         } catch (Exception ignored) {}
         overlayPillView = null;
         overlayArtView = null;
-        overlayTitleView = null;
-        overlaySubtitleView = null;
+        overlayLineView = null;
         overlayActionView = null;
         overlayAttached = false;
     }

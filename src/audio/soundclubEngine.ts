@@ -6,7 +6,9 @@ import {
 } from '../services/lyricsService';
 import { reinforceActiveMediaSession } from '../services/mediaSessionService';
 import {
+  getNativeTakeoverSnapshot,
   isNativeAndroidPlatform,
+  markUserToggleAction,
   pauseNativeStream,
   playNativeStream,
   publishPlaybackProgress,
@@ -3511,6 +3513,71 @@ class SoundclubAudioEngine {
     }, 100);
   }
 
+  private stopAndClearAllHtml5Audio(): void {
+    this.clearStallWatchdog();
+    this.stopYouTubePlayer();
+    for (const channelId of ['A', 'B', 'PLAIN'] as const) {
+      const slot = this.channels[channelId];
+      if (slot) {
+        this.stopAndResetSlot(slot);
+      }
+    }
+  }
+
+  public isNativeAndroidBackend(): boolean {
+    return this.activeBackend === 'native_android';
+  }
+
+  public applyExternalNativeState(playing: boolean): void {
+    if (this.activeBackend !== 'native_android') return;
+    this.userIntentPlay = playing;
+    this.wantsPlay = playing;
+    this.state.isLoading = false;
+    this.state.isPlaying = playing;
+    if (playing) {
+      this.startBackgroundKeepAlive();
+      this.nativeLastTickPerfMs =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.startNativeProgressTicker();
+    } else {
+      this.stopBackgroundKeepAlive();
+      this.stopNativeProgressTicker();
+      this.nativeLastTickPerfMs = 0;
+    }
+    this.emit();
+  }
+
+  public async syncFromNativeSnapshot(): Promise<void> {
+    if (!isNativeAndroidPlatform() || this.activeBackend !== 'native_android') return;
+    const snap = await getNativeTakeoverSnapshot().catch(() => null);
+    if (!snap || !snap.takeoverActive) return;
+
+    const nextPlaying = Boolean(snap.isPlaying);
+    const nextLoading = snap.state === 'LOADING';
+    const nextPos = Math.max(0, (snap.positionMs || 0) / 1000);
+    const nextDur =
+      snap.durationMs > 1000
+        ? snap.durationMs / 1000
+        : this.officialDurationSec || this.currentTrackMeta?.duration || this.state.duration || 210;
+
+    this.userIntentPlay = nextPlaying;
+    this.wantsPlay = nextPlaying;
+    this.state.isPlaying = nextPlaying;
+    this.state.isLoading = nextLoading;
+    this.state.currentTime = nextPos;
+    this.state.duration = nextDur;
+    if (nextPlaying && !nextLoading) {
+      this.nativeLastTickPerfMs =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.startNativeProgressTicker();
+    } else {
+      this.stopNativeProgressTicker();
+      this.nativeLastTickPerfMs = 0;
+    }
+    this.emit();
+    this.emitProgress();
+  }
+
   private handleNativePlaybackEvent(event: NativePlaybackStateEvent): void {
     if (this.activeBackend !== 'native_android') return;
     const durSec =
@@ -3533,32 +3600,44 @@ class SoundclubAudioEngine {
         this.emit();
         break;
       case 'PLAYING': {
+        const nextPlaying = typeof event.isPlaying === 'boolean' ? event.isPlaying : true;
         const wasPlaying = this.state.isPlaying;
         const wasLoading = this.state.isLoading;
         const prevDur = this.state.duration;
         this.state.isLoading = false;
-        this.state.isPlaying = true;
+        this.state.isPlaying = nextPlaying;
+        this.userIntentPlay = nextPlaying;
+        this.wantsPlay = nextPlaying;
         this.state.currentTime = posSec;
         this.state.duration = durSec;
-        this.nativeLastTickPerfMs =
-          typeof performance !== 'undefined' ? performance.now() : Date.now();
-        this.startNativeProgressTicker();
-        if (!wasPlaying || wasLoading || Math.abs(durSec - prevDur) >= 0.5) {
+        if (nextPlaying) {
+          this.nativeLastTickPerfMs =
+            typeof performance !== 'undefined' ? performance.now() : Date.now();
+          this.startNativeProgressTicker();
+        } else {
+          this.stopNativeProgressTicker();
+          this.nativeLastTickPerfMs = 0;
+        }
+        if (wasPlaying !== nextPlaying || wasLoading || Math.abs(durSec - prevDur) >= 0.5) {
           this.emit();
         } else {
           this.emitProgress();
         }
         break;
       }
-      case 'PAUSED':
+      case 'PAUSED': {
+        const nextPlaying = typeof event.isPlaying === 'boolean' ? event.isPlaying : false;
         this.stopNativeProgressTicker();
         this.nativeLastTickPerfMs = 0;
         this.state.isLoading = false;
-        this.state.isPlaying = false;
+        this.state.isPlaying = nextPlaying;
+        this.userIntentPlay = nextPlaying;
+        this.wantsPlay = nextPlaying;
         this.state.currentTime = posSec;
         this.state.duration = durSec;
         this.emit();
         break;
+      }
       case 'ENDED':
         this.stopNativeProgressTicker();
         this.nativeLastTickPerfMs = 0;
@@ -3681,6 +3760,7 @@ class SoundclubAudioEngine {
       if (token !== this.activePlaybackToken) return;
       if (nativeUrls.length > 0) {
         this.activeBackend = 'native_android';
+        this.stopAndClearAllHtml5Audio();
         this.nativeAudioActive = true;
         this.nativeActiveUrl = nativeUrls[0];
         this.nativeLastTickPerfMs = 0;
@@ -3732,9 +3812,14 @@ class SoundclubAudioEngine {
     this.wantsPlay = true;
     this.startBackgroundKeepAlive();
     if (this.activeBackend === 'native_android') {
+      markUserToggleAction();
+      this.stopAndClearAllHtml5Audio();
+      this.state.isPlaying = true;
       this.nativeLastTickPerfMs =
         typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.startNativeProgressTicker();
       resumeNativeStream();
+      this.emit();
       return;
     }
     if (this.ctx && this.ctx.state === 'suspended') {
@@ -4098,6 +4183,8 @@ class SoundclubAudioEngine {
     }
 
     if (this.activeBackend === 'native_android') {
+      markUserToggleAction();
+      this.stopAndClearAllHtml5Audio();
       if (this.state.isPlaying) {
         this.userIntentPlay = false;
         this.wantsPlay = false;
@@ -4110,9 +4197,12 @@ class SoundclubAudioEngine {
         this.userIntentPlay = true;
         this.wantsPlay = true;
         this.startBackgroundKeepAlive();
+        this.state.isPlaying = true;
         this.nativeLastTickPerfMs =
           typeof performance !== 'undefined' ? performance.now() : Date.now();
+        this.startNativeProgressTicker();
         resumeNativeStream();
+        this.emit();
       }
       return;
     }
@@ -4218,6 +4308,8 @@ class SoundclubAudioEngine {
     this.wantsPlay = false;
     this.stopBackgroundKeepAlive();
     if (this.activeBackend === 'native_android') {
+      markUserToggleAction();
+      this.stopAndClearAllHtml5Audio();
       this.stopNativeProgressTicker();
       this.nativeLastTickPerfMs = 0;
       pauseNativeStream();

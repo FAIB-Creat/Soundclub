@@ -9,6 +9,7 @@ export interface NativeMediaActionEvent {
 
 export interface NativePlaybackStateEvent {
   state: 'IDLE' | 'LOADING' | 'PLAYING' | 'PAUSED' | 'ENDED' | 'ERROR';
+  isPlaying?: boolean;
   positionMs: number;
   durationMs: number;
   streamUrl?: string;
@@ -84,7 +85,7 @@ interface MusicPlaybackPluginInterface {
   setCapsuleMode(options: { mode: string }): Promise<void>;
   moveToBackground(): Promise<void>;
   addListener(
-    eventName: 'playbackState',
+    eventName: 'playbackState' | 'playbackStateChanged',
     listenerFunc: (event: NativePlaybackStateEvent) => void
   ): Promise<PluginListenerHandle>;
 }
@@ -108,6 +109,7 @@ const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('So
 
 const NATIVE_FAILOVER_WATCHDOG_MS = 2500;
 const HTML5_LOAD_TIMEOUT_MS = 4500;
+const USER_TOGGLE_GUARD_MS = 450;
 
 export function isNativeAndroidPlatform(): boolean {
   try {
@@ -121,6 +123,11 @@ let lastSyncSig = '';
 let lastPosSyncAt = 0;
 let hasSyncedTrackInSession = false;
 let lastLyricSent = '';
+let lastUserToggleAt = 0;
+
+export function markUserToggleAction(): void {
+  lastUserToggleAt = Date.now();
+}
 
 // --- Dual-Engine Failover State (Native MusicPlayback <-> HTML5 <audio>) ---
 type BridgeEngineMode = 'native' | 'html5';
@@ -228,10 +235,18 @@ function ensureFallbackHtmlAudio(): HTMLAudioElement | null {
 function ensureNativeListenerAttached(): void {
   if (nativeBridgeListenerAttached || !isNativeAndroidPlatform()) return;
   nativeBridgeListenerAttached = true;
-  void MusicPlayback.addListener('playbackState', (event) => {
+  void MusicPlayback.addListener('playbackStateChanged', (event) => {
     if (!event) return;
     // Ignore native events if HTML5 failover already took over for this track
     if (activeEngine !== 'native') {
+      return;
+    }
+
+    // 450ms User-Action Guard: ignore stale async state-flip broadcasts right after a manual tap
+    if (
+      (event.state === 'PLAYING' || event.state === 'PAUSED') &&
+      Date.now() - lastUserToggleAt < USER_TOGGLE_GUARD_MS
+    ) {
       return;
     }
 
@@ -484,6 +499,7 @@ export async function playNativeStream(options: {
 
 export function pauseNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
+  markUserToggleAction();
   clearFailoverWatchdog();
   if (activeEngine === 'html5' && fallbackAudioEl) {
     try {
@@ -493,15 +509,18 @@ export function pauseNativeStream(): void {
     }
     return;
   }
+  stopFallbackHtmlAudio();
   void MusicPlayback.pause().catch(() => {});
 }
 
 export function resumeNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
+  markUserToggleAction();
   if (activeEngine === 'html5' && fallbackAudioEl) {
     void fallbackAudioEl.play().catch(() => {});
     return;
   }
+  stopFallbackHtmlAudio();
   void MusicPlayback.resume().catch(() => {});
 }
 

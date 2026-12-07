@@ -44,6 +44,13 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         notifyServiceForegroundState(true);
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+        if (webView != null) {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('soundway:resume'));",
+                null
+            );
+        }
     }
 
     @Override

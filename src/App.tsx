@@ -58,7 +58,6 @@ import {
 import {
   canDrawOverlayPermission,
   getNativeIslandCapability,
-  getNativeTakeoverSnapshot,
   isNativeAndroidPlatform,
   moveNativeAppToBackground,
   registerNativeMediaActionHandlers,
@@ -1990,12 +1989,20 @@ export default function App() {
       onPlay: () => {
         userIntentPlayRef.current = true;
         shouldAutoPlayRef.current = true;
+        if (soundclubEngine.isNativeAndroidBackend()) {
+          soundclubEngine.applyExternalNativeState(true);
+          return;
+        }
         soundclubEngine.unlockAudioForUserGesture();
         if (!soundclubEngine.getLiveLyricsClock().isPlaying) handleTogglePlay();
       },
       onPause: () => {
         userIntentPlayRef.current = false;
         shouldAutoPlayRef.current = false;
+        if (soundclubEngine.isNativeAndroidBackend()) {
+          soundclubEngine.applyExternalNativeState(false);
+          return;
+        }
         soundclubEngine.setUserIntentPlay(false);
         if (soundclubEngine.getLiveLyricsClock().isPlaying) soundclubEngine.pausePlayback();
       },
@@ -2064,18 +2071,19 @@ export default function App() {
         });
       }
       if (document.visibilityState === 'visible') {
-        void getNativeTakeoverSnapshot().then((snap) => {
-          if (snap && snap.takeoverActive && snap.positionMs > 0) {
-            soundclubEngine.seekTo(snap.positionMs / 1000);
-          }
-        });
+        void soundclubEngine.syncFromNativeSnapshot();
       }
+    };
+    const handleNativeResume = () => {
+      void soundclubEngine.syncFromNativeSnapshot();
     };
     document.addEventListener('visibilitychange', syncBackgroundMediaSession);
     window.addEventListener('blur', syncBackgroundMediaSession);
+    window.addEventListener('soundway:resume', handleNativeResume);
     return () => {
       document.removeEventListener('visibilitychange', syncBackgroundMediaSession);
       window.removeEventListener('blur', syncBackgroundMediaSession);
+      window.removeEventListener('soundway:resume', handleNativeResume);
     };
   }, [engineState.duration]);
 

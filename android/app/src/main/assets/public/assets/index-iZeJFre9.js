@@ -1,4 +1,4 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/EffectsModal-BqDqHwXs.js","assets/vendor_motion-BEVQdJRt.js","assets/rolldown-runtime-IU03mCrw.js","assets/AddToPlaylistModal-DtgrWV-K.js","assets/check-TP-Tncpc.js","assets/PlayerSettingsSheet-B2NA2bNv.js","assets/ReleaseUpdateSheet-Ny3x3zuP.js"])))=>i.map(i=>d[i]);
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/EffectsModal-BH5YjxDM.js","assets/vendor_motion-BEVQdJRt.js","assets/rolldown-runtime-IU03mCrw.js","assets/AddToPlaylistModal-BRuwpTk6.js","assets/check-uI3om6k2.js","assets/PlayerSettingsSheet-B_4lZLdJ.js","assets/ReleaseUpdateSheet-CwyL0m1o.js"])))=>i.map(i=>d[i]);
 import { a as __toESM } from "./rolldown-runtime-IU03mCrw.js";
 import { t as require_client } from "./vendor_react-CITU-kIJ.js";
 import { a as useMotionValue, c as require_react, i as useTransform, o as AnimatePresence, r as useReducedMotion, s as require_jsx_runtime, t as motion } from "./vendor_motion-BEVQdJRt.js";
@@ -2552,6 +2552,7 @@ var MusicPlayback = registerPlugin("MusicPlayback");
 var SoundwayBackground = registerPlugin("SoundwayBackground");
 var NATIVE_FAILOVER_WATCHDOG_MS = 2500;
 var HTML5_LOAD_TIMEOUT_MS = 4500;
+var USER_TOGGLE_GUARD_MS = 450;
 function isNativeAndroidPlatform() {
 	try {
 		return Boolean(Capacitor?.isNativePlatform?.() && Capacitor.getPlatform() === "android");
@@ -2563,6 +2564,10 @@ var lastSyncSig = "";
 var lastPosSyncAt = 0;
 var hasSyncedTrackInSession = false;
 var lastLyricSent = "";
+var lastUserToggleAt = 0;
+function markUserToggleAction() {
+	lastUserToggleAt = Date.now();
+}
 var bridgeSessionSeq = 0;
 var activeEngine = "native";
 var nativeConfirmedPlaying = false;
@@ -2635,9 +2640,10 @@ function ensureFallbackHtmlAudio() {
 function ensureNativeListenerAttached() {
 	if (nativeBridgeListenerAttached || !isNativeAndroidPlatform()) return;
 	nativeBridgeListenerAttached = true;
-	MusicPlayback.addListener("playbackState", (event) => {
+	MusicPlayback.addListener("playbackStateChanged", (event) => {
 		if (!event) return;
 		if (activeEngine !== "native") return;
+		if ((event.state === "PLAYING" || event.state === "PAUSED") && Date.now() - lastUserToggleAt < USER_TOGGLE_GUARD_MS) return;
 		if (event.state === "PLAYING") {
 			nativeConfirmedPlaying = true;
 			clearFailoverWatchdog();
@@ -2816,6 +2822,7 @@ async function playNativeStream(options) {
 }
 function pauseNativeStream() {
 	if (!isNativeAndroidPlatform()) return;
+	markUserToggleAction();
 	clearFailoverWatchdog();
 	if (activeEngine === "html5" && fallbackAudioEl) {
 		try {
@@ -2823,14 +2830,17 @@ function pauseNativeStream() {
 		} catch {}
 		return;
 	}
+	stopFallbackHtmlAudio();
 	MusicPlayback.pause().catch(() => {});
 }
 function resumeNativeStream() {
 	if (!isNativeAndroidPlatform()) return;
+	markUserToggleAction();
 	if (activeEngine === "html5" && fallbackAudioEl) {
 		fallbackAudioEl.play().catch(() => {});
 		return;
 	}
+	stopFallbackHtmlAudio();
 	MusicPlayback.resume().catch(() => {});
 }
 function seekNativeStream(positionSec) {
@@ -5757,6 +5767,62 @@ var SoundclubAudioEngine = class {
 			this.emitProgress();
 		}, 100);
 	}
+	stopAndClearAllHtml5Audio() {
+		this.clearStallWatchdog();
+		this.stopYouTubePlayer();
+		for (const channelId of [
+			"A",
+			"B",
+			"PLAIN"
+		]) {
+			const slot = this.channels[channelId];
+			if (slot) this.stopAndResetSlot(slot);
+		}
+	}
+	isNativeAndroidBackend() {
+		return this.activeBackend === "native_android";
+	}
+	applyExternalNativeState(playing) {
+		if (this.activeBackend !== "native_android") return;
+		this.userIntentPlay = playing;
+		this.wantsPlay = playing;
+		this.state.isLoading = false;
+		this.state.isPlaying = playing;
+		if (playing) {
+			this.startBackgroundKeepAlive();
+			this.nativeLastTickPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+			this.startNativeProgressTicker();
+		} else {
+			this.stopBackgroundKeepAlive();
+			this.stopNativeProgressTicker();
+			this.nativeLastTickPerfMs = 0;
+		}
+		this.emit();
+	}
+	async syncFromNativeSnapshot() {
+		if (!isNativeAndroidPlatform() || this.activeBackend !== "native_android") return;
+		const snap = await getNativeTakeoverSnapshot().catch(() => null);
+		if (!snap || !snap.takeoverActive) return;
+		const nextPlaying = Boolean(snap.isPlaying);
+		const nextLoading = snap.state === "LOADING";
+		const nextPos = Math.max(0, (snap.positionMs || 0) / 1e3);
+		const nextDur = snap.durationMs > 1e3 ? snap.durationMs / 1e3 : this.officialDurationSec || this.currentTrackMeta?.duration || this.state.duration || 210;
+		this.userIntentPlay = nextPlaying;
+		this.wantsPlay = nextPlaying;
+		this.state.isPlaying = nextPlaying;
+		this.state.isLoading = nextLoading;
+		this.state.currentTime = nextPos;
+		this.state.duration = nextDur;
+		if (nextPlaying && !nextLoading) {
+			this.nativeLastTickPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+			this.startNativeProgressTicker();
+		} else {
+			this.stopNativeProgressTicker();
+			this.nativeLastTickPerfMs = 0;
+		}
+		this.emit();
+		this.emitProgress();
+	}
 	handleNativePlaybackEvent(event) {
 		if (this.activeBackend !== "native_android") return;
 		const durSec = event.durationMs > 1e3 ? event.durationMs / 1e3 : this.officialDurationSec || this.currentTrackMeta?.duration || this.state.duration || 210;
@@ -5773,28 +5839,40 @@ var SoundclubAudioEngine = class {
 				this.emit();
 				break;
 			case "PLAYING": {
+				const nextPlaying = typeof event.isPlaying === "boolean" ? event.isPlaying : true;
 				const wasPlaying = this.state.isPlaying;
 				const wasLoading = this.state.isLoading;
 				const prevDur = this.state.duration;
 				this.state.isLoading = false;
-				this.state.isPlaying = true;
+				this.state.isPlaying = nextPlaying;
+				this.userIntentPlay = nextPlaying;
+				this.wantsPlay = nextPlaying;
 				this.state.currentTime = posSec;
 				this.state.duration = durSec;
-				this.nativeLastTickPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-				this.startNativeProgressTicker();
-				if (!wasPlaying || wasLoading || Math.abs(durSec - prevDur) >= .5) this.emit();
+				if (nextPlaying) {
+					this.nativeLastTickPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+					this.startNativeProgressTicker();
+				} else {
+					this.stopNativeProgressTicker();
+					this.nativeLastTickPerfMs = 0;
+				}
+				if (wasPlaying !== nextPlaying || wasLoading || Math.abs(durSec - prevDur) >= .5) this.emit();
 				else this.emitProgress();
 				break;
 			}
-			case "PAUSED":
+			case "PAUSED": {
+				const nextPlaying = typeof event.isPlaying === "boolean" ? event.isPlaying : false;
 				this.stopNativeProgressTicker();
 				this.nativeLastTickPerfMs = 0;
 				this.state.isLoading = false;
-				this.state.isPlaying = false;
+				this.state.isPlaying = nextPlaying;
+				this.userIntentPlay = nextPlaying;
+				this.wantsPlay = nextPlaying;
 				this.state.currentTime = posSec;
 				this.state.duration = durSec;
 				this.emit();
 				break;
+			}
 			case "ENDED":
 				this.stopNativeProgressTicker();
 				this.nativeLastTickPerfMs = 0;
@@ -5879,6 +5957,7 @@ var SoundclubAudioEngine = class {
 			if (token !== this.activePlaybackToken) return;
 			if (nativeUrls.length > 0) {
 				this.activeBackend = "native_android";
+				this.stopAndClearAllHtml5Audio();
 				this.nativeAudioActive = true;
 				this.nativeActiveUrl = nativeUrls[0];
 				this.nativeLastTickPerfMs = 0;
@@ -5921,8 +6000,13 @@ var SoundclubAudioEngine = class {
 		this.wantsPlay = true;
 		this.startBackgroundKeepAlive();
 		if (this.activeBackend === "native_android") {
+			markUserToggleAction();
+			this.stopAndClearAllHtml5Audio();
+			this.state.isPlaying = true;
 			this.nativeLastTickPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+			this.startNativeProgressTicker();
 			resumeNativeStream();
+			this.emit();
 			return;
 		}
 		if (this.ctx && this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
@@ -6190,6 +6274,8 @@ var SoundclubAudioEngine = class {
 	togglePlayPause() {
 		if (this.state.isLoading) return;
 		if (this.activeBackend === "native_android") {
+			markUserToggleAction();
+			this.stopAndClearAllHtml5Audio();
 			if (this.state.isPlaying) {
 				this.userIntentPlay = false;
 				this.wantsPlay = false;
@@ -6202,8 +6288,11 @@ var SoundclubAudioEngine = class {
 				this.userIntentPlay = true;
 				this.wantsPlay = true;
 				this.startBackgroundKeepAlive();
+				this.state.isPlaying = true;
 				this.nativeLastTickPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+				this.startNativeProgressTicker();
 				resumeNativeStream();
+				this.emit();
 			}
 			return;
 		}
@@ -6290,6 +6379,8 @@ var SoundclubAudioEngine = class {
 		this.wantsPlay = false;
 		this.stopBackgroundKeepAlive();
 		if (this.activeBackend === "native_android") {
+			markUserToggleAction();
+			this.stopAndClearAllHtml5Audio();
 			this.stopNativeProgressTicker();
 			this.nativeLastTickPerfMs = 0;
 			pauseNativeStream();
@@ -7195,8 +7286,10 @@ function getTopPreferencesSummary(profile) {
 	};
 }
 // src/services/audioResolver.ts
-var TIER1_TIMEOUT_MS = 5e3;
-var PATH_STEP_TIMEOUT_MS = 2800;
+var TIER1_TIMEOUT_MS = 8500;
+var YOUTUBE_SEARCH_TIMEOUT_MS = 2800;
+var YOUTUBE_PLAYER_TIMEOUT_MS = 6e3;
+var PATH_STEP_TIMEOUT_MS = 3200;
 var RANGE_VERIFY_TIMEOUT_MS = 2e3;
 var MIN_FULL_TRACK_DURATION_MS = 6e4;
 var MIN_FULL_TRACK_DURATION_SEC = 60;
@@ -7212,7 +7305,7 @@ var INNERTUBE_ANDROID_VR_CONTEXT = { client: {
 	hl: "id",
 	gl: "ID"
 } };
-var ANDROID_VR_USER_AGENT = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+var ANDROID_VR_USER_AGENT = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) Cronet/122.0.6261.105";
 var INNERTUBE_IOS_CONTEXT = { client: {
 	clientName: "IOS",
 	clientVersion: "19.29.1",
@@ -7383,26 +7476,19 @@ async function verifyStreamReachable(url, userAgent = WEB_USER_AGENT, referer) {
 		return false;
 	}
 }
-function collectInnerTubeVideoIds(node, out = [], limit = 4) {
-	if (!node || typeof node !== "object" || out.length >= limit) return out;
-	if (Array.isArray(node)) {
-		for (const item of node) {
-			if (out.length >= limit) break;
-			collectInnerTubeVideoIds(item, out, limit);
+function extractVideoIdsFromYouTubeHtml(html, limit = 3) {
+	const ids = [];
+	if (!html) return ids;
+	const regex = /"videoId":"([a-zA-Z0-9_-]{11})"/g;
+	let match;
+	while ((match = regex.exec(html)) !== null) {
+		const vid = match[1];
+		if (vid && !ids.includes(vid)) {
+			ids.push(vid);
+			if (ids.length >= limit) break;
 		}
-		return out;
 	}
-	const record = node;
-	const vr = record.videoRenderer;
-	if (vr && typeof vr.videoId === "string" && vr.videoId.length >= 6) {
-		if (!out.includes(vr.videoId)) out.push(vr.videoId);
-		if (out.length >= limit) return out;
-	}
-	for (const val of Object.values(record)) {
-		if (out.length >= limit) break;
-		if (val && typeof val === "object") collectInnerTubeVideoIds(val, out, limit);
-	}
-	return out;
+	return ids;
 }
 function extractDirectAudioUrlsFromPlayer(data) {
 	if (!data?.streamingData) return null;
@@ -7419,7 +7505,8 @@ function extractDirectAudioUrlsFromPlayer(data) {
 	const audioCandidates = adaptive.filter((f) => {
 		if (!f || typeof f.url !== "string" || !f.url.startsWith("http")) return false;
 		if (f.signatureCipher || f.cipher) return false;
-		if (!(f.mimeType || "").toLowerCase().startsWith("audio/")) return false;
+		const mime = (f.mimeType || "").toLowerCase();
+		if (!(f.itag === 140 || f.itag === 251 || mime.startsWith("audio/"))) return false;
 		return isFullTrackFormat(f);
 	}).sort((a, b) => {
 		const rank = (fmt) => {
@@ -7449,7 +7536,8 @@ var ANDROID_VR_CLIENT_SPEC = {
 	headers: {
 		"User-Agent": ANDROID_VR_USER_AGENT,
 		"X-YouTube-Client-Name": "28",
-		"X-YouTube-Client-Version": "1.56.21"
+		"X-YouTube-Client-Version": "1.56.21",
+		"Content-Type": "application/json"
 	},
 	streamUserAgent: ANDROID_VR_USER_AGENT
 };
@@ -7459,27 +7547,20 @@ var IOS_CLIENT_SPEC = {
 	headers: {
 		"User-Agent": IOS_USER_AGENT,
 		"X-YouTube-Client-Name": "5",
-		"X-YouTube-Client-Version": "19.29.1"
+		"X-YouTube-Client-Version": "19.29.1",
+		"Content-Type": "application/json"
 	},
 	streamUserAgent: IOS_USER_AGENT
 };
 async function queryInnerTubePlayerWithClient(videoId, spec) {
 	const extracted = extractDirectAudioUrlsFromPlayer(await httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
 		context: spec.context,
-		videoId,
-		contentCheckOk: true,
-		racyCheckOk: true
-	}, spec.headers, PATH_STEP_TIMEOUT_MS));
+		videoId
+	}, spec.headers, YOUTUBE_PLAYER_TIMEOUT_MS));
 	if (!extracted || extracted.urls.length === 0) throw new Error(`InnerTube ${spec.name} returned no >60s audio url`);
-	const verifiedUrls = [];
-	for (const candidateUrl of extracted.urls.slice(0, 2)) if (await verifyStreamReachable(candidateUrl, spec.streamUserAgent, "https://www.youtube.com/")) {
-		verifiedUrls.push(candidateUrl);
-		if (verifiedUrls.length >= 2) break;
-	}
-	if (verifiedUrls.length === 0) throw new Error(`InnerTube ${spec.name} audio url failed Range 0-1024 probe`);
 	return {
-		url: verifiedUrls[0],
-		backupUrls: [...verifiedUrls.slice(1), ...extracted.urls.filter((u) => !verifiedUrls.includes(u))],
+		url: extracted.urls[0],
+		backupUrls: extracted.urls.slice(1),
 		source: "youtube_innertube",
 		durationSec: extracted.durationSec,
 		headers: {
@@ -7488,27 +7569,30 @@ async function queryInnerTubePlayerWithClient(videoId, spec) {
 		}
 	};
 }
+async function resolveVideoIdDualClients(videoId) {
+	return await withTimeout(Promise.any([queryInnerTubePlayerWithClient(videoId, ANDROID_VR_CLIENT_SPEC), queryInnerTubePlayerWithClient(videoId, IOS_CLIENT_SPEC)]), YOUTUBE_PLAYER_TIMEOUT_MS);
+}
 /**
-* Tier 1 Path 1: YouTube InnerTube ANDROID_VR Client (bypasses poToken & cipher)
-* Searches videoId via ANDROID_VR and extracts >60s direct audio/mp4 (140) or audio/webm (251).
+* Tier 1 Path 1:
+* Step A: Fetch YouTube search HTML via CapacitorHttp.get and extract first valid 11-char videoId.
+* Step B: Extract unencrypted >60s full-track audio in parallel via ANDROID_VR + IOS clients (6000ms timeout).
 */
 async function resolveFromYouTubeAndroidVr(query, preferredVideoId) {
-	const resolveVideoIdWithFallbackClient = async (videoId) => {
-		try {
-			return await queryInnerTubePlayerWithClient(videoId, ANDROID_VR_CLIENT_SPEC);
-		} catch {
-			return await queryInnerTubePlayerWithClient(videoId, IOS_CLIENT_SPEC);
-		}
-	};
-	if (preferredVideoId && preferredVideoId.trim().length >= 6) try {
-		return await resolveVideoIdWithFallbackClient(preferredVideoId.trim());
+	if (preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())) try {
+		return await resolveVideoIdDualClients(preferredVideoId.trim());
 	} catch {}
-	const videoIds = collectInnerTubeVideoIds(await httpPostJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
-		context: INNERTUBE_ANDROID_VR_CONTEXT,
-		query: /\bofficial audio\b/i.test(query) ? query : `${query} official audio`.trim()
-	}, ANDROID_VR_CLIENT_SPEC.headers, 2200), [], 3);
-	if (videoIds.length === 0) throw new Error("InnerTube ANDROID_VR search returned no videoId");
-	return await Promise.any(videoIds.slice(0, 2).map((vid) => resolveVideoIdWithFallbackClient(vid)));
+	const html = await httpGetText(`https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`, {
+		"User-Agent": WEB_USER_AGENT,
+		"Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8"
+	}, YOUTUBE_SEARCH_TIMEOUT_MS);
+	const videoIds = html ? extractVideoIdsFromYouTubeHtml(html, 3) : [];
+	if (videoIds.length === 0) throw new Error("YouTube HTML search returned no 11-char videoId");
+	try {
+		return await resolveVideoIdDualClients(videoIds[0]);
+	} catch (err) {
+		if (videoIds.length > 1) return await Promise.any(videoIds.slice(1).map((vid) => resolveVideoIdDualClients(vid)));
+		throw err;
+	}
 }
 function readCachedSoundCloudClientId() {
 	try {
@@ -15767,10 +15851,10 @@ var __vitePreload = function preload(baseModule, deps, importerUrl) {
 	});
 };
 // src/App.tsx
-var EffectsModal = (0, import_react.lazy)(() => __vitePreload(() => import("./EffectsModal-BqDqHwXs.js").then((m) => ({ default: m.EffectsModal })), __vite__mapDeps([0,1,2])));
-var AddToPlaylistModal = (0, import_react.lazy)(() => __vitePreload(() => import("./AddToPlaylistModal-DtgrWV-K.js").then((m) => ({ default: m.AddToPlaylistModal })), __vite__mapDeps([3,2,1,4])));
-var PlayerSettingsSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./PlayerSettingsSheet-B2NA2bNv.js").then((m) => ({ default: m.PlayerSettingsSheet })), __vite__mapDeps([5,2,1])));
-var ReleaseUpdateSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./ReleaseUpdateSheet-Ny3x3zuP.js").then((m) => ({ default: m.ReleaseUpdateSheet })), __vite__mapDeps([6,2,1,4])));
+var EffectsModal = (0, import_react.lazy)(() => __vitePreload(() => import("./EffectsModal-BH5YjxDM.js").then((m) => ({ default: m.EffectsModal })), __vite__mapDeps([0,1,2])));
+var AddToPlaylistModal = (0, import_react.lazy)(() => __vitePreload(() => import("./AddToPlaylistModal-BRuwpTk6.js").then((m) => ({ default: m.AddToPlaylistModal })), __vite__mapDeps([3,2,1,4])));
+var PlayerSettingsSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./PlayerSettingsSheet-B_4lZLdJ.js").then((m) => ({ default: m.PlayerSettingsSheet })), __vite__mapDeps([5,2,1])));
+var ReleaseUpdateSheet = (0, import_react.lazy)(() => __vitePreload(() => import("./ReleaseUpdateSheet-CwyL0m1o.js").then((m) => ({ default: m.ReleaseUpdateSheet })), __vite__mapDeps([6,2,1,4])));
 var STORAGE_PLAYLISTS_KEY = "soundway_playlists_v1";
 var STORAGE_HISTORY_KEY = "soundway_search_history_v1";
 var STORAGE_LIKED_KEY = "soundway_liked_v1";
@@ -17031,12 +17115,20 @@ function App() {
 			onPlay: () => {
 				userIntentPlayRef.current = true;
 				shouldAutoPlayRef.current = true;
+				if (soundclubEngine.isNativeAndroidBackend()) {
+					soundclubEngine.applyExternalNativeState(true);
+					return;
+				}
 				soundclubEngine.unlockAudioForUserGesture();
 				if (!soundclubEngine.getLiveLyricsClock().isPlaying) handleTogglePlay();
 			},
 			onPause: () => {
 				userIntentPlayRef.current = false;
 				shouldAutoPlayRef.current = false;
+				if (soundclubEngine.isNativeAndroidBackend()) {
+					soundclubEngine.applyExternalNativeState(false);
+					return;
+				}
 				soundclubEngine.setUserIntentPlay(false);
 				if (soundclubEngine.getLiveLyricsClock().isPlaying) soundclubEngine.pausePlayback();
 			},
@@ -17108,15 +17200,18 @@ function App() {
 					force: true
 				});
 			}
-			if (document.visibilityState === "visible") getNativeTakeoverSnapshot().then((snap) => {
-				if (snap && snap.takeoverActive && snap.positionMs > 0) soundclubEngine.seekTo(snap.positionMs / 1e3);
-			});
+			if (document.visibilityState === "visible") soundclubEngine.syncFromNativeSnapshot();
+		};
+		const handleNativeResume = () => {
+			soundclubEngine.syncFromNativeSnapshot();
 		};
 		document.addEventListener("visibilitychange", syncBackgroundMediaSession);
 		window.addEventListener("blur", syncBackgroundMediaSession);
+		window.addEventListener("soundway:resume", handleNativeResume);
 		return () => {
 			document.removeEventListener("visibilitychange", syncBackgroundMediaSession);
 			window.removeEventListener("blur", syncBackgroundMediaSession);
+			window.removeEventListener("soundway:resume", handleNativeResume);
 		};
 	}, [engineState.duration]);
 	const renderPipWindowContent = (0, import_react.useCallback)((pipWin) => {

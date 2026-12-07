@@ -15,8 +15,10 @@ export interface ResolvedAudioStream {
   headers?: Record<string, string>;
 }
 
-const TIER1_TIMEOUT_MS = 5000;
-const PATH_STEP_TIMEOUT_MS = 2800;
+const TIER1_TIMEOUT_MS = 8500;
+const YOUTUBE_SEARCH_TIMEOUT_MS = 2800;
+const YOUTUBE_PLAYER_TIMEOUT_MS = 6000;
+const PATH_STEP_TIMEOUT_MS = 3200;
 const RANGE_VERIFY_TIMEOUT_MS = 2000;
 const MIN_FULL_TRACK_DURATION_MS = 60_000;
 const MIN_FULL_TRACK_DURATION_SEC = 60;
@@ -38,7 +40,7 @@ const INNERTUBE_ANDROID_VR_CONTEXT = {
 };
 
 const ANDROID_VR_USER_AGENT =
-  'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+  'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) Cronet/122.0.6261.105';
 
 const INNERTUBE_IOS_CONTEXT = {
   client: {
@@ -258,32 +260,19 @@ async function verifyStreamReachable(
   }
 }
 
-function collectInnerTubeVideoIds(node: unknown, out: string[] = [], limit = 4): string[] {
-  if (!node || typeof node !== 'object' || out.length >= limit) return out;
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      if (out.length >= limit) break;
-      collectInnerTubeVideoIds(item, out, limit);
-    }
-    return out;
-  }
-
-  const record = node as Record<string, unknown>;
-  const vr = record.videoRenderer as Record<string, unknown> | undefined;
-  if (vr && typeof vr.videoId === 'string' && vr.videoId.length >= 6) {
-    if (!out.includes(vr.videoId)) {
-      out.push(vr.videoId);
-    }
-    if (out.length >= limit) return out;
-  }
-
-  for (const val of Object.values(record)) {
-    if (out.length >= limit) break;
-    if (val && typeof val === 'object') {
-      collectInnerTubeVideoIds(val, out, limit);
+function extractVideoIdsFromYouTubeHtml(html: string, limit = 3): string[] {
+  const ids: string[] = [];
+  if (!html) return ids;
+  const regex = /"videoId":"([a-zA-Z0-9_-]{11})"/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(html)) !== null) {
+    const vid = match[1];
+    if (vid && !ids.includes(vid)) {
+      ids.push(vid);
+      if (ids.length >= limit) break;
     }
   }
-  return out;
+  return ids;
 }
 
 interface InnerTubeFormat {
@@ -342,7 +331,9 @@ function extractDirectAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null):
       if (!f || typeof f.url !== 'string' || !f.url.startsWith('http')) return false;
       if (f.signatureCipher || f.cipher) return false;
       const mime = (f.mimeType || '').toLowerCase();
-      if (!mime.startsWith('audio/')) return false;
+      const isAudioTarget =
+        f.itag === 140 || f.itag === 251 || mime.startsWith('audio/');
+      if (!isAudioTarget) return false;
       return isFullTrackFormat(f);
     })
     .sort((a, b) => {
@@ -390,6 +381,7 @@ const ANDROID_VR_CLIENT_SPEC: InnerTubeClientSpec = {
     'User-Agent': ANDROID_VR_USER_AGENT,
     'X-YouTube-Client-Name': '28',
     'X-YouTube-Client-Version': '1.56.21',
+    'Content-Type': 'application/json',
   },
   streamUserAgent: ANDROID_VR_USER_AGENT,
 };
@@ -401,6 +393,7 @@ const IOS_CLIENT_SPEC: InnerTubeClientSpec = {
     'User-Agent': IOS_USER_AGENT,
     'X-YouTube-Client-Name': '5',
     'X-YouTube-Client-Version': '19.29.1',
+    'Content-Type': 'application/json',
   },
   streamUserAgent: IOS_USER_AGENT,
 };
@@ -414,40 +407,18 @@ async function queryInnerTubePlayerWithClient(
     {
       context: spec.context,
       videoId,
-      contentCheckOk: true,
-      racyCheckOk: true,
     },
     spec.headers,
-    PATH_STEP_TIMEOUT_MS
+    YOUTUBE_PLAYER_TIMEOUT_MS
   );
   const extracted = extractDirectAudioUrlsFromPlayer(playerData);
   if (!extracted || extracted.urls.length === 0) {
     throw new Error(`InnerTube ${spec.name} returned no >60s audio url`);
   }
 
-  const verifiedUrls: string[] = [];
-  for (const candidateUrl of extracted.urls.slice(0, 2)) {
-    const ok = await verifyStreamReachable(
-      candidateUrl,
-      spec.streamUserAgent,
-      'https://www.youtube.com/'
-    );
-    if (ok) {
-      verifiedUrls.push(candidateUrl);
-      if (verifiedUrls.length >= 2) break;
-    }
-  }
-
-  if (verifiedUrls.length === 0) {
-    throw new Error(`InnerTube ${spec.name} audio url failed Range 0-1024 probe`);
-  }
-
   return {
-    url: verifiedUrls[0],
-    backupUrls: [
-      ...verifiedUrls.slice(1),
-      ...extracted.urls.filter((u) => !verifiedUrls.includes(u)),
-    ],
+    url: extracted.urls[0],
+    backupUrls: extracted.urls.slice(1),
     source: 'youtube_innertube',
     durationSec: extracted.durationSec,
     headers: {
@@ -457,50 +428,58 @@ async function queryInnerTubePlayerWithClient(
   };
 }
 
+async function resolveVideoIdDualClients(videoId: string): Promise<ResolvedAudioStream> {
+  return await withTimeout(
+    Promise.any([
+      queryInnerTubePlayerWithClient(videoId, ANDROID_VR_CLIENT_SPEC),
+      queryInnerTubePlayerWithClient(videoId, IOS_CLIENT_SPEC),
+    ]),
+    YOUTUBE_PLAYER_TIMEOUT_MS
+  );
+}
+
 /**
- * Tier 1 Path 1: YouTube InnerTube ANDROID_VR Client (bypasses poToken & cipher)
- * Searches videoId via ANDROID_VR and extracts >60s direct audio/mp4 (140) or audio/webm (251).
+ * Tier 1 Path 1:
+ * Step A: Fetch YouTube search HTML via CapacitorHttp.get and extract first valid 11-char videoId.
+ * Step B: Extract unencrypted >60s full-track audio in parallel via ANDROID_VR + IOS clients (6000ms timeout).
  */
 async function resolveFromYouTubeAndroidVr(
   query: string,
   preferredVideoId?: string
 ): Promise<ResolvedAudioStream> {
-  const resolveVideoIdWithFallbackClient = async (videoId: string): Promise<ResolvedAudioStream> => {
+  if (preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())) {
     try {
-      return await queryInnerTubePlayerWithClient(videoId, ANDROID_VR_CLIENT_SPEC);
+      return await resolveVideoIdDualClients(preferredVideoId.trim());
     } catch {
-      return await queryInnerTubePlayerWithClient(videoId, IOS_CLIENT_SPEC);
-    }
-  };
-
-  if (preferredVideoId && preferredVideoId.trim().length >= 6) {
-    try {
-      return await resolveVideoIdWithFallbackClient(preferredVideoId.trim());
-    } catch {
-      // Fall through to InnerTube ANDROID_VR search
+      // Fall through to HTML videoId search lookup
     }
   }
 
-  const searchQuery = /\bofficial audio\b/i.test(query) ? query : `${query} official audio`.trim();
-
-  const searchData = await httpPostJson<Record<string, unknown>>(
-    'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+  const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+  const html = await httpGetText(
+    searchUrl,
     {
-      context: INNERTUBE_ANDROID_VR_CONTEXT,
-      query: searchQuery,
+      'User-Agent': WEB_USER_AGENT,
+      'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8',
     },
-    ANDROID_VR_CLIENT_SPEC.headers,
-    2200
+    YOUTUBE_SEARCH_TIMEOUT_MS
   );
 
-  const videoIds = collectInnerTubeVideoIds(searchData, [], 3);
+  const videoIds = html ? extractVideoIdsFromYouTubeHtml(html, 3) : [];
   if (videoIds.length === 0) {
-    throw new Error('InnerTube ANDROID_VR search returned no videoId');
+    throw new Error('YouTube HTML search returned no 11-char videoId');
   }
 
-  return await Promise.any(
-    videoIds.slice(0, 2).map((vid) => resolveVideoIdWithFallbackClient(vid))
-  );
+  try {
+    return await resolveVideoIdDualClients(videoIds[0]);
+  } catch (err) {
+    if (videoIds.length > 1) {
+      return await Promise.any(
+        videoIds.slice(1).map((vid) => resolveVideoIdDualClients(vid))
+      );
+    }
+    throw err;
+  }
 }
 
 function readCachedSoundCloudClientId(): string | null {

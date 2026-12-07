@@ -34,15 +34,17 @@ public class MusicPlaybackPlugin extends Plugin {
     private volatile boolean requestedNotificationPermission = false;
 
     private final MusicPlaybackService.StateListener serviceStateListener =
-        (stateName, positionMs, durationMs, streamUrl, errorMsg) -> {
+        (stateName, isPlaying, positionMs, durationMs, streamUrl, errorMsg) -> {
             JSObject payload = new JSObject();
             payload.put("state", stateName);
+            payload.put("isPlaying", isPlaying);
             payload.put("positionMs", positionMs);
             payload.put("durationMs", durationMs);
             payload.put("streamUrl", streamUrl != null ? streamUrl : "");
             if (errorMsg != null && !errorMsg.isEmpty()) {
                 payload.put("error", errorMsg);
             }
+            notifyListeners("playbackStateChanged", payload);
             notifyListeners("playbackState", payload);
         };
 
