@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import Hls from 'hls.js';
 import type { Track } from '../types/music';
 import { syncMediaSessionMetadata, syncMediaSessionPosition } from './mediaSessionService';
 
@@ -167,8 +168,25 @@ let sessionPositionSec = 0;
 let sessionVolume = 0.8;
 let sessionPlaybackSpeed = 1;
 let fallbackAudioEl: HTMLAudioElement | null = null;
+let fallbackHlsInstance: Hls | null = null;
 let htmlAudioUnlocked = false;
 let nativeBridgeListenerAttached = false;
+
+function isPreviewStreamUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('itunes.apple.com') ||
+    lower.includes('audio-ssl.itunes.apple.com') ||
+    lower.includes('dzcdn.net') ||
+    lower.includes('cdnt-preview') ||
+    lower.includes('cdns-preview')
+  );
+}
+
+function isHlsStreamUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return lower.includes('.m3u8') || lower.includes('manifest/hls') || lower.includes('hls_playlist');
+}
 
 function formatUrlHost(rawUrl: string): string {
   try {
@@ -259,9 +277,21 @@ function clearHtmlStallWatchdog(): void {
   }
 }
 
+function destroyFallbackHls(): void {
+  if (fallbackHlsInstance) {
+    try {
+      fallbackHlsInstance.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+    fallbackHlsInstance = null;
+  }
+}
+
 function stopFallbackHtmlAudio(): void {
   clearHtmlLoadTimeout();
   clearHtmlStallWatchdog();
+  destroyFallbackHls();
   if (!fallbackAudioEl) return;
   try {
     fallbackAudioEl.onloadedmetadata = null;
@@ -289,7 +319,7 @@ function ensureFallbackHtmlAudio(): HTMLAudioElement | null {
     audio.preload = 'auto';
     audio.muted = false;
     audio.volume = 1.0;
-    // Never set crossOrigin on failover HTML5 audio so JioSaavn/SoundCloud/Deezer/iTunes/CDN streams always load cleanly
+    // Never set crossOrigin on failover HTML5 audio so JioSaavn/SoundCloud/YouTube/Bilibili CDN streams always load cleanly
     audio.removeAttribute('crossorigin');
     fallbackAudioEl = audio;
   }
@@ -448,6 +478,10 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
 
   audio.onloadedmetadata = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration < 75) {
+      handleFailure(`Rejected <75s preview stream (${Math.round(audio.duration)}s)`);
+      return;
+    }
     if (Number.isFinite(audio.duration) && audio.duration > 1) {
       sessionDurationSec = audio.duration;
     }
@@ -533,24 +567,56 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
   audio.onerror = () => handleFailure('HTMLAudio element error');
 
   try {
+    destroyFallbackHls();
     audio.pause();
     audio.muted = false;
     audio.volume = sessionVolume <= 0 ? 0 : Math.max(0.05, Math.min(1, sessionVolume || 1.0));
     audio.playbackRate = sessionPlaybackSpeed > 0 ? sessionPlaybackSpeed : 1;
-    audio.src = targetUrl;
-    audio.load();
+
+    const triggerHtml5Play = () => {
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err || 'HTMLAudio play rejected');
+          if (audio.error || (err instanceof Error && err.name !== 'AbortError')) {
+            handleFailure(msg);
+          }
+        });
+      }
+    };
+
     htmlLoadTimeoutTimer = window.setTimeout(
       () => handleFailure(`HTMLAudio timeout ${HTML5_LOAD_TIMEOUT_MS}ms`),
       HTML5_LOAD_TIMEOUT_MS
     );
-    const playPromise = audio.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err || 'HTMLAudio play rejected');
-        if (audio.error || (err instanceof Error && err.name !== 'AbortError')) {
-          handleFailure(msg);
+
+    if (
+      isHlsStreamUrl(targetUrl) &&
+      !audio.canPlayType('application/vnd.apple.mpegurl') &&
+      Hls.isSupported()
+    ) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        maxBufferLength: 24,
+      });
+      fallbackHlsInstance = hls;
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (data?.fatal) {
+          destroyFallbackHls();
+          handleFailure(`HLS fatal error: ${data.type || 'network'}`);
         }
       });
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+        triggerHtml5Play();
+      });
+      hls.loadSource(targetUrl);
+      hls.attachMedia(audio);
+    } else {
+      audio.src = targetUrl;
+      audio.load();
+      triggerHtml5Play();
     }
   } catch (err) {
     handleFailure(err instanceof Error ? err.message : 'HTMLAudio exception');
@@ -704,7 +770,7 @@ export async function playNativeStream(options: {
 
   const uniqueCandidates: string[] = [];
   for (const u of [options.url, ...(options.backupUrls || [])]) {
-    if (u && /^https?:\/\//i.test(u) && !uniqueCandidates.includes(u)) {
+    if (u && /^https?:\/\//i.test(u) && !isPreviewStreamUrl(u) && !uniqueCandidates.includes(u)) {
       uniqueCandidates.push(u);
     }
   }

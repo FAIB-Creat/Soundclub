@@ -8,9 +8,12 @@ export type ResolvedAudioSource =
   | 'audius'
   | 'invidious'
   | 'netease'
-  | 'piped'
-  | 'itunes'
-  | 'deezer';
+  | 'piped';
+
+export interface SkipSegment {
+  start: number;
+  end: number;
+}
 
 export interface ResolvedAudioStream {
   primaryUrl: string;
@@ -21,17 +24,41 @@ export interface ResolvedAudioStream {
   durationSec?: number;
   headers?: Record<string, string>;
   headersByUrl?: Record<string, Record<string, string>>;
+  skipSegments?: SkipSegment[];
 }
 
-const STEP_A_TIMEOUT_MS = 2500;
-const STEP_B_TIMEOUT_MS = 5500;
-const STEP_B_COLLECT_GRACE_MS = 380;
-const YOUTUBE_SEARCH_TIMEOUT_MS = 2600;
-const YOUTUBE_PLAYER_TIMEOUT_MS = 3200;
+export interface ResolveAudioOptions {
+  expectedTitle?: string;
+  expectedDurationSec?: number | null;
+}
+
+const STEP_B_TIMEOUT_MS = 5000;
+const STEP_B_COLLECT_GRACE_MS = 250;
+const YOUTUBE_SEARCH_TIMEOUT_MS = 2400;
+const YOUTUBE_PLAYER_TIMEOUT_MS = 3000;
 const PATH_STEP_TIMEOUT_MS = 3000;
-const RANGE_VERIFY_TIMEOUT_MS = 2200;
-const MIN_FULL_TRACK_DURATION_MS = 90_000;
-const MIN_FULL_TRACK_DURATION_SEC = 90;
+const RANGE_VERIFY_TIMEOUT_MS = 2000;
+const SPONSORBLOCK_TIMEOUT_MS = 1400;
+const MIN_FULL_TRACK_DURATION_MS = 75_000;
+const MIN_FULL_TRACK_DURATION_SEC = 75;
+const MAX_FULL_TRACK_DURATION_SEC = 480;
+const MAX_FULL_TRACK_DURATION_MS = 480_000;
+const MAX_DURATION_DELTA_SEC = 20;
+
+const FORBIDDEN_VARIANT_KEYWORDS = [
+  'cover',
+  'karaoke',
+  'instrumental',
+  'slowed',
+  'reverb',
+  'sped up',
+  'nightcore',
+  '8d',
+  'live',
+  'remix',
+  'koplo',
+  'jedag',
+] as const;
 
 const INVIDIOUS_PROXIED_INSTANCES = [
   'https://inv.nadeko.net',
@@ -343,15 +370,85 @@ function getHeaderCaseInsensitive(
   return '';
 }
 
-function isMediaContentType(contentTypeRaw: string): boolean {
+function isPreviewAudioHostOrUrl(rawUrl: string): boolean {
+  const lower = (rawUrl || '').toLowerCase();
+  return (
+    lower.includes('itunes.apple.com') ||
+    lower.includes('audio-ssl.itunes.apple.com') ||
+    lower.includes('dzcdn.net') ||
+    lower.includes('cdnt-preview') ||
+    lower.includes('cdns-preview')
+  );
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function isValidStudioMatch(
+  candidateTitle: string,
+  candidateDurationSec: number | null | undefined,
+  requestedTitle: string,
+  expectedDurationSec?: number | null
+): boolean {
+  const dur =
+    typeof candidateDurationSec === 'number' && Number.isFinite(candidateDurationSec)
+      ? Math.round(candidateDurationSec)
+      : 0;
+
+  if (dur > 0 && (dur < MIN_FULL_TRACK_DURATION_SEC || dur > MAX_FULL_TRACK_DURATION_SEC)) {
+    return false;
+  }
+
+  if (
+    dur > 0 &&
+    typeof expectedDurationSec === 'number' &&
+    Number.isFinite(expectedDurationSec) &&
+    expectedDurationSec >= MIN_FULL_TRACK_DURATION_SEC &&
+    expectedDurationSec <= MAX_FULL_TRACK_DURATION_SEC
+  ) {
+    if (Math.abs(dur - Math.round(expectedDurationSec)) > MAX_DURATION_DELTA_SEC) {
+      return false;
+    }
+  }
+
+  const candLower = (candidateTitle || '').toLowerCase();
+  const reqLower = (requestedTitle || '').toLowerCase();
+
+  for (const kw of FORBIDDEN_VARIANT_KEYWORDS) {
+    const re = new RegExp(`\\b${escapeRegExp(kw)}\\b`, 'i');
+    if (re.test(candLower) && !re.test(reqLower)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isHlsPlaylistUrl(rawUrl: string): boolean {
+  const lower = (rawUrl || '').toLowerCase();
+  return (
+    lower.includes('.m3u8') ||
+    lower.includes('/playlist/') ||
+    lower.includes('manifest.googlevideo.com/api/manifest/hls')
+  );
+}
+
+function isMediaContentType(contentTypeRaw: string, url = ''): boolean {
   const ct = contentTypeRaw.trim().toLowerCase();
   if (!ct) return true;
-  if (
-    ct.includes('text/html') ||
-    ct.includes('application/json') ||
-    ct.includes('text/plain')
-  ) {
+  if (ct.includes('text/html') || ct.includes('application/json')) {
     return false;
+  }
+  if (
+    ct.includes('mpegurl') ||
+    ct.includes('x-mpegurl') ||
+    ct.includes('vnd.apple.mpegurl')
+  ) {
+    return true;
+  }
+  if (ct.includes('text/plain')) {
+    return isHlsPlaylistUrl(url);
   }
   return (
     ct.startsWith('audio/') ||
@@ -368,9 +465,13 @@ async function verifyStreamReachable(
   if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) {
     return false;
   }
+  if (isPreviewAudioHostOrUrl(url)) {
+    return false;
+  }
 
+  const isHls = isHlsPlaylistUrl(url);
   const reqHeaders: Record<string, string> = {
-    Range: 'bytes=0-2048',
+    ...(isHls ? {} : { Range: 'bytes=0-2048' }),
     'User-Agent': WEB_USER_AGENT,
     ...headers,
   };
@@ -388,7 +489,7 @@ async function verifyStreamReachable(
       );
       if (res.status !== 200 && res.status !== 206) return false;
       const ct = getHeaderCaseInsensitive(res.headers as Record<string, string>, 'content-type');
-      return isMediaContentType(ct);
+      return isMediaContentType(ct, url);
     } catch {
       return false;
     }
@@ -412,7 +513,7 @@ async function verifyStreamReachable(
         // ignore cancel errors
       }
       if (res.status !== 200 && res.status !== 206) return false;
-      if (finalUrl.includes('music.163.com/404') || !isMediaContentType(ct)) return false;
+      if (finalUrl.includes('music.163.com/404') || !isMediaContentType(ct, finalUrl)) return false;
       return true;
     } catch {
       return false;
@@ -453,12 +554,13 @@ function buildResolvedStream(
   source: ResolvedAudioSource,
   durationSec?: number,
   headers?: Record<string, string>,
-  headersByUrl?: Record<string, Record<string, string>>
+  headersByUrl?: Record<string, Record<string, string>>,
+  skipSegments?: SkipSegment[]
 ): ResolvedAudioStream {
   const uniqueUrls: string[] = [];
   for (const raw of urls) {
     const u = (raw || '').trim();
-    if (u && /^https?:\/\//i.test(u) && !uniqueUrls.includes(u)) {
+    if (u && /^https?:\/\//i.test(u) && !isPreviewAudioHostOrUrl(u) && !uniqueUrls.includes(u)) {
       uniqueUrls.push(u);
     }
   }
@@ -483,93 +585,55 @@ function buildResolvedStream(
     ...(durationSec && durationSec > 0 ? { durationSec } : {}),
     ...(headers ? { headers } : {}),
     ...(Object.keys(resolvedHeadersByUrl).length > 0 ? { headersByUrl: resolvedHeadersByUrl } : {}),
+    ...(skipSegments && skipSegments.length > 0 ? { skipSegments } : {}),
   };
 }
 
 /**
- * Step A — Guaranteed Instant Backup (iTunes Indonesia + Deezer, 2500ms timeout).
- * Always secured first in parallel with Step B so playback NEVER fails with empty URLs.
+ * Lightweight SponsorBlock `music_offtopic` lookup to skip MV intros/outros without Web Audio FFT.
  */
-async function resolveFromItunesIndonesia(query: string): Promise<ResolvedAudioStream | null> {
+export async function fetchSponsorBlockSegments(videoId?: string): Promise<SkipSegment[]> {
+  const cleanId = (videoId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(cleanId)) return [];
   try {
-    const endpoint = `https://itunes.apple.com/search?term=${encodeURIComponent(
-      query
-    )}&country=ID&media=music&entity=song&limit=3`;
-    const itunesData = await httpGetJson<{
-      results?: Array<{ previewUrl?: string; trackTimeMillis?: number }>;
-    }>(endpoint, STEP_A_TIMEOUT_MS);
-
-    const results = Array.isArray(itunesData?.results) ? itunesData.results : [];
-    const itunesUrls = results
-      .map((r) => (r.previewUrl || '').trim())
-      .filter((u) => /^https?:\/\//i.test(u));
-
-    if (itunesUrls.length === 0) return null;
-
-    const firstMatch = results.find((r) => Boolean(r.previewUrl));
-    const durSec = firstMatch?.trackTimeMillis
-      ? Math.round(firstMatch.trackTimeMillis / 1000)
-      : undefined;
-    return buildResolvedStream(itunesUrls, 'itunes', durSec, { 'User-Agent': WEB_USER_AGENT });
-  } catch {
-    return null;
-  }
-}
-
-async function resolveFromDeezer(query: string): Promise<ResolvedAudioStream | null> {
-  try {
-    const endpoint = `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=3`;
-    const data = await httpGetJson<{
-      data?: Array<{
-        preview?: string;
-        duration?: number;
-      }>;
-    }>(endpoint, STEP_A_TIMEOUT_MS);
-
-    const items = Array.isArray(data?.data) ? data.data : [];
-    const previews = items
-      .map((item) => (item.preview || '').trim().replace(/^http:\/\//i, 'https://'))
-      .filter((u) => /^https?:\/\//i.test(u));
-
-    if (previews.length === 0) return null;
-
-    const rawDur = Number(items[0]?.duration);
-    const durSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : undefined;
-    return buildResolvedStream(previews, 'deezer', durSec, { 'User-Agent': WEB_USER_AGENT });
-  } catch {
-    return null;
-  }
-}
-
-async function resolveStepAGuaranteedBackups(query: string): Promise<ResolvedAudioStream[]> {
-  try {
-    const settled = await withTimeout(
-      Promise.allSettled([
-        resolveFromItunesIndonesia(query),
-        resolveFromDeezer(query),
-      ]),
-      STEP_A_TIMEOUT_MS
+    const url = `https://sponsor.ajay.app/api/skipSegments?videoID=${encodeURIComponent(
+      cleanId
+    )}&category=music_offtopic`;
+    const rows = await httpGetJson<Array<{ segment?: [number, number] }>>(
+      url,
+      SPONSORBLOCK_TIMEOUT_MS
     );
-    const out: ResolvedAudioStream[] = [];
-    for (const r of settled) {
-      if (r.status === 'fulfilled' && r.value?.primaryUrl) {
-        out.push(r.value);
+    if (!Array.isArray(rows)) return [];
+    const out: SkipSegment[] = [];
+    for (const row of rows) {
+      const seg = row?.segment;
+      if (
+        Array.isArray(seg) &&
+        seg.length >= 2 &&
+        typeof seg[0] === 'number' &&
+        typeof seg[1] === 'number' &&
+        Number.isFinite(seg[0]) &&
+        Number.isFinite(seg[1]) &&
+        seg[1] > seg[0] + 0.5
+      ) {
+        out.push({ start: Math.max(0, seg[0]), end: Math.max(0, seg[1]) });
       }
     }
-    return out;
+    return out.sort((a, b) => a.start - b.start);
   } catch {
     return [];
   }
 }
 
 /**
- * Step B Source 1:
+ * Full-Track Source 1:
  * Invidious Proxied Full-Track (`local=true` bypasses YouTube IP/poToken block).
  */
 async function resolveFromSingleInvidiousProxied(
   instance: string,
   query: string,
-  preferredVideoId?: string
+  preferredVideoId?: string,
+  opts?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream> {
   try {
     let targetVideoId =
@@ -580,18 +644,26 @@ async function resolveFromSingleInvidiousProxied(
 
     if (!targetVideoId) {
       const results = await httpGetJson<
-        Array<{ videoId?: string; lengthSeconds?: number }>
+        Array<{ videoId?: string; title?: string; lengthSeconds?: number }>
       >(
         `${instance}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
         PATH_STEP_TIMEOUT_MS
       );
       const list = Array.isArray(results) ? results : [];
+      const requestedTitle = opts?.expectedTitle || query;
       const match = list.find(
         (item) =>
           item?.videoId &&
           /^[a-zA-Z0-9_-]{11}$/.test(item.videoId) &&
           typeof item.lengthSeconds === 'number' &&
-          item.lengthSeconds > MIN_FULL_TRACK_DURATION_SEC
+          item.lengthSeconds >= MIN_FULL_TRACK_DURATION_SEC &&
+          item.lengthSeconds <= MAX_FULL_TRACK_DURATION_SEC &&
+          isValidStudioMatch(
+            item.title || '',
+            item.lengthSeconds,
+            requestedTitle,
+            opts?.expectedDurationSec
+          )
       );
       if (match?.videoId) {
         targetVideoId = match.videoId;
@@ -600,7 +672,7 @@ async function resolveFromSingleInvidiousProxied(
     }
 
     if (!targetVideoId) {
-      throw new Error(`No >90s Invidious hit on ${instance}`);
+      throw new Error(`No studio Invidious hit on ${instance}`);
     }
 
     const proxied140 = `${instance}/latest_version?id=${encodeURIComponent(
@@ -617,11 +689,15 @@ async function resolveFromSingleInvidiousProxied(
       }
     }
 
+    const skipSegments = await fetchSponsorBlockSegments(targetVideoId);
+
     return buildResolvedStream(
       [proxied140, proxied18],
       'invidious',
-      lengthSec > MIN_FULL_TRACK_DURATION_SEC ? lengthSec : undefined,
-      { 'User-Agent': WEB_USER_AGENT }
+      lengthSec >= MIN_FULL_TRACK_DURATION_SEC ? lengthSec : undefined,
+      { 'User-Agent': WEB_USER_AGENT },
+      undefined,
+      skipSegments
     );
   } catch (err) {
     throw err instanceof Error ? err : new Error(String(err));
@@ -630,12 +706,13 @@ async function resolveFromSingleInvidiousProxied(
 
 async function resolveFromInvidiousProxiedPool(
   query: string,
-  preferredVideoId?: string
+  preferredVideoId?: string,
+  opts?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream | null> {
   try {
     return await Promise.any(
       INVIDIOUS_PROXIED_INSTANCES.map((instance) =>
-        resolveFromSingleInvidiousProxied(instance, query, preferredVideoId)
+        resolveFromSingleInvidiousProxied(instance, query, preferredVideoId, opts)
       )
     );
   } catch {
@@ -644,18 +721,22 @@ async function resolveFromInvidiousProxiedPool(
 }
 
 /**
- * Step B Source 2:
- * Audius Open Streaming API (duration > 90s).
+ * Full-Track Source 2:
+ * Audius Open Streaming API (75s..480s studio tracks).
  */
-async function resolveFromAudiusApi(query: string): Promise<ResolvedAudioStream | null> {
+async function resolveFromAudiusApi(
+  query: string,
+  opts?: ResolveAudioOptions
+): Promise<ResolvedAudioStream | null> {
   const queryTokens = normalizeQueryTokens(query);
+  const requestedTitle = opts?.expectedTitle || query;
   const endpoints = [
     `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(
       query
-    )}&limit=3`,
+    )}&limit=5`,
     `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(
       query
-    )}&limit=3&app_name=Soundway`,
+    )}&limit=5&app_name=Soundway`,
   ];
 
   for (const endpoint of endpoints) {
@@ -675,8 +756,12 @@ async function resolveFromAudiusApi(query: string): Promise<ResolvedAudioStream 
           (item) =>
             Boolean(item?.id) &&
             typeof item.duration === 'number' &&
-            item.duration > MIN_FULL_TRACK_DURATION_SEC &&
-            item.duration <= 660
+            isValidStudioMatch(
+              item.title || '',
+              item.duration,
+              requestedTitle,
+              opts?.expectedDurationSec
+            )
         )
         .map((item) => {
           const meta = `${item.title || ''} ${item.user?.name || ''}`.toLowerCase();
@@ -684,16 +769,11 @@ async function resolveFromAudiusApi(query: string): Promise<ResolvedAudioStream 
           for (const tok of queryTokens) {
             if (meta.includes(tok)) matchedTokens += 1;
           }
-          const hasRemixPenalty =
-            /\b(cover|karaoke|instrumental|remix|sped up|slowed)\b/i.test(meta) &&
-            !/remix|cover/i.test(query)
-              ? 1
-              : 0;
           return {
             id: String(item.id),
             durationSec: Math.round(Number(item.duration)),
             matchedTokens,
-            score: matchedTokens * 10 - hasRemixPenalty * 12,
+            score: matchedTokens * 10,
           };
         })
         .filter((entry) => (queryTokens.length > 0 ? entry.matchedTokens >= 1 : true))
@@ -720,10 +800,25 @@ async function resolveFromAudiusApi(query: string): Promise<ResolvedAudioStream 
 }
 
 /**
- * Step B Source 3:
- * YouTube IOS Client (with TVHTML5 & visitorData fallback) — itag=18 / itag=140 (>90s).
+ * Full-Track Source 3:
+ * YouTube IOS HLS Manifest (`hlsManifestUrl` bypasses poToken & n-throttle) + itag=18 MP4.
  */
-function extractVideoIdsFromInnerTubeSearch(payload: unknown, limit = 4): string[] {
+function extractInnerTubeText(field: unknown): string {
+  if (!field || typeof field !== 'object') return '';
+  const rec = field as { simpleText?: string; runs?: Array<{ text?: string }> };
+  if (typeof rec.simpleText === 'string') return rec.simpleText;
+  if (Array.isArray(rec.runs)) {
+    return rec.runs.map((r) => r?.text || '').join('');
+  }
+  return '';
+}
+
+function extractVideoIdsFromInnerTubeSearch(
+  payload: unknown,
+  requestedTitle: string,
+  expectedDurationSec?: number | null,
+  limit = 4
+): string[] {
   const ids: string[] = [];
   const visited = new Set<unknown>();
 
@@ -744,18 +839,15 @@ function extractVideoIdsFromInnerTubeSearch(payload: unknown, limit = 4): string
     const videoRenderer = record.videoRenderer as Record<string, unknown> | undefined;
     if (videoRenderer && typeof videoRenderer.videoId === 'string') {
       const vid = videoRenderer.videoId.trim();
-      const lengthObj = videoRenderer.lengthText as { simpleText?: string } | undefined;
-      const parsedLen = parseClockLengthSeconds(lengthObj?.simpleText);
-      const isBadLen =
-        parsedLen !== null && (parsedLen <= MIN_FULL_TRACK_DURATION_SEC || parsedLen > 720);
-      if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !isBadLen && !ids.includes(vid)) {
-        ids.push(vid);
-      }
-    }
-
-    if (typeof record.videoId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(record.videoId)) {
-      const vid = record.videoId;
-      if (!ids.includes(vid) && !record.reelWatchEndpoint) {
+      const candTitle = extractInnerTubeText(videoRenderer.title);
+      const parsedLen = parseClockLengthSeconds(
+        extractInnerTubeText(videoRenderer.lengthText)
+      );
+      if (
+        /^[a-zA-Z0-9_-]{11}$/.test(vid) &&
+        !ids.includes(vid) &&
+        isValidStudioMatch(candTitle, parsedLen, requestedTitle, expectedDurationSec)
+      ) {
         ids.push(vid);
       }
     }
@@ -787,16 +879,22 @@ interface InnerTubePlayerResponse {
     status?: string;
   };
   videoDetails?: {
+    title?: string;
     lengthSeconds?: string;
     videoId?: string;
   };
   streamingData?: {
+    hlsManifestUrl?: string;
     adaptiveFormats?: InnerTubeFormat[];
     formats?: InnerTubeFormat[];
   };
 }
 
-function extractMuxedOrAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null): {
+function extractMuxedOrAudioUrlsFromPlayer(
+  data: InnerTubePlayerResponse | null,
+  requestedTitle: string,
+  expectedDurationSec?: number | null
+): {
   urls: string[];
   durationSec?: number;
 } | null {
@@ -807,7 +905,19 @@ function extractMuxedOrAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null)
 
   const videoDurSec = Number(data.videoDetails?.lengthSeconds);
   const hasVideoDur = Number.isFinite(videoDurSec) && videoDurSec > 0;
-  if (hasVideoDur && videoDurSec <= MIN_FULL_TRACK_DURATION_SEC) {
+  const videoTitle = data.videoDetails?.title || '';
+
+  if (
+    !isValidStudioMatch(
+      videoTitle,
+      hasVideoDur ? videoDurSec : undefined,
+      requestedTitle,
+      expectedDurationSec
+    )
+  ) {
+    return null;
+  }
+  if (hasVideoDur && videoDurSec < MIN_FULL_TRACK_DURATION_SEC) {
     return null;
   }
 
@@ -819,10 +929,25 @@ function extractMuxedOrAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null)
   const isFullTrackFormat = (fmt: InnerTubeFormat): boolean => {
     const approxMs = Number(fmt.approxDurationMs);
     if (Number.isFinite(approxMs) && approxMs > 0) {
-      return approxMs > MIN_FULL_TRACK_DURATION_MS;
+      return (
+        approxMs >= MIN_FULL_TRACK_DURATION_MS &&
+        approxMs <= MAX_FULL_TRACK_DURATION_MS &&
+        isValidStudioMatch(
+          videoTitle,
+          Math.round(approxMs / 1000),
+          requestedTitle,
+          expectedDurationSec
+        )
+      );
     }
-    return hasVideoDur ? videoDurSec > MIN_FULL_TRACK_DURATION_SEC : false;
+    return hasVideoDur ? videoDurSec >= MIN_FULL_TRACK_DURATION_SEC : false;
   };
+
+  const urls: string[] = [];
+  const hlsUrl = (data.streamingData.hlsManifestUrl || '').trim();
+  if (hlsUrl && /^https?:\/\//i.test(hlsUrl) && hasVideoDur && videoDurSec >= MIN_FULL_TRACK_DURATION_SEC) {
+    urls.push(hlsUrl);
+  }
 
   const validMuxed = formats
     .filter((f) => {
@@ -858,7 +983,6 @@ function extractMuxedOrAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null)
     });
 
   const combined = [...validMuxed, ...validAdaptiveAudio];
-  const urls: string[] = [];
   for (const f of combined) {
     if (f.url && !urls.includes(f.url)) {
       urls.push(f.url);
@@ -869,7 +993,7 @@ function extractMuxedOrAudioUrlsFromPlayer(data: InnerTubePlayerResponse | null)
   const approxFromFirst = Number(combined[0]?.approxDurationMs);
   const durationSec = hasVideoDur
     ? Math.round(videoDurSec)
-    : Number.isFinite(approxFromFirst) && approxFromFirst > MIN_FULL_TRACK_DURATION_MS
+    : Number.isFinite(approxFromFirst) && approxFromFirst >= MIN_FULL_TRACK_DURATION_MS
     ? Math.round(approxFromFirst / 1000)
     : undefined;
 
@@ -880,7 +1004,7 @@ async function fetchEmbedVisitorData(videoId: string): Promise<string | undefine
   try {
     const html = await httpGetText(
       `https://www.youtube.com/embed/${encodeURIComponent(videoId)}`,
-      2000,
+      1800,
       { 'User-Agent': WEB_USER_AGENT }
     );
     if (!html) return undefined;
@@ -894,7 +1018,9 @@ async function fetchEmbedVisitorData(videoId: string): Promise<string | undefine
 async function queryInnerTubePlayerClient(
   videoId: string,
   clientMode: 'IOS' | 'TVHTML5' | 'TVHTML5_EMBEDDED',
-  visitorData?: string
+  visitorData: string | undefined,
+  opts?: ResolveAudioOptions,
+  queryFallback = ''
 ): Promise<ResolvedAudioStream> {
   const isIos = clientMode === 'IOS';
   const isEmbedded = clientMode === 'TVHTML5_EMBEDDED';
@@ -928,21 +1054,28 @@ async function queryInnerTubePlayerClient(
     Referer: 'https://www.youtube.com/',
   };
 
-  const playerData = await httpPostJson<InnerTubePlayerResponse>(
-    'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-    {
-      context,
-      videoId,
-      contentCheckOk: true,
-      racyCheckOk: true,
-    },
-    apiHeaders,
-    YOUTUBE_PLAYER_TIMEOUT_MS
-  );
+  const [playerData, skipSegments] = await Promise.all([
+    httpPostJson<InnerTubePlayerResponse>(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      {
+        context,
+        videoId,
+        contentCheckOk: true,
+        racyCheckOk: true,
+      },
+      apiHeaders,
+      YOUTUBE_PLAYER_TIMEOUT_MS
+    ),
+    fetchSponsorBlockSegments(videoId),
+  ]);
 
-  const extracted = extractMuxedOrAudioUrlsFromPlayer(playerData);
+  const extracted = extractMuxedOrAudioUrlsFromPlayer(
+    playerData,
+    opts?.expectedTitle || queryFallback,
+    opts?.expectedDurationSec
+  );
   if (!extracted || extracted.urls.length === 0) {
-    throw new Error(`InnerTube ${clientMode} returned no >90s itag=18/140 stream`);
+    throw new Error(`InnerTube ${clientMode} returned no studio HLS/itag=18 stream`);
   }
 
   const verifiedUrls: string[] = [];
@@ -961,29 +1094,34 @@ async function queryInnerTubePlayerClient(
     verifiedUrls,
     'youtube_innertube',
     extracted.durationSec,
-    streamHeaders
+    streamHeaders,
+    undefined,
+    skipSegments
   );
 }
 
 async function resolveVideoIdViaIosAndTv(
   videoId: string,
-  visitorData?: string
+  visitorData: string | undefined,
+  opts?: ResolveAudioOptions,
+  queryFallback = ''
 ): Promise<ResolvedAudioStream> {
   const effectiveVisitorData =
     visitorData || (await fetchEmbedVisitorData(videoId).catch(() => undefined));
   return await Promise.any([
-    queryInnerTubePlayerClient(videoId, 'IOS', effectiveVisitorData),
-    queryInnerTubePlayerClient(videoId, 'TVHTML5', effectiveVisitorData),
-    queryInnerTubePlayerClient(videoId, 'TVHTML5_EMBEDDED', effectiveVisitorData),
+    queryInnerTubePlayerClient(videoId, 'IOS', effectiveVisitorData, opts, queryFallback),
+    queryInnerTubePlayerClient(videoId, 'TVHTML5', effectiveVisitorData, opts, queryFallback),
+    queryInnerTubePlayerClient(videoId, 'TVHTML5_EMBEDDED', effectiveVisitorData, opts, queryFallback),
   ]);
 }
 
 async function searchYouTubeInnerTubeVideoIds(
-  query: string
+  query: string,
+  opts?: ResolveAudioOptions
 ): Promise<{ videoIds: string[]; visitorData?: string }> {
   const searchQuery = /official audio/i.test(query) ? query : `${query} official audio`;
+  const requestedTitle = opts?.expectedTitle || query;
 
-  // Try IOS client search first (as requested), with clean fallback to WEB search
   try {
     const iosSearchPayload = await httpPostJson<{
       responseContext?: { visitorData?: string };
@@ -1006,7 +1144,12 @@ async function searchYouTubeInnerTubeVideoIds(
     );
 
     if (iosSearchPayload) {
-      const ids = extractVideoIdsFromInnerTubeSearch(iosSearchPayload, 3);
+      const ids = extractVideoIdsFromInnerTubeSearch(
+        iosSearchPayload,
+        requestedTitle,
+        opts?.expectedDurationSec,
+        4
+      );
       if (ids.length > 0) {
         return {
           videoIds: ids,
@@ -1049,7 +1192,12 @@ async function searchYouTubeInnerTubeVideoIds(
 
     if (!webSearchPayload) return { videoIds: [] };
     return {
-      videoIds: extractVideoIdsFromInnerTubeSearch(webSearchPayload, 3),
+      videoIds: extractVideoIdsFromInnerTubeSearch(
+        webSearchPayload,
+        requestedTitle,
+        opts?.expectedDurationSec,
+        4
+      ),
       visitorData:
         typeof webSearchPayload.responseContext?.visitorData === 'string'
           ? webSearchPayload.responseContext.visitorData
@@ -1062,26 +1210,29 @@ async function searchYouTubeInnerTubeVideoIds(
 
 async function resolveFromYouTubeIos(
   query: string,
-  preferredVideoId?: string
+  preferredVideoId?: string,
+  opts?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream | null> {
   try {
     if (preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())) {
       try {
-        return await resolveVideoIdViaIosAndTv(preferredVideoId.trim());
+        return await resolveVideoIdViaIosAndTv(preferredVideoId.trim(), undefined, opts, query);
       } catch {
         // Fall through to InnerTube search
       }
     }
 
-    const { videoIds, visitorData } = await searchYouTubeInnerTubeVideoIds(query);
+    const { videoIds, visitorData } = await searchYouTubeInnerTubeVideoIds(query, opts);
     if (videoIds.length === 0) return null;
 
     try {
-      return await resolveVideoIdViaIosAndTv(videoIds[0], visitorData);
+      return await resolveVideoIdViaIosAndTv(videoIds[0], visitorData, opts, query);
     } catch {
       if (videoIds.length > 1) {
         return await Promise.any(
-          videoIds.slice(1).map((vid) => resolveVideoIdViaIosAndTv(vid, visitorData))
+          videoIds
+            .slice(1)
+            .map((vid) => resolveVideoIdViaIosAndTv(vid, visitorData, opts, query))
         );
       }
       return null;
@@ -1095,9 +1246,13 @@ async function resolveFromYouTubeIos(
  * Step B Source 4:
  * JioSaavn Decrypted API (direct .mp4 / .m4a CDN streams, >90s).
  */
-async function resolveFromJioSaavnApi(query: string): Promise<ResolvedAudioStream | null> {
+async function resolveFromJioSaavnApi(
+  query: string,
+  opts?: ResolveAudioOptions
+): Promise<ResolvedAudioStream | null> {
   try {
     const queryTokens = normalizeQueryTokens(query);
+    const requestedTitle = opts?.expectedTitle || query;
     const endpoints = [
       `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
       `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(
@@ -1140,8 +1295,12 @@ async function resolveFromJioSaavnApi(query: string): Promise<ResolvedAudioStrea
       })
       .filter(
         (entry) =>
-          entry.durSec > MIN_FULL_TRACK_DURATION_SEC &&
-          entry.durSec <= 660 &&
+          isValidStudioMatch(
+            entry.item.name || '',
+            entry.durSec,
+            requestedTitle,
+            opts?.expectedDurationSec
+          ) &&
           (queryTokens.length <= 1
             ? entry.matchedTokens >= 1
             : entry.matchedTokens >= 2 && entry.ratio >= 0.5)
@@ -1186,11 +1345,15 @@ async function resolveFromJioSaavnApi(query: string): Promise<ResolvedAudioStrea
 }
 
 /**
- * Step B Source 5:
- * Bilibili Full-Track DASH Audio (>90s, strong Indonesian/Pop music catalog).
+ * Full-Track Source:
+ * Bilibili Full-Track DASH Audio (75s..480s, strong Indonesian/Pop music catalog).
  */
-async function resolveFromBilibiliAudio(query: string): Promise<ResolvedAudioStream | null> {
+async function resolveFromBilibiliAudio(
+  query: string,
+  opts?: ResolveAudioOptions
+): Promise<ResolvedAudioStream | null> {
   try {
+    const requestedTitle = opts?.expectedTitle || query;
     const biliApiHeaders: Record<string, string> = {
       'User-Agent': WEB_USER_AGENT,
       Referer: 'https://www.bilibili.com/',
@@ -1222,13 +1385,13 @@ async function resolveFromBilibiliAudio(query: string): Promise<ResolvedAudioStr
     const validItems = list
       .map((item) => {
         const durSec = parseClockLengthSeconds(item.duration) || 0;
-        const cleanTitle = (item.title || '').replace(/<[^>]+>/g, ' ').toLowerCase();
-        const meta = `${cleanTitle} ${(item.author || '').toLowerCase()}`;
+        const cleanTitle = (item.title || '').replace(/<[^>]+>/g, ' ').trim();
+        const meta = `${cleanTitle.toLowerCase()} ${(item.author || '').toLowerCase()}`;
         let score = 0;
         for (const tok of queryTokens) {
           if (meta.includes(tok)) score += 10;
         }
-        if (/\b(cover|karaoke|instrumental|reaction|tutorial|chord|lirik only)\b/i.test(meta)) {
+        if (/\b(reaction|tutorial|chord|lirik only)\b/i.test(meta)) {
           score -= 12;
         }
         if (durSec >= 120 && durSec <= 420) {
@@ -1236,6 +1399,7 @@ async function resolveFromBilibiliAudio(query: string): Promise<ResolvedAudioStr
         }
         return {
           bvid: (item.bvid || '').trim(),
+          cleanTitle,
           durSec,
           score,
         };
@@ -1243,8 +1407,12 @@ async function resolveFromBilibiliAudio(query: string): Promise<ResolvedAudioStr
       .filter(
         (item) =>
           Boolean(item.bvid) &&
-          item.durSec > MIN_FULL_TRACK_DURATION_SEC &&
-          item.durSec <= 660
+          isValidStudioMatch(
+            item.cleanTitle,
+            item.durSec,
+            requestedTitle,
+            opts?.expectedDurationSec
+          )
       )
       .sort((a, b) => b.score - a.score);
 
@@ -1260,7 +1428,15 @@ async function resolveFromBilibiliAudio(query: string): Promise<ResolvedAudioStr
 
       const cid = pageRes?.data?.[0]?.cid;
       const realDur = Number(pageRes?.data?.[0]?.duration || item.durSec);
-      if (!cid || !Number.isFinite(realDur) || realDur <= MIN_FULL_TRACK_DURATION_SEC) {
+      if (
+        !cid ||
+        !isValidStudioMatch(
+          item.cleanTitle,
+          realDur,
+          requestedTitle,
+          opts?.expectedDurationSec
+        )
+      ) {
         continue;
       }
 
@@ -1332,8 +1508,8 @@ async function resolveFromBilibiliAudio(query: string): Promise<ResolvedAudioStr
 }
 
 /**
- * Step B Source 6:
- * SoundCloud Public v2 API (progressive MP3 CDN stream, >90s).
+ * Full-Track Source:
+ * SoundCloud Public v2 API (progressive MP3 OR hls .m3u8 full track).
  */
 function readCachedSoundCloudClientId(): string | null {
   if (memScClientId && memScClientId.expiresAt > Date.now()) {
@@ -1371,14 +1547,14 @@ async function resolveSoundCloudClientId(): Promise<string | null> {
     const cached = readCachedSoundCloudClientId();
     if (cached) return cached;
 
-    const html = await httpGetText('https://soundcloud.com', 2400);
+    const html = await httpGetText('https://soundcloud.com', 2200);
     if (!html) return null;
     const scriptMatches = Array.from(
       html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"'\s>]+\.js/g)
     ).map((m) => m[0]);
 
     for (const scriptUrl of scriptMatches.slice(-4).reverse()) {
-      const js = await httpGetText(scriptUrl, 2200);
+      const js = await httpGetText(scriptUrl, 2000);
       if (!js) continue;
       const match = js.match(/client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']/);
       if (match?.[1]) {
@@ -1392,11 +1568,15 @@ async function resolveSoundCloudClientId(): Promise<string | null> {
   return null;
 }
 
-async function resolveFromSoundCloud(query: string): Promise<ResolvedAudioStream | null> {
+async function resolveFromSoundCloud(
+  query: string,
+  opts?: ResolveAudioOptions
+): Promise<ResolvedAudioStream | null> {
   try {
     const clientId = await resolveSoundCloudClientId();
     if (!clientId) return null;
 
+    const requestedTitle = opts?.expectedTitle || query;
     const scHeaders = {
       'User-Agent': WEB_USER_AGENT,
       Referer: 'https://soundcloud.com/',
@@ -1428,23 +1608,22 @@ async function resolveFromSoundCloud(query: string): Promise<ResolvedAudioStream
     const candidates = items
       .map((item) => {
         const durMs = Number(item.duration || 0);
+        const durSec = Math.round(durMs / 1000);
         const meta = `${item.title || ''} ${item.user?.username || ''}`.toLowerCase();
         let matchedTokens = 0;
         for (const tok of queryTokens) {
           if (meta.includes(tok)) matchedTokens += 1;
         }
-        const score =
-          matchedTokens * 10 -
-          (/\b(cover|karaoke|instrumental|remix|sped up|slowed)\b/i.test(meta) &&
-          !/remix|cover/i.test(query)
-            ? 12
-            : 0);
-        return { item, durMs, matchedTokens, score };
+        return { item, durMs, durSec, matchedTokens, score: matchedTokens * 10 };
       })
       .filter(
         (c) =>
-          c.durMs > MIN_FULL_TRACK_DURATION_MS &&
-          c.durMs <= 660_000 &&
+          isValidStudioMatch(
+            c.item.title || '',
+            c.durSec,
+            requestedTitle,
+            opts?.expectedDurationSec
+          ) &&
           (queryTokens.length <= 1 ? c.matchedTokens >= 1 : c.matchedTokens >= 1)
       )
       .sort((a, b) => b.score - a.score);
@@ -1453,33 +1632,43 @@ async function resolveFromSoundCloud(query: string): Promise<ResolvedAudioStream
       const transcodings = Array.isArray(cand.item.media?.transcodings)
         ? cand.item.media.transcodings
         : [];
-      const progressive =
-        transcodings.find(
+      const orderedTranscodings = [
+        ...transcodings.filter(
           (t) =>
             t?.url &&
             t.format?.protocol === 'progressive' &&
             (t.format?.mime_type || '').toLowerCase().includes('audio/mpeg')
-        ) || transcodings.find((t) => t?.url && t.format?.protocol === 'progressive');
+        ),
+        ...transcodings.filter((t) => t?.url && t.format?.protocol === 'progressive'),
+        ...transcodings.filter((t) => t?.url && t.format?.protocol === 'hls'),
+      ];
+      const seenTrans = new Set<string>();
+      const uniqueTranscodings = orderedTranscodings.filter((t) => {
+        if (!t?.url || seenTrans.has(t.url)) return false;
+        seenTrans.add(t.url);
+        return true;
+      });
 
-      if (!progressive?.url) continue;
-      const sep = progressive.url.includes('?') ? '&' : '?';
-      const resolved = await httpGetJson<{ url?: string }>(
-        `${progressive.url}${sep}client_id=${encodeURIComponent(clientId)}`,
-        2400,
-        scHeaders
-      );
-      const streamUrl = (resolved?.url || '').trim();
-      if (!streamUrl.startsWith('http')) continue;
+      const resolvedUrls: string[] = [];
+      for (const transcoding of uniqueTranscodings.slice(0, 2)) {
+        if (!transcoding?.url) continue;
+        const sep = transcoding.url.includes('?') ? '&' : '?';
+        const resolved = await httpGetJson<{ url?: string }>(
+          `${transcoding.url}${sep}client_id=${encodeURIComponent(clientId)}`,
+          2200,
+          scHeaders
+        );
+        const streamUrl = (resolved?.url || '').trim();
+        if (!streamUrl.startsWith('http') || resolvedUrls.includes(streamUrl)) continue;
+        const ok = await verifyStreamReachable(streamUrl, scHeaders);
+        if (ok) {
+          resolvedUrls.push(streamUrl);
+        }
+      }
 
-      const ok = await verifyStreamReachable(streamUrl, scHeaders);
-      if (!ok) continue;
-
-      return buildResolvedStream(
-        [streamUrl],
-        'soundcloud',
-        Math.round(cand.durMs / 1000),
-        scHeaders
-      );
+      if (resolvedUrls.length > 0) {
+        return buildResolvedStream(resolvedUrls, 'soundcloud', cand.durSec, scHeaders);
+      }
     }
 
     return null;
@@ -1489,11 +1678,15 @@ async function resolveFromSoundCloud(query: string): Promise<ResolvedAudioStream
 }
 
 /**
- * Step B Source 7:
- * NetEase Cloud Music Full-Track API (>90s MP3 stream, Range verified against /404).
+ * Full-Track Source:
+ * NetEase Cloud Music Full-Track API (75s..480s MP3 stream, Range verified against /404).
  */
-async function resolveFromNetEaseMusic(query: string): Promise<ResolvedAudioStream | null> {
+async function resolveFromNetEaseMusic(
+  query: string,
+  opts?: ResolveAudioOptions
+): Promise<ResolvedAudioStream | null> {
   try {
+    const requestedTitle = opts?.expectedTitle || query;
     const neteaseHeaders: Record<string, string> = {
       'User-Agent': WEB_USER_AGENT,
       Referer: 'https://music.163.com/',
@@ -1519,14 +1712,16 @@ async function resolveFromNetEaseMusic(query: string): Promise<ResolvedAudioStre
     const queryTokens = normalizeQueryTokens(query);
 
     const candidates = songs
-      .filter(
-        (s) =>
-          typeof s.id === 'number' &&
-          s.id > 0 &&
-          typeof s.duration === 'number' &&
-          s.duration > MIN_FULL_TRACK_DURATION_MS &&
-          s.duration <= 660_000
-      )
+      .filter((s) => {
+        if (typeof s.id !== 'number' || s.id <= 0 || typeof s.duration !== 'number') return false;
+        const durSec = Math.round(s.duration / 1000);
+        return isValidStudioMatch(
+          s.name || '',
+          durSec,
+          requestedTitle,
+          opts?.expectedDurationSec
+        );
+      })
       .map((s) => {
         const metaText = `${s.name || ''} ${(s.artists || [])
           .map((a) => a.name || '')
@@ -1534,12 +1729,6 @@ async function resolveFromNetEaseMusic(query: string): Promise<ResolvedAudioStre
         let score = 0;
         for (const tok of queryTokens) {
           if (metaText.includes(tok)) score += 10;
-        }
-        if (
-          /\b(cover|karaoke|instrumental|live|remix|sped up|slowed)\b/i.test(metaText) &&
-          !/remix|live|cover/i.test(query)
-        ) {
-          score -= 15;
         }
         if (s.fee === 0 || s.fee === 8) score += 5;
         return { song: s, score };
@@ -1567,8 +1756,8 @@ async function resolveFromNetEaseMusic(query: string): Promise<ResolvedAudioStre
 }
 
 /**
- * Step B Source 8:
- * Piped Open Proxy Pool (>90s).
+ * Full-Track Source:
+ * Piped Open Proxy Pool (75s..480s).
  */
 function extractVideoIdFromPipedUrl(rawUrl?: string): string | null {
   if (!rawUrl) return null;
@@ -1579,9 +1768,11 @@ function extractVideoIdFromPipedUrl(rawUrl?: string): string | null {
 async function resolveFromSinglePipedInstance(
   baseUrl: string,
   query: string,
-  preferredVideoId?: string
+  preferredVideoId?: string,
+  opts?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream> {
   try {
+    const requestedTitle = opts?.expectedTitle || query;
     let targetVideoId =
       preferredVideoId && /^[a-zA-Z0-9_-]{11}$/.test(preferredVideoId.trim())
         ? preferredVideoId.trim()
@@ -1589,30 +1780,44 @@ async function resolveFromSinglePipedInstance(
 
     if (!targetVideoId) {
       const searchData = await httpGetJson<{
-        items?: Array<{ url?: string; duration?: number }>;
+        items?: Array<{ url?: string; title?: string; duration?: number }>;
       }>(`${baseUrl}/search?q=${encodeURIComponent(query)}&filter=music_songs`, PATH_STEP_TIMEOUT_MS);
       const items = Array.isArray(searchData?.items) ? searchData.items : [];
       const candidate = items.find(
         (item) =>
           typeof item.duration === 'number' &&
-          item.duration > MIN_FULL_TRACK_DURATION_SEC &&
-          Boolean(extractVideoIdFromPipedUrl(item.url))
+          Boolean(extractVideoIdFromPipedUrl(item.url)) &&
+          isValidStudioMatch(
+            item.title || '',
+            item.duration,
+            requestedTitle,
+            opts?.expectedDurationSec
+          )
       );
       targetVideoId = extractVideoIdFromPipedUrl(candidate?.url);
     }
 
     if (!targetVideoId) {
-      throw new Error(`No >90s Piped hit on ${baseUrl}`);
+      throw new Error(`No studio Piped hit on ${baseUrl}`);
     }
 
     const streamData = await httpGetJson<{
+      title?: string;
       duration?: number;
       audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
     }>(`${baseUrl}/streams/${encodeURIComponent(targetVideoId)}`, PATH_STEP_TIMEOUT_MS);
 
     const durationSec = Number(streamData?.duration || 0);
-    if (!Number.isFinite(durationSec) || durationSec <= MIN_FULL_TRACK_DURATION_SEC) {
-      throw new Error(`Piped stream duration <= 90s on ${baseUrl}`);
+    if (
+      !Number.isFinite(durationSec) ||
+      !isValidStudioMatch(
+        streamData?.title || '',
+        durationSec,
+        requestedTitle,
+        opts?.expectedDurationSec
+      )
+    ) {
+      throw new Error(`Piped stream failed studio duration check on ${baseUrl}`);
     }
 
     const audioStreams = Array.isArray(streamData?.audioStreams)
@@ -1632,7 +1837,16 @@ async function resolveFromSinglePipedInstance(
       throw new Error(`Piped stream unreachable on ${baseUrl}`);
     }
 
-    return buildResolvedStream(urls, 'piped', Math.round(durationSec), headers);
+    const skipSegments = await fetchSponsorBlockSegments(targetVideoId);
+
+    return buildResolvedStream(
+      urls,
+      'piped',
+      Math.round(durationSec),
+      headers,
+      undefined,
+      skipSegments
+    );
   } catch (err) {
     throw err instanceof Error ? err : new Error(String(err));
   }
@@ -1640,12 +1854,13 @@ async function resolveFromSinglePipedInstance(
 
 async function resolveFromPipedPool(
   query: string,
-  preferredVideoId?: string
+  preferredVideoId?: string,
+  opts?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream | null> {
   try {
     return await Promise.any(
       PIPED_INSTANCES.map((instance) =>
-        resolveFromSinglePipedInstance(instance, query, preferredVideoId)
+        resolveFromSinglePipedInstance(instance, query, preferredVideoId, opts)
       )
     );
   } catch {
@@ -1654,47 +1869,38 @@ async function resolveFromPipedPool(
 }
 
 const SOURCE_PRIORITY: Record<ResolvedAudioSource, number> = {
-  jiosaavn: 1,
-  soundcloud: 2,
-  youtube_innertube: 3,
+  youtube_innertube: 1,
+  jiosaavn: 2,
+  soundcloud: 3,
   bilibili: 4,
   netease: 5,
   audius: 6,
   invidious: 7,
   piped: 8,
-  itunes: 9,
-  deezer: 10,
 };
 
 /**
- * Unbreakable Multi-Step Audio Resolver:
- * - Step A (2500ms, always runs in parallel): iTunes Indonesia + Deezer guaranteed playable backups.
- * - Step B (5500ms parallel race via Promise.any + fast concurrent collection):
- *   1) Invidious Proxied Full-Track (`local=true`, itag=140 & itag=18)
- *   2) Audius Open Streaming (`discoveryprovider.audius.co` / `api.audius.co`)
- *   3) YouTube IOS Client (`youtubei/v1/search` + `youtubei/v1/player` with TVHTML5/visitorData fallback)
- *   4) Bilibili Full-Track DASH Audio
- *   5) JioSaavn Decrypted API
- *   6) SoundCloud Public v2 API
- *   7) NetEase Cloud Music Full-Track API
+ * Full-Track Multi-Source Audio Resolver (NO 30s previews; strict >=75s studio filter; 5000ms Promise.any race):
+ *   1) YouTube IOS Client (`hlsManifestUrl` .m3u8 + unthrottled itag=18 MP4 + TVHTML5 fallback)
+ *   2) Bilibili Full-Track DASH Audio (`fnval=16`)
+ *   3) SoundCloud Public v2 API (`progressive` MP3 or `hls` .m3u8)
+ *   4) JioSaavn Decrypted API
+ *   5) Invidious Proxied Full-Track (`local=true`)
+ *   6) NetEase Cloud Music Full-Track API
+ *   7) Audius Open Streaming
  *   8) Piped Open Pool
- * - Returns `{ primaryUrl, backupUrls, url, candidateUrls, ... }` with Step B full-track URLs FIRST,
- *   followed immediately by all guaranteed Step A iTunes ID & Deezer URLs.
- *   Never throws an unhandled exception.
  */
 export async function resolveAudioStreamMultiSource(
   query: string,
-  preferredVideoId?: string
+  preferredVideoId?: string,
+  options?: ResolveAudioOptions
 ): Promise<ResolvedAudioStream | null> {
   try {
     const trimmed = (query || '').trim();
     if (!trimmed) return null;
 
-    // Launch Step A (Guaranteed Backups) and Step B (Full-Track Race) simultaneously
-    const stepAPromise = resolveStepAGuaranteedBackups(trimmed);
-
     const stepBWinners: ResolvedAudioStream[] = [];
-    const runStepBSource = async (
+    const runFullTrackSource = async (
       fn: () => Promise<ResolvedAudioStream | null>,
       label: string
     ): Promise<ResolvedAudioStream> => {
@@ -1703,74 +1909,78 @@ export async function resolveAudioStreamMultiSource(
         if (
           res &&
           res.primaryUrl &&
-          (!res.durationSec || res.durationSec > MIN_FULL_TRACK_DURATION_SEC)
+          !isPreviewAudioHostOrUrl(res.primaryUrl) &&
+          (!res.durationSec || res.durationSec >= MIN_FULL_TRACK_DURATION_SEC)
         ) {
           stepBWinners.push(res);
           return res;
         }
-        throw new Error(`${label} returned no >90s stream`);
+        throw new Error(`${label} returned no >=75s full-track stream`);
       } catch (err) {
         throw err instanceof Error ? err : new Error(`${label} failed`);
       }
     };
 
-    const stepBTasks = [
-      runStepBSource(
-        () => resolveFromInvidiousProxiedPool(trimmed, preferredVideoId),
+    const fullTrackTasks = [
+      runFullTrackSource(
+        () => resolveFromYouTubeIos(trimmed, preferredVideoId, options),
+        'youtube_ios'
+      ),
+      runFullTrackSource(() => resolveFromBilibiliAudio(trimmed, options), 'bilibili'),
+      runFullTrackSource(() => resolveFromSoundCloud(trimmed, options), 'soundcloud'),
+      runFullTrackSource(() => resolveFromJioSaavnApi(trimmed, options), 'jiosaavn'),
+      runFullTrackSource(
+        () => resolveFromInvidiousProxiedPool(trimmed, preferredVideoId, options),
         'invidious_local'
       ),
-      runStepBSource(() => resolveFromAudiusApi(trimmed), 'audius'),
-      runStepBSource(() => resolveFromYouTubeIos(trimmed, preferredVideoId), 'youtube_ios'),
-      runStepBSource(() => resolveFromBilibiliAudio(trimmed), 'bilibili'),
-      runStepBSource(() => resolveFromJioSaavnApi(trimmed), 'jiosaavn'),
-      runStepBSource(() => resolveFromSoundCloud(trimmed), 'soundcloud'),
-      runStepBSource(() => resolveFromNetEaseMusic(trimmed), 'netease'),
-      runStepBSource(() => resolveFromPipedPool(trimmed, preferredVideoId), 'piped'),
+      runFullTrackSource(() => resolveFromNetEaseMusic(trimmed, options), 'netease'),
+      runFullTrackSource(() => resolveFromAudiusApi(trimmed, options), 'audius'),
+      runFullTrackSource(() => resolveFromPipedPool(trimmed, preferredVideoId, options), 'piped'),
     ];
 
     try {
-      await withTimeout(Promise.any(stepBTasks), STEP_B_TIMEOUT_MS);
-      // Allow a brief grace window so co-finishing direct full-track sources & Step A settle cleanly
-      await Promise.allSettled([
-        stepAPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, STEP_B_COLLECT_GRACE_MS)),
-      ]);
+      await withTimeout(Promise.any(fullTrackTasks), STEP_B_TIMEOUT_MS);
+      await new Promise<void>((resolve) => setTimeout(resolve, STEP_B_COLLECT_GRACE_MS));
     } catch {
-      // All Step B sources failed or timed out; ensure Step A backup promise has settled
-      await stepAPromise;
+      // All full-track sources timed out or failed within 5000ms
     }
-
-    const stepABackups = await stepAPromise.catch(() => [] as ResolvedAudioStream[]);
 
     const orderedFull = [...stepBWinners].sort(
       (a, b) => (SOURCE_PRIORITY[a.source] ?? 99) - (SOURCE_PRIORITY[b.source] ?? 99)
     );
 
-    const combinedSources = [...orderedFull, ...stepABackups];
-    if (combinedSources.length === 0) {
+    if (orderedFull.length === 0) {
       return null;
     }
 
     const candidateUrls: string[] = [];
     const headersByUrl: Record<string, Record<string, string>> = {};
     let bestFullDuration: number | undefined;
+    let bestSkipSegments: SkipSegment[] | undefined;
 
-    for (const src of combinedSources) {
+    for (const src of orderedFull) {
       if (
         !bestFullDuration &&
         src.durationSec &&
-        src.durationSec > MIN_FULL_TRACK_DURATION_SEC &&
-        src.source !== 'itunes' &&
-        src.source !== 'deezer'
+        src.durationSec >= MIN_FULL_TRACK_DURATION_SEC &&
+        src.durationSec <= MAX_FULL_TRACK_DURATION_SEC
       ) {
         bestFullDuration = src.durationSec;
+      }
+      if (!bestSkipSegments && src.skipSegments && src.skipSegments.length > 0) {
+        bestSkipSegments = src.skipSegments;
       }
       const urlsForSource =
         src.candidateUrls && src.candidateUrls.length > 0
           ? src.candidateUrls
           : [src.primaryUrl || src.url, ...(src.backupUrls || [])];
       for (const u of urlsForSource) {
-        if (u && /^https?:\/\//i.test(u) && !candidateUrls.includes(u)) {
+        if (
+          u &&
+          /^https?:\/\//i.test(u) &&
+          !isPreviewAudioHostOrUrl(u) &&
+          !candidateUrls.includes(u)
+        ) {
           candidateUrls.push(u);
           const hdr = src.headersByUrl?.[u] || src.headers;
           if (hdr) headersByUrl[u] = hdr;
@@ -1782,13 +1992,14 @@ export async function resolveAudioStreamMultiSource(
       return null;
     }
 
-    const primarySource = combinedSources[0];
+    const primarySource = orderedFull[0];
     return buildResolvedStream(
       candidateUrls,
       primarySource.source,
       bestFullDuration ?? primarySource.durationSec,
       headersByUrl[candidateUrls[0]] || primarySource.headers,
-      headersByUrl
+      headersByUrl,
+      bestSkipSegments
     );
   } catch {
     return null;
@@ -1798,11 +2009,15 @@ export async function resolveAudioStreamMultiSource(
 export async function resolveAudioStream(
   title: string,
   artist: string,
-  preferredVideoId?: string
+  preferredVideoId?: string,
+  expectedDurationSec?: number | null
 ): Promise<ResolvedAudioStream | null> {
   try {
     const query = `${title || ''} ${artist || ''}`.trim();
-    return await resolveAudioStreamMultiSource(query, preferredVideoId);
+    return await resolveAudioStreamMultiSource(query, preferredVideoId, {
+      expectedTitle: title,
+      expectedDurationSec,
+    });
   } catch {
     return null;
   }

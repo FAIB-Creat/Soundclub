@@ -5,8 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
@@ -228,6 +230,9 @@ public class MusicPlaybackService extends Service {
     private volatile boolean isLoading = false;
     private volatile boolean playbackWanted = false;
     private volatile boolean appInForeground = true;
+    private volatile boolean isScreenOff = false;
+    @Nullable
+    private BroadcastReceiver screenStateReceiver;
     private long lastPositionMs = 0L;
     private long lastPositionSyncedAtElapsed = 0L;
     private long currentDurationMs = 0L;
@@ -305,6 +310,7 @@ public class MusicPlaybackService extends Service {
                     nativePlayer.start();
                     isPlaying = true;
                     isLoading = false;
+                    acquireLocks();
                     startPositionTicker();
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
@@ -319,6 +325,7 @@ public class MusicPlaybackService extends Service {
                     nativePlayer.pause();
                     isPlaying = false;
                     stopPositionTicker();
+                    releaseLocks();
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
                     emitStateToBridge("PAUSED", null);
@@ -353,6 +360,44 @@ public class MusicPlaybackService extends Service {
         islandSyncedHeightPx = Math.max(0, prefs.getInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_HEIGHT_PX, 0));
         initPowerLocks();
         initMediaSession();
+        registerScreenStateReceiver();
+    }
+
+    private void registerScreenStateReceiver() {
+        if (screenStateReceiver != null) return;
+        screenStateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || intent.getAction() == null) return;
+                String act = intent.getAction();
+                if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                    isScreenOff = true;
+                    removeOutsideAppOverlay();
+                } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
+                    isScreenOff = false;
+                    updateOutsideAppOverlay();
+                }
+            }
+        };
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenStateReceiver, filter);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void unregisterScreenStateReceiver() {
+        if (screenStateReceiver != null) {
+            try {
+                unregisterReceiver(screenStateReceiver);
+            } catch (Exception ignored) {}
+            screenStateReceiver = null;
+        }
     }
 
     private void initPowerLocks() {
@@ -669,10 +714,10 @@ public class MusicPlaybackService extends Service {
 
         persistCurrentTrackState();
 
-        if (isPlaying) {
+        if (!takeoverActive && isPlaying) {
             acquireLocks();
             requestAudioFocus();
-        } else {
+        } else if (!isPlaying) {
             releaseLocks();
         }
 
@@ -1023,7 +1068,6 @@ public class MusicPlaybackService extends Service {
         isLoading = true;
         lastPositionMs = Math.max(0L, startPositionMs);
         lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
-        acquireLocks();
         boolean focusGranted = requestAudioFocus();
         stopPositionTicker();
         emitStateToBridge("LOADING", null);
@@ -1042,7 +1086,6 @@ public class MusicPlaybackService extends Service {
             }
 
             final MediaPlayer mp = nativePlayer;
-            mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 mp.setAudioAttributes(
                     new AudioAttributes.Builder()
@@ -1127,15 +1170,18 @@ public class MusicPlaybackService extends Service {
                 if (playbackWanted && (focusGranted || requestAudioFocus())) {
                     player.start();
                     isPlaying = true;
+                    acquireLocks();
                     startPositionTicker();
                     emitStateToBridge("PLAYING", null);
                 } else if (playbackWanted) {
                     player.start();
                     isPlaying = true;
+                    acquireLocks();
                     startPositionTicker();
                     emitStateToBridge("PLAYING", null);
                 } else {
                     isPlaying = false;
+                    releaseLocks();
                     emitStateToBridge("PAUSED", null);
                 }
                 updateMediaSessionAndNotification();
@@ -1147,6 +1193,7 @@ public class MusicPlaybackService extends Service {
                 stopPositionTicker();
                 isPlaying = false;
                 isLoading = false;
+                releaseLocks();
                 emitStateToBridge("ENDED", null);
                 ActionListener listener = actionListener;
                 if (listener != null) {
@@ -1156,7 +1203,6 @@ public class MusicPlaybackService extends Service {
                 } else {
                     playbackWanted = false;
                     lastPositionMs = 0L;
-                    releaseLocks();
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
                 }
@@ -1166,6 +1212,7 @@ public class MusicPlaybackService extends Service {
                 if (player != nativePlayer) return true;
                 nativePlayerPrepared = false;
                 stopPositionTicker();
+                releaseLocks();
                 if (tryNextBackupStream(startPositionMs)) {
                     return true;
                 }
@@ -1180,6 +1227,7 @@ public class MusicPlaybackService extends Service {
             mp.prepareAsync();
         } catch (Exception ex) {
             nativePlayerPrepared = false;
+            releaseLocks();
             if (!tryNextBackupStream(startPositionMs)) {
                 isPlaying = false;
                 isLoading = false;
@@ -1255,6 +1303,7 @@ public class MusicPlaybackService extends Service {
         isPlaying = false;
         isLoading = false;
         stopPositionTicker();
+        releaseLocks();
         releaseNativePlayerOnly();
     }
 
@@ -1490,6 +1539,7 @@ public class MusicPlaybackService extends Service {
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
             boolean shouldShowOverlay =
                 !appInForeground
+                    && !isScreenOff
                     && !hiddenByMode
                     && overlayPermissionOk
                     && !"Soundway".equals(currentTitle);
@@ -1699,7 +1749,7 @@ public class MusicPlaybackService extends Service {
 
     private void expandOutsideAppOverlay() {
         Runnable doExpand = () -> {
-            if (windowManager == null || expandedAttached || appInForeground) return;
+            if (windowManager == null || expandedAttached || appInForeground || isScreenOff) return;
             removeCompactPillOnly();
             try {
                 int windowType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -2529,6 +2579,7 @@ public class MusicPlaybackService extends Service {
     @Override
     public void onDestroy() {
         activeInstance = null;
+        unregisterScreenStateReceiver();
         stopNativeTakeoverPlayer();
         removeOutsideAppOverlay();
         releaseLocks();

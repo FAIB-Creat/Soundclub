@@ -56,86 +56,16 @@ function LiveMicroEqualizer({
   effect: SoundEffectMode;
   glowColor: string;
 }) {
-  const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
-  const levelsRef = useRef<number[]>([0.28, 0.45, 0.35, 0.42]);
-  const phaseRef = useRef(0);
-
-  useEffect(() => {
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-    if (!isPlaying || isLoading || reducedMotion) {
-      const resting = isPlaying ? [0.42, 0.78, 0.56, 0.68] : [0.24, 0.32, 0.26, 0.3];
-      resting.forEach((h, idx) => {
-        const el = barRefs.current[idx];
-        if (el) el.style.transform = `scaleY(${h})`;
-      });
-      return;
-    }
-
-    let rafId = 0;
-    const speed =
-      effect === 'sped_up'
-        ? 1.35
-        : effect === 'slowed_reverb'
-        ? 0.64
-        : effect === 'bass_boost'
-        ? 1.18
-        : 1.0;
-
-    const tick = () => {
-      if (document.hidden) {
-        rafId = 0;
-        return;
-      }
-      phaseRef.current += 0.09 * speed;
-      const t = phaseRef.current;
-      const spectrum = soundclubEngine.getSpectrumLevels(4);
-      const hasLive = spectrum.length === 4;
-
-      for (let i = 0; i < 4; i++) {
-        let target = 0.24;
-        if (hasLive) {
-          target = Math.max(0.22, Math.min(1, spectrum[i] * 1.18));
-        } else {
-          const wave =
-            Math.sin(t * 2.25 + i * 1.2) * 0.3 +
-            Math.cos(t * 1.55 - i * 0.9) * 0.22;
-          const bias = i === 1 || i === 2 ? 0.54 : 0.42;
-          target = Math.max(0.2, Math.min(1, bias + wave));
-        }
-        const coeff = target > levelsRef.current[i] ? 0.34 : 0.18;
-        levelsRef.current[i] += (target - levelsRef.current[i]) * coeff;
-        const el = barRefs.current[i];
-        if (el) {
-          el.style.transform = `scaleY(${levelsRef.current[i].toFixed(3)})`;
-        }
-      }
-
-      rafId = requestAnimationFrame(tick);
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-      } else if (!rafId) {
-        rafId = requestAnimationFrame(tick);
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    if (!document.hidden) {
-      rafId = requestAnimationFrame(tick);
-    }
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [isPlaying, isLoading, effect]);
+  const activeAnimating = isPlaying && !isLoading;
+  const speedClass =
+    effect === 'sped_up'
+      ? '0.45s'
+      : effect === 'slowed_reverb'
+      ? '0.95s'
+      : effect === 'bass_boost'
+      ? '0.52s'
+      : '0.68s';
+  const eqAnimNames = ['eq-bar-1', 'eq-bar-2', 'eq-bar-3', 'eq-bar-2'];
 
   return (
     <span
@@ -145,14 +75,17 @@ function LiveMicroEqualizer({
       {[0, 1, 2, 3].map((idx) => (
         <span
           key={idx}
-          ref={(el) => {
-            barRefs.current[idx] = el;
-          }}
           className="w-[2px] h-full rounded-full origin-bottom transition-opacity duration-200"
           style={{
             background: `linear-gradient(to top, ${glowColor}, #F4F4F5)`,
-            opacity: isPlaying && !isLoading ? 0.95 : 0.38,
-            transform: 'scaleY(0.26)',
+            opacity: activeAnimating ? 0.95 : 0.38,
+            transform: activeAnimating ? undefined : 'scaleY(0.28)',
+            animationName: activeAnimating ? eqAnimNames[idx % eqAnimNames.length] : 'none',
+            animationDuration: speedClass,
+            animationTimingFunction: 'ease-in-out',
+            animationIterationCount: 'infinite',
+            animationDelay: `${idx * 100}ms`,
+            animationPlayState: activeAnimating ? 'running' : 'paused',
           }}
         />
       ))}
@@ -233,82 +166,6 @@ export const MiniPlayer = memo(function MiniPlayer({
     () => getSonicModeLabel(effect, eightDActive),
     [effect, eightDActive]
   );
-
-  // Bass-reactive (40Hz–150Hz) ambient cover aura
-  const underglowRef = useRef<HTMLDivElement | null>(null);
-  const bassSmoothedRef = useRef(0);
-  const bassPhaseRef = useRef(0);
-
-  useEffect(() => {
-    const el = underglowRef.current;
-    if (!el) return;
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-    if (!isPlaying || isLoading || reducedMotion) {
-      el.style.opacity = isPlaying ? '0.52' : '0.32';
-      el.style.transform = 'scale(0.985)';
-      return;
-    }
-
-    let rafId = 0;
-    const pulseSpeed =
-      effect === 'sped_up'
-        ? 1.32
-        : effect === 'slowed_reverb'
-        ? 0.68
-        : effect === 'bass_boost'
-        ? 1.15
-        : 0.96;
-
-    const tick = () => {
-      if (document.hidden) {
-        rafId = 0;
-        return;
-      }
-      bassPhaseRef.current += 0.055 * pulseSpeed;
-      const bass = soundclubEngine.getLowBassLevel();
-      let target = 0.14;
-
-      if (bass.hasLiveAudioData) {
-        target = Math.pow(bass.level, 1.25);
-      } else {
-        target = 0.22 + 0.16 * (0.5 + 0.5 * Math.sin(bassPhaseRef.current * 2.1));
-      }
-
-      const coeff = target > bassSmoothedRef.current ? 0.38 : 0.13;
-      bassSmoothedRef.current += (target - bassSmoothedRef.current) * coeff;
-      const energy = bassSmoothedRef.current;
-
-      const opacity = Math.min(0.96, 0.34 + energy * 0.62);
-      const scale = 0.98 + energy * 0.065;
-      el.style.opacity = opacity.toFixed(3);
-      el.style.transform = `scale(${scale.toFixed(4)})`;
-
-      rafId = requestAnimationFrame(tick);
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-      } else if (!rafId) {
-        rafId = requestAnimationFrame(tick);
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    if (!document.hidden) {
-      rafId = requestAnimationFrame(tick);
-    }
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [isPlaying, isLoading, effect, track.id]);
 
   // Synced lyrics hydration & live ticker alternation
   const [lyricsData, setLyricsData] = useState<LyricsResult | null>(() =>
@@ -428,17 +285,14 @@ export const MiniPlayer = memo(function MiniPlayer({
 
   return (
     <div className="relative">
-      {/* Adaptive Ambient Underglow pulsing to 40Hz–150Hz bass frequencies */}
+      {/* Lightweight GPU CSS ambient underglow */}
       <div
-        ref={underglowRef}
         aria-hidden="true"
-        className={`pointer-events-none absolute -inset-x-1 -bottom-2 top-1.5 rounded-full transition-colors duration-500 ${
-          isPlaying && !isLoading ? 'will-change-transform' : ''
-        }`}
+        className="pointer-events-none absolute -inset-x-1 -bottom-2 top-1.5 rounded-full transition-[background,opacity,transform] duration-500"
         style={{
           background: `radial-gradient(62% 115% at 18% 60%, ${glowColor}5C 0%, ${glowColor}24 44%, rgba(10,10,12,0) 76%)`,
-          opacity: 0.38,
-          transform: 'scale(0.985)',
+          opacity: isPlaying && !isLoading ? 0.55 : 0.32,
+          transform: isPlaying && !isLoading ? 'scale(1.01)' : 'scale(0.985)',
         }}
       />
 

@@ -560,39 +560,26 @@ function SmoothLiquidAuroraWave({
 
       ctx.restore();
       ctx.restore();
-
-      if (!paused && document.visibilityState !== 'hidden') {
-        rafId = requestAnimationFrame(tick);
-      } else {
-        rafId = 0;
-      }
     };
 
-    const startOrRenderOnce = () => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
+    const redraw = () => {
       if (document.visibilityState === 'hidden') return;
-      rafId = requestAnimationFrame(tick);
+      tick();
     };
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && !paused && !rafId) {
-        rafId = requestAnimationFrame(tick);
-      } else if (document.visibilityState === 'hidden' && rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
+      if (document.visibilityState === 'visible') {
+        redraw();
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    startOrRenderOnce();
+    redraw();
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [isPlaying, isLoading, paused, effect, glowColor]);
+  }, [trackId, isPlaying, isLoading, paused, effect, glowColor]);
 
   return (
     <div className="w-full flex flex-col items-center justify-center py-0.5 select-none">
@@ -812,14 +799,20 @@ function FullPlayerScrubber({
               transform: `scaleX(${initialRatio.toFixed(5)})`,
               transformOrigin: 'left center',
               willChange: 'transform',
+              transition: isScrubbing ? 'none' : 'transform 240ms linear',
             }}
             className="w-full h-full rounded-full bg-[#F4F4F5]"
           />
           <span
             ref={thumbRef}
             aria-hidden="true"
-            style={{ left: initialPct }}
-            className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-sm transition-[width,height,opacity] duration-150 ${
+            style={{
+              left: initialPct,
+              transition: isScrubbing
+                ? 'width 150ms, height 150ms, opacity 150ms'
+                : 'left 240ms linear, width 150ms, height 150ms, opacity 150ms',
+            }}
+            className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-sm ${
               isScrubbing
                 ? 'w-4 h-4 ring-4 ring-white/25'
                 : isScrubHover
@@ -913,11 +906,18 @@ export const FullPlayer = memo(function FullPlayer({
 }: FullPlayerProps) {
   const glowColor = useAdaptiveGlowColor(track.artworkUrl, track.fallbackColor || '#71717A');
   const safeDuration = duration > 0 ? duration : track.duration > 0 ? track.duration : 210;
-  const [coverScale, setCoverScale] = useState(1);
+  const [coverScale] = useState(1);
   const [tiltStyle, setTiltStyle] = useState({ rotateX: 0, rotateY: 0 });
 
   // Interactive Lyrics + Bilingual ID state
   const [lyricsOpen, setLyricsOpen] = useState(false);
+
+  useEffect(() => {
+    soundclubEngine.setLyricsPanelOpen(lyricsOpen);
+    return () => {
+      soundclubEngine.setLyricsPanelOpen(false);
+    };
+  }, [lyricsOpen]);
 
   useEffect(() => {
     const onCloseLyrics = () => setLyricsOpen(false);
@@ -1379,7 +1379,7 @@ export const FullPlayer = memo(function FullPlayer({
 
     const tick = () => {
       runFrame();
-      if (document.visibilityState !== 'hidden') {
+      if (document.visibilityState !== 'hidden' && isPlaying && lyricsOpen) {
         rafId = requestAnimationFrame(tick);
       } else {
         rafId = 0;
@@ -1387,9 +1387,9 @@ export const FullPlayer = memo(function FullPlayer({
     };
 
     const handleVis = () => {
-      if (document.visibilityState === 'visible' && !rafId) {
+      if (document.visibilityState === 'visible' && isPlaying && lyricsOpen && !rafId) {
         rafId = requestAnimationFrame(tick);
-      } else if (document.visibilityState === 'hidden' && rafId) {
+      } else if ((document.visibilityState === 'hidden' || !isPlaying || !lyricsOpen) && rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
@@ -1400,7 +1400,7 @@ export const FullPlayer = memo(function FullPlayer({
     });
 
     document.addEventListener('visibilitychange', handleVis);
-    if (document.visibilityState !== 'hidden') {
+    if (document.visibilityState !== 'hidden' && isPlaying && lyricsOpen) {
       rafId = requestAnimationFrame(tick);
     } else {
       runFrame();
@@ -1413,6 +1413,7 @@ export const FullPlayer = memo(function FullPlayer({
     };
   }, [
     lyricsOpen,
+    isPlaying,
     lyricsData?.syncedLines,
     lyricsData?.matchedDuration,
     lyricsData?.wordTimeline,
@@ -1969,7 +1970,6 @@ export const FullPlayer = memo(function FullPlayer({
                   paused={lyricsOpen || (!isPlaying && !isLoading)}
                   effect={effect}
                   glowColor={glowColor}
-                  onBassBeat={setCoverScale}
                 />
               </div>
         </div>

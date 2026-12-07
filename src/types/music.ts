@@ -37,6 +37,7 @@ export interface Track {
   listeners?: number;
   streamHeaders?: Record<string, string>;
   streamHeadersByUrl?: Record<string, Record<string, string>>;
+  skipSegments?: Array<{ start: number; end: number }>;
 }
 
 export interface PlaylistTrackItem {

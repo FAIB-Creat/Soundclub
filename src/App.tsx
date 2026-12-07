@@ -20,7 +20,6 @@ import {
   isCleanQualityTrack,
   LATIN_CATALOG_VERSION_KEY,
   normalizeTitleDedupeKey,
-  prefetchTracksInBackground,
   purgeStaleSearchCatalogCaches,
   resolveFreshBackupStreams,
   resolveNextQueueStep,
@@ -412,6 +411,7 @@ export default function App() {
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
         HOME_VIRAL_CACHE_KEY,
+        'soundway_stream_cache_v1',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -478,7 +478,6 @@ export default function App() {
               currentQueueIndexRef.current = 0;
               syncQueue(viralTracks);
             }
-            prefetchTracksInBackground(viralTracks.slice(0, 3));
           }
         })
         .catch(() => {})
@@ -503,12 +502,7 @@ export default function App() {
         currentQueueIndexRef.current = 0;
         syncQueue(cachedHome.tracks);
       }
-      prefetchTracksInBackground(cachedHome.tracks.slice(0, 3));
     } else {
-      const initialStarter = STARTER_TRACKS_BY_MOOD['Viral TikTok'] || [];
-      if (initialStarter.length > 0) {
-        prefetchTracksInBackground(initialStarter.slice(0, 3));
-      }
       refreshBerandaCharts();
     }
 
@@ -573,7 +567,6 @@ export default function App() {
             currentQueueIndexRef.current = 0;
             syncQueue(tracks);
           }
-          prefetchTracksInBackground(tracks.slice(0, 3));
         }
       })
       .catch(() => {})
@@ -630,7 +623,6 @@ export default function App() {
       .then((tracks) => {
         if (active && tracks.length > 0) {
           setEraTracks(tracks);
-          prefetchTracksInBackground(tracks.slice(0, 3));
         }
       })
       .catch(() => {})
@@ -1773,17 +1765,15 @@ export default function App() {
       if (candidates.length >= 4) break;
     }
 
-    if (candidates.length > 0) {
-      prefetchTracksInBackground(candidates);
-      for (const upcoming of candidates.slice(0, 2)) {
-        if (!getCachedLyrics(upcoming.title, upcoming.artist)) {
-          void fetchTrackLyrics(
-            upcoming.title,
-            upcoming.artist,
-            undefined,
-            upcoming.duration
-          ).catch(() => {});
-        }
+    if (candidates.length > 0 && currentTrack) {
+      const upcoming = candidates[0];
+      if (upcoming && !getCachedLyrics(upcoming.title, upcoming.artist)) {
+        void fetchTrackLyrics(
+          upcoming.title,
+          upcoming.artist,
+          undefined,
+          upcoming.duration
+        ).catch(() => {});
       }
     }
   }, [

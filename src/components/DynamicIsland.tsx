@@ -59,91 +59,16 @@ function FluidSpectrumWaveform({
   glowColor: string;
   barCount?: 3 | 5;
 }) {
-  const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
-  const heightsRef = useRef<number[]>([0.28, 0.42, 0.34, 0.46, 0.3]);
-  const phaseRef = useRef(0);
-
-  useEffect(() => {
-    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (!isPlaying || isLoading || reducedMotion) {
-      const idle = barCount === 3 ? [0.34, 0.62, 0.34] : [0.28, 0.46, 0.68, 0.46, 0.28];
-      idle.forEach((h, i) => {
-        const el = barRefs.current[i];
-        if (el) el.style.transform = `scaleY(${isPlaying ? h : 0.24})`;
-      });
-      return;
-    }
-
-    let rafId = 0;
-    const speed =
-      effect === 'sped_up'
-        ? 1.38
-        : effect === 'slowed_reverb'
-        ? 0.62
-        : effect === 'bass_boost'
-        ? 1.15
-        : 0.96;
-
-    const tick = () => {
-      if (document.hidden) {
-        rafId = 0;
-        return;
-      }
-      phaseRef.current += 0.085 * speed;
-      const t = phaseRef.current;
-      const liveLevels = soundclubEngine.getSpectrumLevels(barCount);
-      const hasLive = liveLevels.length === barCount;
-
-      for (let i = 0; i < barCount; i++) {
-        let target = 0.25;
-        if (hasLive) {
-          target = Math.max(0.2, Math.min(1, liveLevels[i] * 1.15));
-        } else {
-          const wave =
-            Math.sin(t * 2.1 + i * 1.15) * 0.32 +
-            Math.cos(t * 1.45 - i * 0.85) * 0.22;
-          const centerBias =
-            barCount === 3
-              ? i === 1
-                ? 0.58
-                : 0.4
-              : i === 2
-              ? 0.58
-              : i === 1 || i === 3
-              ? 0.48
-              : 0.36;
-          target = Math.max(0.18, Math.min(1, centerBias + wave));
-        }
-        heightsRef.current[i] += (target - heightsRef.current[i]) * 0.24;
-        const el = barRefs.current[i];
-        if (el) {
-          el.style.transform = `scaleY(${heightsRef.current[i].toFixed(3)})`;
-        }
-      }
-
-      rafId = requestAnimationFrame(tick);
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-      } else if (!rafId) {
-        rafId = requestAnimationFrame(tick);
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    if (!document.hidden) {
-      rafId = requestAnimationFrame(tick);
-    }
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [isPlaying, isLoading, effect, barCount]);
+  const activeAnimating = isPlaying && !isLoading;
+  const speedClass =
+    effect === 'sped_up'
+      ? '0.45s'
+      : effect === 'slowed_reverb'
+      ? '0.95s'
+      : effect === 'bass_boost'
+      ? '0.52s'
+      : '0.66s';
+  const eqAnimNames = ['eq-bar-1', 'eq-bar-2', 'eq-bar-3', 'eq-bar-2', 'eq-bar-1'];
 
   return (
     <span
@@ -153,18 +78,21 @@ function FluidSpectrumWaveform({
       {Array.from({ length: barCount }, (_, idx) => (
         <span
           key={idx}
-          ref={(el) => {
-            barRefs.current[idx] = el;
-          }}
           className="w-[2.5px] h-full rounded-full origin-center transition-opacity duration-200"
           style={{
             background:
               idx === Math.floor(barCount / 2)
                 ? '#FFFFFF'
                 : `linear-gradient(to top, ${glowColor}, #F4F4F5)`,
-            boxShadow: isPlaying && !isLoading ? `0 0 8px ${glowColor}C0` : 'none',
-            opacity: isPlaying && !isLoading ? 0.96 : 0.38,
-            transform: 'scaleY(0.24)',
+            boxShadow: activeAnimating ? `0 0 8px ${glowColor}C0` : 'none',
+            opacity: activeAnimating ? 0.96 : 0.38,
+            transform: activeAnimating ? undefined : 'scaleY(0.28)',
+            animationName: activeAnimating ? eqAnimNames[idx % eqAnimNames.length] : 'none',
+            animationDuration: speedClass,
+            animationTimingFunction: 'ease-in-out',
+            animationIterationCount: 'infinite',
+            animationDelay: `${idx * 90}ms`,
+            animationPlayState: activeAnimating ? 'running' : 'paused',
           }}
         />
       ))}
@@ -602,7 +530,7 @@ export const DynamicIsland = memo(function DynamicIsland({
 
     syncSweepRef.current = runFrame;
     const tick = () => {
-      if (document.hidden) {
+      if (document.hidden || !isPlaying || !expanded) {
         rafId = 0;
         return;
       }
@@ -610,7 +538,7 @@ export const DynamicIsland = memo(function DynamicIsland({
       rafId = requestAnimationFrame(tick);
     };
     const handleVisibility = () => {
-      if (document.hidden) {
+      if (document.hidden || !isPlaying || !expanded) {
         if (rafId) {
           cancelAnimationFrame(rafId);
           rafId = 0;
@@ -620,8 +548,10 @@ export const DynamicIsland = memo(function DynamicIsland({
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
-    if (!document.hidden) {
+    if (!document.hidden && isPlaying && expanded) {
       rafId = requestAnimationFrame(tick);
+    } else {
+      runFrame();
     }
     return () => {
       syncSweepRef.current = null;
@@ -630,6 +560,7 @@ export const DynamicIsland = memo(function DynamicIsland({
     };
   }, [
     expanded,
+    isPlaying,
     currentTrack,
     cleanSyncedLines,
     wordMetaPerLine,
