@@ -23,6 +23,7 @@ export interface NativePlaybackSyncPayload {
   artworkUrl: string;
   streamUrl: string;
   backupUrls?: string[];
+  headers?: Record<string, string>;
   isPlaying: boolean;
   positionMs: number;
   durationMs: number;
@@ -58,6 +59,7 @@ interface MusicPlaybackPluginInterface {
   play(options: {
     url: string;
     backupUrls?: string[];
+    headers?: Record<string, string>;
     title: string;
     artist: string;
     album: string;
@@ -80,6 +82,12 @@ interface MusicPlaybackPluginInterface {
   setPlaybackSpeed(options: { speed: number }): Promise<void>;
   setLyricLine(options: { lyric: string; nextLyric?: string }): Promise<void>;
   setIslandOffsetY(options: { offsetDp: number }): Promise<void>;
+  setIslandBounds(options: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }): Promise<void>;
   getState(): Promise<NativeTakeoverSnapshot>;
   getIslandCapability(): Promise<NativeIslandCapability>;
   checkOverlayPermission(): Promise<{ granted: boolean }>;
@@ -422,6 +430,7 @@ function activateHtml5Failover(seq: number, startIdx = 0): void {
 export async function playNativeStream(options: {
   url: string;
   backupUrls?: string[];
+  headers?: Record<string, string>;
   track: Track;
   positionSec?: number;
   durationSec?: number;
@@ -476,6 +485,7 @@ export async function playNativeStream(options: {
     await MusicPlayback.play({
       url: options.url,
       backupUrls: options.backupUrls || [],
+      ...(options.headers ? { headers: options.headers } : {}),
       title: track.title || 'Soundway',
       artist: track.artist || 'Pemutar Musik',
       album: track.album || 'Soundway',
@@ -591,10 +601,29 @@ export function syncNativeLyricLine(lyric: string, nextLyric = ''): void {
   void MusicPlayback.setLyricLine({ lyric: clean, nextLyric: cleanNext }).catch(() => {});
 }
 
+let lastIslandBoundsSig = '';
+
 export function syncNativeIslandOffsetY(offsetDp: number): void {
   if (!isNativeAndroidPlatform()) return;
-  const clamped = Math.max(6, Math.min(26, Math.round(Number.isFinite(offsetDp) ? offsetDp : 13)));
+  const clamped = Math.max(4, Math.min(32, Math.round(Number.isFinite(offsetDp) ? offsetDp : 11)));
   void MusicPlayback.setIslandOffsetY({ offsetDp: clamped }).catch(() => {});
+}
+
+export function syncNativeIslandBounds(bounds: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): void {
+  if (!isNativeAndroidPlatform()) return;
+  const width = Math.max(136, Math.min(210, Math.round(bounds.width || 168)));
+  const height = Math.max(28, Math.min(44, Math.round(bounds.height || 34)));
+  const x = Math.round(bounds.x || 0);
+  const y = Math.round(bounds.y || 11);
+  const sig = `${x}|${y}|${width}|${height}`;
+  if (sig === lastIslandBoundsSig) return;
+  lastIslandBoundsSig = sig;
+  void MusicPlayback.setIslandBounds({ x, y, width, height }).catch(() => {});
 }
 
 export async function getNativeIslandCapability(): Promise<NativeIslandCapability | null> {
@@ -661,6 +690,7 @@ export function syncNativePlaybackState(
     isPlaying: boolean;
     streamUrl: string;
     backupUrls?: string[];
+    headers?: Record<string, string>;
     positionSec: number;
     durationSec: number;
     playbackSpeed?: number;
@@ -712,6 +742,7 @@ export function syncNativePlaybackState(
     artworkUrl: track.artworkUrl || '',
     streamUrl: options.streamUrl || '',
     backupUrls: options.backupUrls || [],
+    ...(options.headers ? { headers: options.headers } : {}),
     isPlaying: Boolean(options.isPlaying),
     positionMs: posMs,
     durationMs: durMs,

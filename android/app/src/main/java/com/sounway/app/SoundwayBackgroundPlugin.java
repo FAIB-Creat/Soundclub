@@ -99,6 +99,10 @@ public class SoundwayBackgroundPlugin extends Plugin {
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
+        JSObject headersObj = call.getObject("headers");
+        if (headersObj != null) {
+            intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
+        }
 
         try {
             ContextCompat.startForegroundService(context, intent);

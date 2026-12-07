@@ -14,15 +14,18 @@ import {
   evaluateLyricsTimeline,
   filterMandarinLyricLines,
   filterMandarinPlainLyrics,
+  getLyricSyncOffsetStorageKey,
+  LYRIC_SYNC_OFFSET_EVENT,
+  readLyricSyncOffsetSec,
   resolveLineWordSchedules,
   type SyncedLyricLine,
 } from '../services/lyricsService';
 import type { AudioDeviceStatus, SoundEffectMode, Track } from '../types/music';
 import {
   CAPSULE_AUTO_SHRINK_MS,
-  CAPSULE_EXPANDED_AUTO_COLLAPSE_MS,
   shouldDismissCapsuleOnSwipe,
 } from '../utils/capsuleDisplay';
+import { syncNativeIslandBounds } from '../services/nativePlaybackBridge';
 import { TrackArtwork } from './TrackArtwork';
 
 interface DynamicIslandProps {
@@ -197,6 +200,7 @@ export const DynamicIsland = memo(function DynamicIsland({
   const [isLineGap, setIsLineGap] = useState(false);
   const [liveCollapsedLyric, setLiveCollapsedLyric] = useState('');
 
+  const compactPillRef = useRef<HTMLDivElement | null>(null);
   const shrinkTimerRef = useRef<number | null>(null);
   const expandedCollapseTimerRef = useRef<number | null>(null);
   const activeWordSpansRef = useRef<Array<HTMLSpanElement | null>>([]);
@@ -207,6 +211,7 @@ export const DynamicIsland = memo(function DynamicIsland({
   const activeLineIdxRef = useRef(-1);
   const isLineGapRef = useRef(false);
   const syncSweepRef = useRef<(() => void) | null>(null);
+  const lyricSyncOffsetRef = useRef<number>(readLyricSyncOffsetSec(currentTrack));
 
   const pointerStateRef = useRef<{
     active: boolean;
@@ -250,7 +255,7 @@ export const DynamicIsland = memo(function DynamicIsland({
       );
       const timeline = evaluateLyricsTimeline(
         cleanSyncedLines,
-        Math.max(0, timeSec - offset),
+        Math.max(0, timeSec - offset + lyricSyncOffsetRef.current),
         totalDur
       );
       const next =
@@ -293,14 +298,10 @@ export const DynamicIsland = memo(function DynamicIsland({
     }
   }, []);
 
+  // Expanded card stays open until user taps outside or swipes up (no CAPSULE_EXPANDED_AUTO_COLLAPSE_MS timer)
   const resetExpandedAutoCollapseTimer = useCallback(() => {
     clearExpandedCollapseTimer();
-    if (!expanded) return;
-    expandedCollapseTimerRef.current = window.setTimeout(() => {
-      expandedCollapseTimerRef.current = null;
-      setExpanded(false);
-    }, CAPSULE_EXPANDED_AUTO_COLLAPSE_MS);
-  }, [expanded, clearExpandedCollapseTimer]);
+  }, [clearExpandedCollapseTimer]);
 
   const scheduleAutoShrink = useCallback(() => {
     if (shrinkTimerRef.current !== null) {
@@ -327,10 +328,23 @@ export const DynamicIsland = memo(function DynamicIsland({
     smoothedVocalRef.current = 0;
     activeLineIdxRef.current = -1;
     isLineGapRef.current = false;
+    lyricSyncOffsetRef.current = readLyricSyncOffsetSec(currentTrack);
     setActiveLineIdx(-1);
     setIsLineGap(false);
     wakeAndResetShrinkTimer();
-  }, [currentTrack?.id, wakeAndResetShrinkTimer]);
+  }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, wakeAndResetShrinkTimer]);
+
+  useEffect(() => {
+    const targetKey = getLyricSyncOffsetStorageKey(currentTrack);
+    const handleOffsetChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ key?: string; offsetSec?: number }>).detail;
+      if (!detail || detail.key !== targetKey) return;
+      lyricSyncOffsetRef.current = typeof detail.offsetSec === 'number' ? detail.offsetSec : 0;
+      syncSweepRef.current?.();
+    };
+    window.addEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
+    return () => window.removeEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
+  }, [currentTrack?.title, currentTrack?.artist]);
 
   // Manage collapsed auto-shrink (4s) & expanded untouched auto-collapse (5s)
   useEffect(() => {
@@ -482,7 +496,10 @@ export const DynamicIsland = memo(function DynamicIsland({
         anchorStatus.locked && autoSyncAnchorRef.current.measuredVocalStartSec !== null
           ? anchorStatus.autoSyncOffset
           : durationOffset;
-      const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
+      const calibratedTime = Math.max(
+        0,
+        liveTime - effectiveAutoOffset + lyricSyncOffsetRef.current
+      );
 
       if (calibratedTime < Math.max(0.35, cleanSyncedLines[0].time - 0.25)) {
         vocalOnsetLockedRef.current = false;
@@ -624,6 +641,35 @@ export const DynamicIsland = memo(function DynamicIsland({
     if (!expanded) return;
     syncSweepRef.current?.();
   }, [expanded, activeLineIdx, isLineGap, cleanSyncedLines]);
+
+  // Measure the compact in-app Dynamic Island pill and mirror exact dimensions 1:1 to Android overlay
+  useLayoutEffect(() => {
+    if (expanded || !currentTrack) return;
+    const el = compactPillRef.current;
+    if (!el) return;
+
+    const pushBounds = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width >= 120 && rect.height >= 26) {
+        syncNativeIslandBounds({
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height,
+        });
+      }
+    };
+
+    pushBounds();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => pushBounds());
+      ro.observe(el);
+    }
+    return () => {
+      ro?.disconnect();
+    };
+  }, [expanded, isCompact, currentTrack?.id]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const targetEl = e.target as HTMLElement | null;
@@ -785,8 +831,9 @@ export const DynamicIsland = memo(function DynamicIsland({
       )}
 
       {/* Center-Locked Top Dynamic Island Container */}
-      <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 flex justify-center w-[calc(100vw-24px)] max-w-[392px] pointer-events-none">
+      <div className="fixed top-[11px] left-1/2 -translate-x-1/2 z-50 flex justify-center w-[calc(100vw-24px)] max-w-[392px] pointer-events-none">
         <motion.div
+          ref={!expanded ? compactPillRef : undefined}
           layout={!isDragging}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
@@ -795,16 +842,20 @@ export const DynamicIsland = memo(function DynamicIsland({
           transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
           style={{
             transformOrigin: 'top center',
-            backgroundColor: 'rgba(18, 18, 21, 0.95)',
+            backgroundColor: expanded ? 'rgba(18, 18, 21, 0.95)' : '#000000',
             transform: isDragging
               ? `translate3d(0px, ${dragOffsetY}px, 0) scale(${dismissPreview ? 0.94 : 1.01})`
               : undefined,
             opacity: dismissPreview ? 0.55 : 1,
             touchAction: 'none',
-            borderColor: currentTrack ? `${glowColor}38` : 'rgba(255, 255, 255, 0.14)',
-            boxShadow: '0 10px 24px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255,255,255,0.1)',
+            borderColor: expanded
+              ? currentTrack
+                ? `${glowColor}38`
+                : 'rgba(255, 255, 255, 0.14)'
+              : '#2A2A30',
+            boxShadow: '0 10px 24px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255,255,255,0.08)',
           }}
-          className={`pointer-events-auto bg-[#121215]/95 border overflow-hidden select-none ${
+          className={`pointer-events-auto border overflow-hidden select-none ${
             isDragging || expanded ? 'will-change-transform' : ''
           } ${
             isDragging
@@ -814,15 +865,15 @@ export const DynamicIsland = memo(function DynamicIsland({
             expanded
               ? 'w-full rounded-[28px] p-4'
               : isCompact
-              ? 'w-fit max-w-full rounded-full px-3 py-1.5 cursor-pointer'
+              ? 'w-[168px] h-[34px] rounded-full px-2 flex items-center cursor-pointer'
               : hasLiveLyricPreview
-              ? 'w-fit max-w-[310px] sm:max-w-[348px] rounded-[22px] px-3.5 py-2 cursor-pointer'
-              : 'w-fit max-w-[290px] sm:max-w-[320px] rounded-full px-3.5 py-2 cursor-pointer'
+              ? 'w-fit max-w-[290px] sm:max-w-[330px] rounded-[22px] px-3 py-1.5 cursor-pointer'
+              : 'w-[168px] h-[34px] rounded-full px-2 flex items-center cursor-pointer'
           }`}
         >
           {!expanded ? (
-            isCompact ? (
-              /* Auto-shrunk centered compact pill after 4s idle - title remains locked alongside artwork */
+            isCompact || !hasLiveLyricPreview ? (
+              /* Camera-aligned centered compact pill: 22dp art + marquee title + mini 3-bar equalizer */
               <div
                 role="button"
                 tabIndex={0}
@@ -834,10 +885,10 @@ export const DynamicIsland = memo(function DynamicIsland({
                     setExpanded(true);
                   }
                 }}
-                className="flex items-center justify-center gap-2 min-h-[22px] max-w-full min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
+                className="flex items-center justify-between gap-1.5 w-full min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-full"
               >
                 <span
-                  className="w-5 h-5 rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
+                  className="w-[22px] h-[22px] rounded-full overflow-hidden shrink-0 ring-1 ring-white/25 animate-slow-spin"
                   style={{
                     animationPlayState: isPlaying && !isLoading ? 'running' : 'paused',
                   }}
@@ -850,9 +901,15 @@ export const DynamicIsland = memo(function DynamicIsland({
                   />
                 </span>
 
-                <p className="text-xs font-medium text-[#F4F4F5] tracking-tight whitespace-nowrap truncate max-w-[140px]">
-                  {currentTrack.title}
-                </p>
+                <div className="min-w-0 flex-1 overflow-hidden">
+                  <p
+                    className={`text-[11.5px] font-semibold text-[#FFFFFF] tracking-tight whitespace-nowrap ${
+                      currentTrack.title.length > 14 ? 'soundway-marquee' : 'truncate'
+                    }`}
+                  >
+                    {currentTrack.title}
+                  </p>
+                </div>
 
                 {isLoading ? (
                   <span className="flex items-center gap-1 pr-0.5 shrink-0" aria-hidden="true">

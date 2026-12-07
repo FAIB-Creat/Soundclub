@@ -490,6 +490,7 @@ class SoundclubAudioEngine {
         track: Track
       ) => Promise<{
         urls: string[];
+        headers?: Record<string, string>;
         videoIds?: string[];
         duration?: number;
       } | null>)
@@ -620,6 +621,7 @@ class SoundclubAudioEngine {
           track: Track
         ) => Promise<{
           urls: string[];
+          headers?: Record<string, string>;
           videoIds?: string[];
           duration?: number;
         } | null>)
@@ -3670,6 +3672,7 @@ class SoundclubAudioEngine {
             void playNativeStream({
               url: freshUrls[0],
               backupUrls: freshUrls.slice(1),
+              headers: backup.headers || track.streamHeaders,
               track,
               positionSec: 0,
               durationSec: this.state.duration,
@@ -3746,10 +3749,12 @@ class SoundclubAudioEngine {
         ...rawNativeUrls.filter((u) => !isPreviewAudioUrl(u)),
         ...rawNativeUrls.filter((u) => isPreviewAudioUrl(u)),
       ];
+      let resolvedNativeHeaders = track.streamHeaders;
       if (nativeUrls.length === 0 && this.backupStreamResolver) {
         const backup = await this.backupStreamResolver(track).catch(() => null);
         if (token !== this.activePlaybackToken) return;
         if (backup?.urls?.length) {
+          resolvedNativeHeaders = backup.headers || resolvedNativeHeaders;
           for (const u of backup.urls) {
             if (u && /^https?:\/\//i.test(u) && !nativeUrls.includes(u)) {
               nativeUrls.push(u);
@@ -3773,6 +3778,7 @@ class SoundclubAudioEngine {
           await playNativeStream({
             url: nativeUrls[0],
             backupUrls: nativeUrls.slice(1),
+            headers: resolvedNativeHeaders,
             track,
             positionSec: 0,
             durationSec: this.state.duration,

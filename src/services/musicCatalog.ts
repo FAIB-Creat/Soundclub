@@ -76,6 +76,7 @@ export const CLIENT_STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 interface CachedStreamEntry {
   streamUrl: string;
   fallbackUrls?: string[];
+  streamHeaders?: Record<string, string>;
   candidateVideoIds?: string[];
   artworkUrl?: string;
   duration?: number;
@@ -3748,6 +3749,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
   );
 
   // 2. Client-side 4-Path Parallel Race (YouTube InnerTube ANDROID, Deezer, iTunes ID, JioSaavn/Audius, Piped) on native/static origins
+  let resolvedStreamHeaders: Record<string, string> | undefined;
   let multiSourceClientPromise: ReturnType<typeof resolveAudioStreamMultiSource> | null = null;
   if (collectedUrls.length === 0 && !isWebServerOrigin()) {
     multiSourceClientPromise = resolveAudioStreamMultiSource(
@@ -3883,7 +3885,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
                 item.primaryArtists ||
                 '';
               const durSec = Math.round(Number(item.duration || 0));
-              if (!songName || durSec <= 60) continue;
+              if (!songName || durSec <= 90) continue;
               if (scoreStrictTrackMatch(track.title, track.artist, songName, artistName) < 12) {
                 continue;
               }
@@ -3946,7 +3948,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         for (const item of res.data.data.slice(0, 5)) {
           if (!item.id) continue;
           const dur = Number(item.duration) || 0;
-          if (dur <= 60) continue;
+          if (dur <= 90) continue;
           if (officialDuration > 20 && !isStrictVerifiedStreamDuration(dur, officialDuration, HARD_MAX_DURATION_DIFF_SEC)) {
             continue;
           }
@@ -4043,7 +4045,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       for (const b of multiResolved.backupUrls) {
         if (!isPreviewAudioUrl(b)) appendCandidateUrl(b);
       }
-      if (multiResolved.durationSec && multiResolved.durationSec >= 50) {
+      if (multiResolved.durationSec && multiResolved.durationSec >= 90) {
         resolvedDuration = multiResolved.durationSec;
       }
     }
@@ -4051,7 +4053,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       for (const u of chosenMeta.urls) {
         if (!isPreviewAudioUrl(u)) appendCandidateUrl(u);
       }
-      if (!resolvedDuration && chosenMeta.duration >= 50) {
+      if (!resolvedDuration && chosenMeta.duration >= 90) {
         resolvedDuration = chosenMeta.duration;
       }
     }
@@ -4076,9 +4078,12 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     for (const u of [...fullTrackUrls, ...previewBackupUrls]) {
       if (!collectedUrls.includes(u)) collectedUrls.push(u);
     }
+    if (multiResolved?.headers && multiResolved.url === collectedUrls[0]) {
+      resolvedStreamHeaders = multiResolved.headers;
+    }
   }
 
-  // 2.5 Guaranteed CapacitorHttp multi-source fallback (YouTube InnerTube ANDROID, Deezer, iTunes ID, JioSaavn, Audius) if still unresolved
+  // 2.5 Guaranteed CapacitorHttp multi-source fallback if still unresolved
   if (collectedUrls.length === 0 && !signal?.aborted) {
     try {
       const fallbackResolved = await resolveAudioStreamMultiSource(
@@ -4090,12 +4095,20 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
         for (const b of fallbackResolved.backupUrls) {
           if (b && !collectedUrls.includes(b)) collectedUrls.push(b);
         }
+        if (fallbackResolved.headers && fallbackResolved.url === collectedUrls[0]) {
+          resolvedStreamHeaders = fallbackResolved.headers;
+        }
         if (!resolvedDuration && fallbackResolved.durationSec) {
           resolvedDuration = fallbackResolved.durationSec;
         }
       }
     } catch {
       // ignore
+    }
+  } else if (multiSourceClientPromise && collectedUrls.length > 0) {
+    const multiWinner = await multiSourceClientPromise.catch(() => null);
+    if (multiWinner?.headers && multiWinner.url === collectedUrls[0]) {
+      resolvedStreamHeaders = multiWinner.headers;
     }
   }
 
@@ -4115,6 +4128,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
     const entry: CachedStreamEntry = {
       streamUrl: collectedUrls[0],
       fallbackUrls: collectedUrls.slice(1),
+      ...(resolvedStreamHeaders ? { streamHeaders: resolvedStreamHeaders } : {}),
       candidateVideoIds: collectedVideoIds,
       artworkUrl: track.artworkUrl,
       duration: finalDuration,
@@ -4127,6 +4141,7 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       ...track,
       streamUrl: entry.streamUrl,
       fallbackUrls: entry.fallbackUrls,
+      ...(resolvedStreamHeaders ? { streamHeaders: resolvedStreamHeaders } : {}),
       candidateVideoIds: collectedVideoIds,
       duration: finalDuration,
       ...(finalOfficialDuration ? { officialDuration: finalOfficialDuration } : {}),
@@ -4164,6 +4179,7 @@ export function getCachedPlayableTrack(track: Track): Track | null {
     ...track,
     streamUrl: cached.streamUrl,
     fallbackUrls: cached.fallbackUrls,
+    ...(cached.streamHeaders ? { streamHeaders: cached.streamHeaders } : {}),
     candidateVideoIds: mergeVideoIds(
       cached.candidateVideoIds,
       track.candidateVideoIds,
@@ -4179,7 +4195,13 @@ export function getCachedPlayableTrack(track: Track): Track | null {
 
 export async function resolveFreshBackupStreams(
   track: Track
-): Promise<{ urls: string[]; videoIds: string[]; duration: number; isPreviewFallback?: boolean } | null> {
+): Promise<{
+  urls: string[];
+  headers?: Record<string, string>;
+  videoIds: string[];
+  duration: number;
+  isPreviewFallback?: boolean;
+} | null> {
   if (track.source === 'local') return null;
 
   const keyByTitle = getTrackCacheKey(track);
@@ -4227,7 +4249,7 @@ export async function resolveFreshBackupStreams(
       for (const u of winner.meta.urls) {
         if (u && !collectedUrls.includes(u)) collectedUrls.push(u);
       }
-      if (winner.meta.duration >= 50 && !resolvedDuration) {
+      if (winner.meta.duration >= 90 && !resolvedDuration) {
         resolvedDuration = winner.meta.duration;
       }
     } catch {
@@ -4261,9 +4283,15 @@ export async function resolveFreshBackupStreams(
     return null;
   }
 
+  const resolvedHeaders =
+    multiBackup?.headers && multiBackup.url === collectedUrls[0]
+      ? multiBackup.headers
+      : undefined;
+
   const entry: CachedStreamEntry = {
     streamUrl: collectedUrls[0],
     fallbackUrls: collectedUrls.slice(1),
+    ...(resolvedHeaders ? { streamHeaders: resolvedHeaders } : {}),
     candidateVideoIds: verifiedVideoIds.length > 0 ? verifiedVideoIds : candidateVideoIds,
     artworkUrl: track.artworkUrl,
     duration: resolvedDuration,
@@ -4275,6 +4303,7 @@ export async function resolveFreshBackupStreams(
 
   return {
     urls: collectedUrls,
+    ...(resolvedHeaders ? { headers: resolvedHeaders } : {}),
     videoIds: entry.candidateVideoIds || candidateVideoIds,
     duration: resolvedDuration,
   };
@@ -4297,6 +4326,7 @@ export async function resolveTrackPlayable(
       ...track,
       streamUrl: cached.streamUrl,
       fallbackUrls: cached.fallbackUrls,
+      ...(cached.streamHeaders ? { streamHeaders: cached.streamHeaders } : {}),
       candidateVideoIds: mergeVideoIds(
         cached.candidateVideoIds,
         track.candidateVideoIds,

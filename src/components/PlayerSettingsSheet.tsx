@@ -568,17 +568,17 @@ export function PlayerSettingsSheet({
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
                             <p className="text-xs font-semibold text-[#F4F4F5]">
-                              Posisi Vertikal Dynamic Island
+                              Posisi Vertikal Dynamic Island (Luar Aplikasi)
                             </p>
                             <p className="text-[11px] text-[#A1A1AA] mt-0.5 leading-snug">
-                              Sejajarkan kapsul luar aplikasi dengan kamera depan
+                              Sejajarkan kapsul luar aplikasi tepat di kamera depan
                             </p>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
-                            {islandOffsetDp !== 13 && (
+                            {islandOffsetDp !== 11 && (
                               <button
                                 type="button"
-                                onClick={() => onChangeIslandOffsetDp(13)}
+                                onClick={() => onChangeIslandOffsetDp(11)}
                                 className="px-2 py-1 rounded-lg bg-white/[0.06] text-[10px] font-semibold text-[#D4D4D8] hover:bg-white/[0.12] transition-colors"
                               >
                                 Default
@@ -592,26 +592,26 @@ export function PlayerSettingsSheet({
 
                         <input
                           type="range"
-                          min={6}
-                          max={26}
+                          min={4}
+                          max={32}
                           step={1}
                           value={islandOffsetDp}
                           onChange={(e) => onChangeIslandOffsetDp(Number(e.target.value))}
                           aria-label="Posisi Vertikal Dynamic Island"
                           style={{
                             background: `linear-gradient(to right, #F4F4F5 ${Math.round(
-                              ((islandOffsetDp - 6) / 20) * 100
+                              ((islandOffsetDp - 4) / 28) * 100
                             )}%, rgba(255,255,255,0.12) ${Math.round(
-                              ((islandOffsetDp - 6) / 20) * 100
+                              ((islandOffsetDp - 4) / 28) * 100
                             )}%)`,
                           }}
                           className="w-full h-1.5 rounded-full soundway-slider"
                         />
 
                         <div className="flex items-center justify-between text-[10px] font-mono text-[#71717A]">
-                          <span>6dp (Atas)</span>
-                          <span>13dp (Kamera)</span>
-                          <span>26dp (Bawah)</span>
+                          <span>4dp (Atas)</span>
+                          <span>11dp (Kamera)</span>
+                          <span>32dp (Bawah)</span>
                         </div>
                       </div>
                     )}

@@ -27,7 +27,12 @@ import {
   fetchTrackLyrics,
   getCachedLyrics,
   getCachedTranslation,
+  getLyricSyncOffsetStorageKey,
   isIndonesianLyricsOrTrack,
+  LYRIC_SYNC_OFFSET_EVENT,
+  LYRIC_SYNC_OFFSET_PRESETS,
+  persistLyricSyncOffsetSec,
+  readLyricSyncOffsetSec,
   resolveLineWordSchedules,
   translateLyricsToIndonesian,
   type LyricsResult,
@@ -952,6 +957,10 @@ export const FullPlayer = memo(function FullPlayer({
   const activeLyricIndexRef = useRef<number>(-1);
   const [isLyricGap, setIsLyricGap] = useState<boolean>(false);
   const isLyricGapRef = useRef<boolean>(false);
+  const [lyricSyncOffsetSec, setLyricSyncOffsetSec] = useState<number>(() =>
+    readLyricSyncOffsetSec(track)
+  );
+  const lyricSyncOffsetRef = useRef<number>(lyricSyncOffsetSec);
 
   useEffect(() => {
     try {
@@ -979,6 +988,9 @@ export const FullPlayer = memo(function FullPlayer({
     prevPaintedLineRef.current = -1;
     activeLyricIndexRef.current = -1;
     isLyricGapRef.current = false;
+    const savedOffset = readLyricSyncOffsetSec(track);
+    lyricSyncOffsetRef.current = savedOffset;
+    setLyricSyncOffsetSec(savedOffset);
     setActiveLyricIndex(-1);
     setIsLyricGap(false);
     setLyricsLoading(false);
@@ -990,7 +1002,30 @@ export const FullPlayer = memo(function FullPlayer({
     }
   }, [track.id, track.title, track.artist]);
 
+  useEffect(() => {
+    const targetKey = getLyricSyncOffsetStorageKey(track);
+    const handleOffsetChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ key?: string; offsetSec?: number }>).detail;
+      if (!detail || detail.key !== targetKey) return;
+      const next = typeof detail.offsetSec === 'number' ? detail.offsetSec : 0;
+      lyricSyncOffsetRef.current = next;
+      setLyricSyncOffsetSec(next);
+    };
+    window.addEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
+    return () => window.removeEventListener(LYRIC_SYNC_OFFSET_EVENT, handleOffsetChanged);
+  }, [track.title, track.artist]);
+
   const syncWordSweepRef = useRef<(() => void) | null>(null);
+
+  const handleSelectLyricOffset = useCallback(
+    (offsetSec: number) => {
+      const saved = persistLyricSyncOffsetSec(track, offsetSec);
+      lyricSyncOffsetRef.current = saved;
+      setLyricSyncOffsetSec(saved);
+      syncWordSweepRef.current?.();
+    },
+    [track]
+  );
 
   useEffect(() => {
     if (!lyricsOpen) return;
@@ -1080,7 +1115,7 @@ export const FullPlayer = memo(function FullPlayer({
     return () => controller.abort();
   }, [lyricsOpen, translateIdEnabled, lyricSourceLines, track.id, track.title, track.artist]);
 
-  // Precompute Enhanced LRC or syllable/punctuation-weighted word timing slots for zero-alloc 60fps sync
+  // Precompute authentic word/note-duration timings (KRC / YRC / Enhanced LRC); plain LRC uses whole-line mode
   const wordMetaPerLine = useMemo(() => {
     const lines = lyricsData?.syncedLines || [];
     return lines.map((line) => buildLineWordTimings(line.text, line.words));
@@ -1209,7 +1244,10 @@ export const FullPlayer = memo(function FullPlayer({
         anchorStatus.locked && autoSyncAnchorRef.current.measuredVocalStartSec !== null
           ? anchorStatus.autoSyncOffset
           : durationOffset;
-      const calibratedTime = Math.max(0, liveTime - effectiveAutoOffset);
+      const calibratedTime = Math.max(
+        0,
+        liveTime - effectiveAutoOffset + lyricSyncOffsetRef.current
+      );
 
       if (calibratedTime < Math.max(0.35, lines[0].time - 0.25)) {
         vocalOnsetLockedRef.current = false;
@@ -1578,31 +1616,62 @@ export const FullPlayer = memo(function FullPlayer({
             }}
             className="absolute inset-0 w-full h-full rounded-3xl bg-[#121215]/95 ring-1 ring-white/[0.06] shadow-xl flex flex-col overflow-hidden transition-[opacity,visibility] duration-200 ease-out"
           >
-                <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-2.5 border-b border-white/10 shrink-0">
+                <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-2.5 border-b border-white/10 shrink-0">
                   <span className="text-xs font-semibold tracking-wide text-white/95 truncate">
                     Lirik Lagu
                   </span>
 
-                  {(!lyricsLoading && lyricSourceLines.length > 0 && !isIndonesianLyricsOrTrack(lyricSourceLines, track.title, track.artist, translationData?.sourceLang)) && (
-                    <button
-                      type="button"
-                      onClick={() => setTranslateIdEnabled((prev) => !prev)}
-                      aria-pressed={translateIdEnabled}
-                      aria-label="Aktifkan atau matikan terjemahan lirik Bahasa Indonesia"
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] sm:text-xs font-medium transition-all shrink-0 active:scale-95 h-7 ${
-                        translateIdEnabled
-                          ? 'bg-white text-black shadow-sm'
-                          : 'bg-white/10 text-white/85 hover:bg-white/18 border border-white/12'
-                      }`}
-                    >
-                      {translationLoading ? (
-                        <Loader2 size={12} className="animate-spin" />
-                      ) : (
-                        <Languages size={12} />
-                      )}
-                      <span className="whitespace-nowrap">Terjemahan ID</span>
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!lyricsLoading && lyricsData && lyricsData.syncedLines.length > 0 && (
+                      <div
+                        role="group"
+                        aria-label="Penyesuaian sinkronisasi lirik"
+                        className="inline-flex items-center rounded-full bg-white/[0.06] border border-white/10 p-0.5 h-7"
+                      >
+                        {LYRIC_SYNC_OFFSET_PRESETS.map((preset) => {
+                          const active = Math.abs(lyricSyncOffsetSec - preset) < 0.01;
+                          const label =
+                            preset > 0 ? `+${preset.toFixed(1)}s` : `${preset.toFixed(1)}s`;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => handleSelectLyricOffset(preset)}
+                              aria-pressed={active}
+                              className={`px-2 h-6 rounded-full text-[10px] font-medium tabular-nums transition-colors ${
+                                active
+                                  ? 'bg-white text-black shadow-sm'
+                                  : 'text-white/70 hover:text-white'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(!lyricsLoading && lyricSourceLines.length > 0 && !isIndonesianLyricsOrTrack(lyricSourceLines, track.title, track.artist, translationData?.sourceLang)) && (
+                      <button
+                        type="button"
+                        onClick={() => setTranslateIdEnabled((prev) => !prev)}
+                        aria-pressed={translateIdEnabled}
+                        aria-label="Aktifkan atau matikan terjemahan lirik Bahasa Indonesia"
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] sm:text-xs font-medium transition-all shrink-0 active:scale-95 h-7 ${
+                          translateIdEnabled
+                            ? 'bg-white text-black shadow-sm'
+                            : 'bg-white/10 text-white/85 hover:bg-white/18 border border-white/12'
+                        }`}
+                      >
+                        {translationLoading ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Languages size={12} />
+                        )}
+                        <span className="whitespace-nowrap">Terjemahan ID</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div

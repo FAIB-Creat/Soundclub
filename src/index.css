@@ -237,3 +237,19 @@ input[type="range"].soundway-slider::-moz-range-thumb {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
 }
 
+@keyframes soundway-marquee {
+  0%, 15% {
+    transform: translateX(0%);
+  }
+  85%, 100% {
+    transform: translateX(-45%);
+  }
+}
+
+.soundway-marquee {
+  display: inline-block;
+  min-width: max-content;
+  animation: soundway-marquee 7s linear infinite alternate;
+  will-change: transform;
+}
+

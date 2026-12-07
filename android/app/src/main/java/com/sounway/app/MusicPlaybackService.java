@@ -58,10 +58,12 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONObject;
 
 public class MusicPlaybackService extends Service {
 
@@ -80,6 +82,7 @@ public class MusicPlaybackService extends Service {
     public static final String ACTION_SET_SPEED = "com.sounway.app.action.SET_SPEED";
     public static final String ACTION_SET_LYRIC = "com.sounway.app.action.SET_LYRIC";
     public static final String ACTION_SET_ISLAND_OFFSET = "com.sounway.app.action.SET_ISLAND_OFFSET";
+    public static final String ACTION_SET_ISLAND_BOUNDS = "com.sounway.app.action.SET_ISLAND_BOUNDS";
     public static final String ACTION_APP_FOREGROUND = "com.sounway.app.action.APP_FOREGROUND";
     public static final String ACTION_APP_FOREGROUNDED = "com.sounway.app.action.APP_FOREGROUNDED";
     public static final String ACTION_APP_BACKGROUNDED = "com.sounway.app.action.APP_BACKGROUNDED";
@@ -92,6 +95,7 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_ARTWORK_URL = "artworkUrl";
     public static final String EXTRA_STREAM_URL = "streamUrl";
     public static final String EXTRA_BACKUP_URLS = "backupUrls";
+    public static final String EXTRA_HEADERS = "streamHeaders";
     public static final String EXTRA_IS_PLAYING = "isPlaying";
     public static final String EXTRA_POSITION_MS = "positionMs";
     public static final String EXTRA_DURATION_MS = "durationMs";
@@ -101,6 +105,8 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_NEXT_LYRIC_LINE = "nextLyricLine";
     public static final String EXTRA_DEVICE_LABEL = "deviceLabel";
     public static final String EXTRA_ISLAND_OFFSET_DP = "islandOffsetDp";
+    public static final String EXTRA_ISLAND_WIDTH_DP = "islandWidthDp";
+    public static final String EXTRA_ISLAND_HEIGHT_DP = "islandHeightDp";
     public static final String EXTRA_APP_FOREGROUND = "appForeground";
     public static final String EXTRA_NEXT_TITLE = "nextTitle";
     public static final String EXTRA_NEXT_ARTIST = "nextArtist";
@@ -108,9 +114,13 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_NEXT_STREAM_URL = "nextStreamUrl";
     public static final String EXTRA_NEXT_DURATION_MS = "nextDurationMs";
 
-    private static final int DEFAULT_ISLAND_OFFSET_DP = 13;
-    private static final int MIN_ISLAND_OFFSET_DP = 6;
-    private static final int MAX_ISLAND_OFFSET_DP = 26;
+    private static final int DEFAULT_ISLAND_OFFSET_DP = 11;
+    private static final int MIN_ISLAND_OFFSET_DP = 4;
+    private static final int MAX_ISLAND_OFFSET_DP = 32;
+    private static final int DEFAULT_ISLAND_WIDTH_DP = 168;
+    private static final int DEFAULT_ISLAND_HEIGHT_DP = 34;
+    private static final String KEY_ISLAND_WIDTH_DP = "island_width_dp";
+    private static final String KEY_ISLAND_HEIGHT_DP = "island_height_dp";
 
     public interface ActionListener {
         void onMediaAction(String action, long seekPositionMs);
@@ -199,12 +209,15 @@ public class MusicPlaybackService extends Service {
     private String currentArtworkUrl = "";
     private String currentStreamUrl = "";
     private final List<String> streamCandidates = new ArrayList<>();
+    private final Map<String, String> currentStreamHeaders = new HashMap<>();
     private int currentCandidateIndex = 0;
 
     private String currentLyricLine = "";
     private String nextLyricLine = "";
     private String currentDeviceLabel = "Speaker Perangkat";
     private int islandOffsetDp = DEFAULT_ISLAND_OFFSET_DP;
+    private int islandWidthDp = DEFAULT_ISLAND_WIDTH_DP;
+    private int islandHeightDp = DEFAULT_ISLAND_HEIGHT_DP;
     private volatile boolean isPlaying = false;
     private volatile boolean isLoading = false;
     private volatile boolean playbackWanted = false;
@@ -230,7 +243,7 @@ public class MusicPlaybackService extends Service {
     private View overlayPillView;
     private ImageView overlayArtView;
     private TextView overlayLineView;
-    private ImageButton overlayActionView;
+    private BarEqualizerView overlayEqView;
     private WindowManager.LayoutParams overlayPillLp;
     private boolean overlayAttached = false;
 
@@ -240,7 +253,7 @@ public class MusicPlaybackService extends Service {
     private ImageView expandedArtView;
     private TextView expandedTitleView;
     private TextView expandedArtistView;
-    private FiveBarEqualizerView expandedEqView;
+    private BarEqualizerView expandedEqView;
     private TextView expandedDeviceView;
     private ImageButton expandedPlayBtn;
     private TextView expandedMoreBtn;
@@ -266,7 +279,7 @@ public class MusicPlaybackService extends Service {
                     emitStateToBridge("PLAYING", null);
                 }
             } catch (Exception ignored) {}
-            mainHandler.postDelayed(this, 250L);
+            mainHandler.postDelayed(this, 150L);
         }
     };
 
@@ -327,6 +340,8 @@ public class MusicPlaybackService extends Service {
         islandOffsetDp = clampIslandOffsetDp(
             prefs.getInt(SoundwayBootReceiver.KEY_ISLAND_OFFSET_DP, DEFAULT_ISLAND_OFFSET_DP)
         );
+        islandWidthDp = clampIslandWidthDp(prefs.getInt(KEY_ISLAND_WIDTH_DP, DEFAULT_ISLAND_WIDTH_DP));
+        islandHeightDp = clampIslandHeightDp(prefs.getInt(KEY_ISLAND_HEIGHT_DP, DEFAULT_ISLAND_HEIGHT_DP));
         initPowerLocks();
         initMediaSession();
     }
@@ -430,6 +445,10 @@ public class MusicPlaybackService extends Service {
         } else if (ACTION_SET_ISLAND_OFFSET.equals(action)) {
             int offsetDp = intent.getIntExtra(EXTRA_ISLAND_OFFSET_DP, DEFAULT_ISLAND_OFFSET_DP);
             applyIslandOffsetDp(offsetDp);
+        } else if (ACTION_SET_ISLAND_BOUNDS.equals(action)) {
+            int wDp = intent.getIntExtra(EXTRA_ISLAND_WIDTH_DP, DEFAULT_ISLAND_WIDTH_DP);
+            int hDp = intent.getIntExtra(EXTRA_ISLAND_HEIGHT_DP, DEFAULT_ISLAND_HEIGHT_DP);
+            applyIslandBoundsDp(wDp, hDp);
         } else if (ACTION_APP_FOREGROUNDED.equals(action)) {
             appInForeground = true;
             updateOutsideAppOverlay();
@@ -450,6 +469,22 @@ public class MusicPlaybackService extends Service {
         return START_NOT_STICKY;
     }
 
+    private void applyStreamHeadersJson(@Nullable String headersJson) {
+        currentStreamHeaders.clear();
+        if (headersJson == null || headersJson.trim().isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject(headersJson);
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = obj.optString(k, "");
+                if (k != null && !k.trim().isEmpty() && v != null && !v.trim().isEmpty()) {
+                    currentStreamHeaders.put(k.trim(), v.trim());
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void applyPlayNativeIntent(Intent intent) {
         String title = intent.getStringExtra(EXTRA_TITLE);
         String artist = intent.getStringExtra(EXTRA_ARTIST);
@@ -457,6 +492,7 @@ public class MusicPlaybackService extends Service {
         String artworkUrl = intent.getStringExtra(EXTRA_ARTWORK_URL);
         String streamUrl = intent.getStringExtra(EXTRA_STREAM_URL);
         ArrayList<String> backupUrls = intent.getStringArrayListExtra(EXTRA_BACKUP_URLS);
+        applyStreamHeadersJson(intent.getStringExtra(EXTRA_HEADERS));
         long positionMs = Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L));
         long durationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
         float speed = intent.getFloatExtra(EXTRA_SPEED, 1.0f);
@@ -546,6 +582,10 @@ public class MusicPlaybackService extends Service {
         String artworkUrl = intent.getStringExtra(EXTRA_ARTWORK_URL);
         String streamUrl = intent.getStringExtra(EXTRA_STREAM_URL);
         ArrayList<String> backupUrls = intent.getStringArrayListExtra(EXTRA_BACKUP_URLS);
+        String headersJson = intent.getStringExtra(EXTRA_HEADERS);
+        if (headersJson != null && !headersJson.trim().isEmpty()) {
+            applyStreamHeadersJson(headersJson);
+        }
         boolean playing = intent.getBooleanExtra(EXTRA_IS_PLAYING, false);
         long positionMs = Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L));
         long durationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
@@ -839,8 +879,48 @@ public class MusicPlaybackService extends Service {
         }
     }
 
+    private void applyIslandBoundsDp(int widthDp, int heightDp) {
+        int clampedW = clampIslandWidthDp(widthDp);
+        int clampedH = clampIslandHeightDp(heightDp);
+        islandWidthDp = clampedW;
+        islandHeightDp = clampedH;
+        try {
+            SharedPreferences prefs = getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            prefs.edit()
+                .putInt(KEY_ISLAND_WIDTH_DP, clampedW)
+                .putInt(KEY_ISLAND_HEIGHT_DP, clampedH)
+                .apply();
+        } catch (Exception ignored) {}
+        Runnable updateLayout = () -> {
+            if (windowManager == null) return;
+            if (overlayAttached && overlayPillView != null && overlayPillLp != null) {
+                overlayPillLp.width = dp(islandWidthDp);
+                overlayPillLp.height = dp(islandHeightDp);
+                try {
+                    windowManager.updateViewLayout(overlayPillView, overlayPillLp);
+                } catch (Exception ignored) {}
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            updateLayout.run();
+        } else {
+            mainHandler.post(updateLayout);
+        }
+    }
+
     private static int clampIslandOffsetDp(int rawDp) {
         return Math.max(MIN_ISLAND_OFFSET_DP, Math.min(MAX_ISLAND_OFFSET_DP, rawDp));
+    }
+
+    private static int clampIslandWidthDp(int rawDp) {
+        return Math.max(136, Math.min(210, rawDp));
+    }
+
+    private static int clampIslandHeightDp(int rawDp) {
+        return Math.max(28, Math.min(44, rawDp));
     }
 
     private int getIslandOffsetDp() {
@@ -854,6 +934,28 @@ public class MusicPlaybackService extends Service {
             );
         } catch (Exception ignored) {}
         return islandOffsetDp;
+    }
+
+    private int getIslandWidthDp() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            islandWidthDp = clampIslandWidthDp(prefs.getInt(KEY_ISLAND_WIDTH_DP, islandWidthDp));
+        } catch (Exception ignored) {}
+        return islandWidthDp;
+    }
+
+    private int getIslandHeightDp() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            islandHeightDp = clampIslandHeightDp(prefs.getInt(KEY_ISLAND_HEIGHT_DP, islandHeightDp));
+        } catch (Exception ignored) {}
+        return islandHeightDp;
     }
 
     private void startNativeTakeoverPlayer(String streamUrl, long startPositionMs) {
@@ -901,7 +1003,7 @@ public class MusicPlaybackService extends Service {
                     "User-Agent",
                     "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) Cronet/122.0.6261.105"
                 );
-            } else if (streamUrl.contains("c=TVHTML5_SIMPLY_EMBEDDED_PLAYER")) {
+            } else if (streamUrl.contains("c=TVHTML5_SIMPLY_EMBEDDED_PLAYER") || streamUrl.contains("c=TVHTML5")) {
                 headers.put(
                     "User-Agent",
                     "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
@@ -921,6 +1023,14 @@ public class MusicPlaybackService extends Service {
                 headers.put("Referer", "https://www.youtube.com/");
             } else if (streamUrl.contains("sndcdn.com") || streamUrl.contains("soundcloud.com")) {
                 headers.put("Referer", "https://soundcloud.com/");
+            } else if (streamUrl.contains("music.163.com") || streamUrl.contains("126.net")) {
+                headers.put("Referer", "https://music.163.com/");
+            } else if (streamUrl.contains("bilivideo.") || streamUrl.contains("bilibili.com")) {
+                headers.put("Referer", "https://www.bilibili.com/");
+                headers.put("Origin", "https://www.bilibili.com");
+            }
+            if (!currentStreamHeaders.isEmpty() && currentCandidateIndex == 0) {
+                headers.putAll(currentStreamHeaders);
             }
             try {
                 mp.setDataSource(getApplicationContext(), Uri.parse(streamUrl), headers);
@@ -1341,20 +1451,15 @@ public class MusicPlaybackService extends Service {
 
     private void syncCompactPillViews() {
         if (overlayLineView != null) {
-            String lineText = !currentLyricLine.isEmpty() ? currentLyricLine : currentTitle;
+            String titleText = !currentTitle.isEmpty() ? currentTitle : "Soundway";
             CharSequence existing = overlayLineView.getText();
-            if (existing == null || !lineText.equals(existing.toString())) {
-                overlayLineView.setText(lineText);
+            if (existing == null || !titleText.equals(existing.toString())) {
+                overlayLineView.setText(titleText);
                 overlayLineView.setSelected(true);
             }
         }
-        if (overlayActionView != null) {
-            overlayActionView.setImageDrawable(
-                isPlaying
-                    ? createPauseDrawable(Color.WHITE, dp(12))
-                    : createPlayDrawable(Color.WHITE, dp(12))
-            );
-            overlayActionView.setContentDescription(isPlaying ? "Jeda" : "Putar");
+        if (overlayEqView != null) {
+            overlayEqView.setPlaying(isPlaying);
         }
         if (overlayArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
             overlayArtView.setImageBitmap(cachedArtworkBitmap);
@@ -1435,7 +1540,7 @@ public class MusicPlaybackService extends Service {
             LinearLayout pill = new LinearLayout(this);
             pill.setOrientation(LinearLayout.HORIZONTAL);
             pill.setGravity(Gravity.CENTER_VERTICAL);
-            pill.setPadding(dp(7), 0, dp(7), 0);
+            pill.setPadding(dp(8), 0, dp(9), 0);
             pill.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
             GradientDrawable bg = new GradientDrawable();
@@ -1445,7 +1550,7 @@ public class MusicPlaybackService extends Service {
             pill.setBackground(bg);
 
             ImageView art = new ImageView(this);
-            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(24), dp(24));
+            LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(22), dp(22));
             art.setLayoutParams(artLp);
             art.setScaleType(ImageView.ScaleType.CENTER_CROP);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -1467,7 +1572,7 @@ public class MusicPlaybackService extends Service {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 1f
             );
-            lineLp.setMarginStart(dp(7));
+            lineLp.setMarginStart(dp(6));
             lineLp.setMarginEnd(dp(6));
             lineTv.setLayoutParams(lineLp);
             lineTv.setTextColor(Color.parseColor("#FFFFFF"));
@@ -1479,26 +1584,13 @@ public class MusicPlaybackService extends Service {
             lineTv.setHorizontallyScrolling(true);
             lineTv.setSelected(true);
 
-            ImageButton actionBtn = new ImageButton(this);
-            LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(dp(24), dp(24));
-            actionBtn.setLayoutParams(actionLp);
-            actionBtn.setBackgroundColor(Color.TRANSPARENT);
-            actionBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            actionBtn.setPadding(dp(2), dp(2), dp(2), dp(2));
-            actionBtn.setImageDrawable(
-                isPlaying
-                    ? createPauseDrawable(Color.WHITE, dp(12))
-                    : createPlayDrawable(Color.WHITE, dp(12))
-            );
-            actionBtn.setContentDescription(isPlaying ? "Jeda" : "Putar");
-            actionBtn.setOnClickListener(v -> {
-                if (isPlaying) handleUserPauseAction();
-                else handleUserPlayAction();
-            });
+            BarEqualizerView miniEq = new BarEqualizerView(this, 3);
+            LinearLayout.LayoutParams eqLp = new LinearLayout.LayoutParams(dp(16), dp(14));
+            miniEq.setLayoutParams(eqLp);
 
             pill.addView(art);
             pill.addView(lineTv);
-            pill.addView(actionBtn);
+            pill.addView(miniEq);
 
             // Tapping compact pill outside app MUST NOT launch MainActivity; toggle expanded card instead
             pill.setOnClickListener(v -> expandOutsideAppOverlay());
@@ -1508,8 +1600,8 @@ public class MusicPlaybackService extends Service {
                 : WindowManager.LayoutParams.TYPE_PHONE;
 
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                dp(216),
-                dp(36),
+                dp(getIslandWidthDp()),
+                dp(getIslandHeightDp()),
                 windowType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -1527,7 +1619,7 @@ public class MusicPlaybackService extends Service {
             overlayPillView = pill;
             overlayArtView = art;
             overlayLineView = lineTv;
-            overlayActionView = actionBtn;
+            overlayEqView = miniEq;
             overlayPillLp = lp;
             overlayAttached = true;
             syncCompactPillViews();
@@ -1641,7 +1733,7 @@ public class MusicPlaybackService extends Service {
                 metaCol.addView(titleTv);
                 metaCol.addView(artistTv);
 
-                FiveBarEqualizerView eqView = new FiveBarEqualizerView(this);
+                BarEqualizerView eqView = new BarEqualizerView(this, 5);
                 LinearLayout.LayoutParams eqLp = new LinearLayout.LayoutParams(dp(24), dp(18));
                 eqView.setLayoutParams(eqLp);
 
@@ -1854,9 +1946,13 @@ public class MusicPlaybackService extends Service {
     }
 
     private void removeCompactPillOnly() {
+        if (overlayEqView != null) {
+            overlayEqView.setPlaying(false);
+        }
         if (!overlayAttached || overlayPillView == null || windowManager == null) {
             overlayAttached = false;
             overlayPillView = null;
+            overlayEqView = null;
             overlayPillLp = null;
             return;
         }
@@ -1866,7 +1962,7 @@ public class MusicPlaybackService extends Service {
         overlayPillView = null;
         overlayArtView = null;
         overlayLineView = null;
-        overlayActionView = null;
+        overlayEqView = null;
         overlayPillLp = null;
         overlayAttached = false;
     }
@@ -2079,10 +2175,10 @@ public class MusicPlaybackService extends Service {
         };
     }
 
-    private final class FiveBarEqualizerView extends View {
+    private final class BarEqualizerView extends View {
         private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF barRect = new RectF();
-        private final float[] levels = new float[] { 0.35f, 0.72f, 0.95f, 0.58f, 0.40f };
+        private final float[] levels;
         private boolean playing = false;
         private long phaseTick = 0L;
 
@@ -2094,7 +2190,7 @@ public class MusicPlaybackService extends Service {
                 for (int i = 0; i < levels.length; i++) {
                     double wave = Math.sin(phaseTick * 0.36 + i * 1.15) * 0.34
                         + Math.cos(phaseTick * 0.21 - i * 0.8) * 0.22;
-                    float base = (i == 2) ? 0.62f : (i == 1 || i == 3) ? 0.52f : 0.40f;
+                    float base = (i == levels.length / 2) ? 0.62f : (i % 2 == 1) ? 0.52f : 0.40f;
                     levels[i] = Math.max(0.22f, Math.min(1.0f, base + (float) wave));
                 }
                 invalidate();
@@ -2102,8 +2198,12 @@ public class MusicPlaybackService extends Service {
             }
         };
 
-        FiveBarEqualizerView(Context context) {
+        BarEqualizerView(Context context, int barCount) {
             super(context);
+            int safeCount = Math.max(3, Math.min(5, barCount));
+            this.levels = safeCount == 3
+                ? new float[] { 0.42f, 0.88f, 0.54f }
+                : new float[] { 0.35f, 0.72f, 0.95f, 0.58f, 0.40f };
             barPaint.setStyle(Paint.Style.FILL);
         }
 
@@ -2114,11 +2214,9 @@ public class MusicPlaybackService extends Service {
             if (active) {
                 post(frameRunnable);
             } else {
-                levels[0] = 0.26f;
-                levels[1] = 0.36f;
-                levels[2] = 0.44f;
-                levels[3] = 0.36f;
-                levels[4] = 0.26f;
+                for (int i = 0; i < levels.length; i++) {
+                    levels[i] = (i == levels.length / 2) ? 0.44f : 0.28f;
+                }
                 invalidate();
             }
         }

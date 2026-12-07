@@ -107,6 +107,10 @@ public class MusicPlaybackPlugin extends Plugin {
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
         intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
         intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
+        JSObject headersObj = call.getObject("headers");
+        if (headersObj != null) {
+            intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
+        }
 
         startServiceSafely(context, intent);
         call.resolve();
@@ -205,9 +209,9 @@ public class MusicPlaybackPlugin extends Plugin {
     public void setIslandOffsetY(PluginCall call) {
         Context ctx = getContext();
         if (ctx != null) {
-            Double rawObj = call.getDouble("offsetDp", 13.0);
-            int rawDp = rawObj != null ? (int) Math.round(rawObj) : 13;
-            int clampedDp = Math.max(6, Math.min(26, rawDp));
+            Double rawObj = call.getDouble("offsetDp", 11.0);
+            int rawDp = rawObj != null ? (int) Math.round(rawObj) : 11;
+            int clampedDp = Math.max(4, Math.min(32, rawDp));
             SharedPreferences prefs = ctx.getSharedPreferences(
                 SoundwayBootReceiver.PREFS_NAME,
                 Context.MODE_PRIVATE
@@ -218,6 +222,33 @@ public class MusicPlaybackPlugin extends Plugin {
             Intent intent = new Intent(ctx, MusicPlaybackService.class);
             intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_OFFSET);
             intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_OFFSET_DP, clampedDp);
+            try {
+                ctx.startService(intent);
+            } catch (Exception ignored) {}
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setIslandBounds(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            Double wObj = call.getDouble("width", 168.0);
+            Double hObj = call.getDouble("height", 34.0);
+            int widthDp = Math.max(136, Math.min(210, wObj != null ? (int) Math.round(wObj) : 168));
+            int heightDp = Math.max(28, Math.min(44, hObj != null ? (int) Math.round(hObj) : 34));
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                SoundwayBootReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            prefs.edit()
+                .putInt("island_width_dp", widthDp)
+                .putInt("island_height_dp", heightDp)
+                .apply();
+            Intent intent = new Intent(ctx, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_BOUNDS);
+            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_WIDTH_DP, widthDp);
+            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_DP, heightDp);
             try {
                 ctx.startService(intent);
             } catch (Exception ignored) {}

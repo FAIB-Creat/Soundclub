@@ -35,7 +35,7 @@ export interface Track {
   pipedVideoId?: string;
   candidateVideoIds?: string[];
   listeners?: number;
-
+  streamHeaders?: Record<string, string>;
 }
 
 export interface PlaylistTrackItem {

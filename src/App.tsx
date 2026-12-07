@@ -1290,6 +1290,7 @@ export default function App() {
             isPlaying: engineIsPlayingRef.current || clock.isPlaying,
             streamUrl: soundclubEngine.getActiveStreamUrl() || track.streamUrl || '',
             backupUrls: track.fallbackUrls || [],
+            ...(track.streamHeaders ? { headers: track.streamHeaders } : {}),
             positionSec: currentTime,
             durationSec: effectiveDur,
             playbackSpeed: clock.playbackRate,
@@ -2068,6 +2069,7 @@ export default function App() {
     syncNativePlaybackState(currentTrack, {
       isPlaying: engineState.isPlaying,
       streamUrl: soundclubEngine.getActiveStreamUrl() || currentTrack?.streamUrl || '',
+      ...(currentTrack?.streamHeaders ? { headers: currentTrack.streamHeaders } : {}),
       positionSec: clock.time,
       durationSec: engineState.duration > 0 ? engineState.duration : currentTrack?.duration || 0,
       playbackSpeed: clock.playbackRate,
@@ -2097,6 +2099,7 @@ export default function App() {
         syncNativePlaybackState(track, {
           isPlaying: true,
           streamUrl: soundclubEngine.getActiveStreamUrl() || track.streamUrl || '',
+          ...(track.streamHeaders ? { headers: track.streamHeaders } : {}),
           positionSec: clock.time,
           durationSec: dur,
           playbackSpeed: clock.playbackRate,
