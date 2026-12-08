@@ -55,6 +55,7 @@ import {
   canDrawOverlayPermission,
   getNativeIslandCapability,
   isNativeAndroidPlatform,
+  markUserToggleAction,
   moveNativeAppToBackground,
   pauseNativeStream,
   registerNativeMediaActionHandlers,
@@ -1001,12 +1002,26 @@ export default function App() {
     mainScrollRef.current?.scrollTo({ top: 0 });
   }, [activeTab]);
 
+  const lastUserActionAtRef = useRef<number>(0);
+  const userActionIntentRef = useRef<boolean | null>(null);
+
   // Subscribe to Web Audio Engine, Backup Stream Reconnect & TWS auto-disable notifications
   useEffect(() => {
     soundclubEngine.setBackupStreamResolver(resolveFreshBackupStreams);
     const unsubEngine = soundclubEngine.subscribe((snap) => {
       masterVolumeRef.current = snap.masterVolume;
       setMasterVolume(snap.masterVolume);
+      const now = Date.now();
+      const withinUserActionLock =
+        now - lastUserActionAtRef.current < 800 && userActionIntentRef.current !== null;
+      if (withinUserActionLock) {
+        const lockedPlaying = snap.isLoading ? false : Boolean(userActionIntentRef.current);
+        setEngineState({
+          ...snap,
+          isPlaying: lockedPlaying,
+        });
+        return;
+      }
       setEngineState(snap);
     });
     const unsubAutoDisable = soundclubEngine.subscribeEightDAutoDisable((msg) => {
@@ -1320,6 +1335,9 @@ export default function App() {
       const optimisticDur = track.officialDuration || track.duration || 0;
 
       // Update UI, MediaSession, and Dynamic Island atomically & synchronously in <1ms on every tap
+      lastUserActionAtRef.current = Date.now();
+      userActionIntentRef.current = true;
+      markUserToggleAction(true);
       setTrackTransitionDir(options?.direction ?? 1);
       currentTrackRef.current = track;
       setCurrentTrack(track);
@@ -1561,9 +1579,11 @@ export default function App() {
       effectOverride?: SoundEffectMode,
       isCustomPlaylist = false
     ) => {
-      // Zero-cancel guard: if user taps the currently loaded/loading track, toggle play/pause cleanly
       if (currentTrackRef.current?.id === track.id) {
         if (skipDebounceTimerRef.current === null && soundclubEngine.isTrackLoading(track.id)) {
+          lastUserActionAtRef.current = Date.now();
+          userActionIntentRef.current = true;
+          markUserToggleAction(true);
           userIntentPlayRef.current = true;
           shouldAutoPlayRef.current = true;
           soundclubEngine.unlockAudioForUserGesture();
@@ -1571,6 +1591,10 @@ export default function App() {
         }
         if (soundclubEngine.hasActiveSourceForTrack(track.id)) {
           const isCurrentlyPlaying = soundclubEngine.getLiveLyricsClock().isPlaying;
+          const nextPlaying = !isCurrentlyPlaying;
+          lastUserActionAtRef.current = Date.now();
+          userActionIntentRef.current = nextPlaying;
+          markUserToggleAction(nextPlaying);
           if (isCurrentlyPlaying) {
             userIntentPlayRef.current = false;
             shouldAutoPlayRef.current = false;
@@ -1741,6 +1765,10 @@ export default function App() {
     const activeTrack = currentTrackRef.current;
     if (soundclubEngine.hasActiveSourceForTrack(activeTrack?.id)) {
       const isCurrentlyPlaying = soundclubEngine.getLiveLyricsClock().isPlaying;
+      const nextPlaying = !isCurrentlyPlaying;
+      lastUserActionAtRef.current = Date.now();
+      userActionIntentRef.current = nextPlaying;
+      markUserToggleAction(nextPlaying);
       if (isCurrentlyPlaying) {
         userIntentPlayRef.current = false;
         shouldAutoPlayRef.current = false;
@@ -1754,6 +1782,9 @@ export default function App() {
       return;
     }
     if (activeTrack) {
+      lastUserActionAtRef.current = Date.now();
+      userActionIntentRef.current = true;
+      markUserToggleAction(true);
       userIntentPlayRef.current = true;
       shouldAutoPlayRef.current = true;
       soundclubEngine.unlockAudioForUserGesture();
@@ -1975,6 +2006,9 @@ export default function App() {
   useEffect(() => {
     const handlers = {
       onPlay: () => {
+        lastUserActionAtRef.current = Date.now();
+        userActionIntentRef.current = true;
+        markUserToggleAction(true);
         userIntentPlayRef.current = true;
         shouldAutoPlayRef.current = true;
         if (soundclubEngine.isNativeAndroidBackend()) {
@@ -1985,6 +2019,9 @@ export default function App() {
         if (!soundclubEngine.getLiveLyricsClock().isPlaying) handleTogglePlay();
       },
       onPause: () => {
+        lastUserActionAtRef.current = Date.now();
+        userActionIntentRef.current = false;
+        markUserToggleAction(false);
         userIntentPlayRef.current = false;
         shouldAutoPlayRef.current = false;
         if (soundclubEngine.isNativeAndroidBackend()) {

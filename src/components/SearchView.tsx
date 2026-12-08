@@ -125,8 +125,8 @@ export const SearchView = memo(function SearchView({
             }}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
-            placeholder="Cari lagu Indo, DJ TikTok, atau lagu luar..."
-            aria-label="Cari lagu Indo, DJ TikTok, atau lagu luar"
+            placeholder="Cari judul lagu, penyanyi, atau potongan lirik..."
+            aria-label="Cari judul lagu, penyanyi, atau potongan lirik"
             className={`w-full h-12 sm:h-13 pl-11 pr-12 rounded-full bg-[#141418] text-sm sm:text-base text-[#F4F4F5] placeholder:text-[#71717A] border transition-colors focus:outline-none ${
               focused ? 'border-white/30 bg-[#18181E]' : 'border-white/10'
             }`}
@@ -151,7 +151,7 @@ export const SearchView = memo(function SearchView({
           <p className="text-sm text-[#A1A1AA]">
             {activeGenreTitle
               ? `Memuat daftar lagu ${activeGenreTitle}...`
-              : 'Mencari lagu di katalog Indo & global...'}
+              : 'Mencari lagu & potongan lirik...'}
           </p>
         </div>
       ) : hasSearched && results.length === 0 ? (

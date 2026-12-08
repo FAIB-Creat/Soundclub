@@ -1,5 +1,7 @@
 package com.sounway.app;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.AppOpsManager;
 import android.app.Notification;
@@ -61,6 +63,7 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.view.animation.AccelerateDecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -68,6 +71,7 @@ import android.widget.TextView;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
+import androidx.interpolator.view.animation.FastOutSlowInInterpolator;
 import androidx.media.session.MediaButtonReceiver;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -255,6 +259,10 @@ public class MusicPlaybackService extends Service {
 
     private static final long PREPARE_TIMEOUT_MS = 5000L;
     private static final long ADVANCE_TIMEOUT_MS = 2200L;
+    private static final long USER_TOGGLE_LOCK_MS = 800L;
+    private static final long OUTGOING_FADE_MS = 140L;
+    private static final long INCOMING_RAMP_MS = 320L;
+    private static final float INCOMING_RAMP_START_FACTOR = 0.15f;
 
     private MediaPlayer nativePlayer;
     private boolean nativePlayerPrepared = false;
@@ -263,6 +271,8 @@ public class MusicPlaybackService extends Service {
     private volatile boolean nativeAdvanceConfirmed = false;
     private volatile long playbackBaselinePosMs = 0L;
     private volatile long lastNativeUserToggleElapsed = 0L;
+    @Nullable
+    private ValueAnimator volumeRampAnimator;
     @Nullable
     private Runnable prepareTimeoutRunnable;
     @Nullable
@@ -331,11 +341,15 @@ public class MusicPlaybackService extends Service {
     private BarEqualizerView expandedEqView;
     private TextView expandedDeviceView;
     private ImageButton expandedPlayBtn;
-    private TextView expandedMoreBtn;
     private ImageButton expandedNextBtn;
     private TextView expandedCurrentLyricView;
     private TextView expandedNextLyricView;
     private WindowManager.LayoutParams expandedCardLp;
+    @Nullable
+    private GradientDrawable expandedCardBg;
+    @Nullable
+    private ValueAnimator islandAnim;
+    private boolean isCollapsingIsland = false;
     private boolean expandedAttached = false;
 
     private static final long GAME_WATCHDOG_INTERVAL_MS = 1000L;
@@ -900,12 +914,12 @@ public class MusicPlaybackService extends Service {
         }
         if (!takeoverActive) {
             boolean recentUserToggle =
-                (SystemClock.elapsedRealtime() - lastNativeUserToggleElapsed) < 600L;
+                (SystemClock.elapsedRealtime() - lastNativeUserToggleElapsed) < USER_TOGGLE_LOCK_MS;
             if (!recentUserToggle || playing == isPlaying) {
                 isPlaying = playing;
                 playbackWanted = playing;
             }
-            if (isPlaying || (isValidStreamUrl(nextSafeStream) && positionMs > 0L)) {
+            if (!recentUserToggle && (isPlaying || (isValidStreamUrl(nextSafeStream) && positionMs > 0L))) {
                 isLoading = false;
             }
             lastPositionMs = positionMs;
@@ -995,11 +1009,11 @@ public class MusicPlaybackService extends Service {
         if (takeoverActive && nativePlayer != null && nativePlayerPrepared) {
             requestAudioFocus();
             try {
-                nativePlayer.setVolume(1.0f, 1.0f);
-                if (currentVolume > 0.01f && currentVolume < 0.99f) {
-                    nativePlayer.setVolume(currentVolume, currentVolume);
-                }
+                cancelVolumeRamp();
+                float startVol = Math.max(0f, Math.min(1f, currentVolume * INCOMING_RAMP_START_FACTOR));
+                nativePlayer.setVolume(startVol, startVol);
                 nativePlayer.start();
+                rampNativeVolume(nativePlayer, INCOMING_RAMP_START_FACTOR, 1.0f, INCOMING_RAMP_MS, true, null);
                 if (nativeAdvanceConfirmed) {
                     isPlaying = true;
                     isLoading = false;
@@ -1116,7 +1130,125 @@ public class MusicPlaybackService extends Service {
         stopForegroundAndSelf();
     }
 
+    private void cancelVolumeRamp() {
+        Runnable runCancel = () -> {
+            if (volumeRampAnimator != null) {
+                volumeRampAnimator.cancel();
+                volumeRampAnimator = null;
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCancel.run();
+        } else {
+            mainHandler.post(runCancel);
+        }
+    }
+
+    private void rampNativeVolume(
+        final MediaPlayer targetMp,
+        final float fromFactor,
+        final float toFactor,
+        final long durationMs,
+        final boolean cubicOut,
+        @Nullable final Runnable onComplete
+    ) {
+        Runnable startRamp = () -> {
+            if (volumeRampAnimator != null) {
+                volumeRampAnimator.cancel();
+                volumeRampAnimator = null;
+            }
+            if (targetMp == null) {
+                if (onComplete != null) onComplete.run();
+                return;
+            }
+            if (durationMs <= 0L || Math.abs(toFactor - fromFactor) < 0.005f) {
+                try {
+                    float v = Math.max(0f, Math.min(1f, toFactor * currentVolume));
+                    targetMp.setVolume(v, v);
+                } catch (Exception ignored) {}
+                if (onComplete != null) onComplete.run();
+                return;
+            }
+            ValueAnimator anim = ValueAnimator.ofFloat(fromFactor, toFactor);
+            anim.setDuration(durationMs);
+            if (cubicOut) {
+                anim.setInterpolator(input -> {
+                    float inv = 1f - input;
+                    return 1f - (inv * inv * inv);
+                });
+            }
+            anim.addUpdateListener(a -> {
+                float factor = (float) a.getAnimatedValue();
+                float v = Math.max(0f, Math.min(1f, factor * currentVolume));
+                try {
+                    targetMp.setVolume(v, v);
+                } catch (Exception ignored) {}
+            });
+            anim.addListener(new AnimatorListenerAdapter() {
+                private boolean wasCancelled = false;
+
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    wasCancelled = true;
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (volumeRampAnimator == animation) {
+                        volumeRampAnimator = null;
+                    }
+                    if (!wasCancelled && onComplete != null) {
+                        onComplete.run();
+                    }
+                }
+            });
+            volumeRampAnimator = anim;
+            anim.start();
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            startRamp.run();
+        } else {
+            mainHandler.post(startRamp);
+        }
+    }
+
+    private void fadeOutAndReleaseMediaPlayer(@Nullable final MediaPlayer outgoingMp) {
+        if (outgoingMp == null) return;
+        Runnable runFade = () -> {
+            ValueAnimator fade = ValueAnimator.ofFloat(1.0f, 0.0f);
+            fade.setDuration(OUTGOING_FADE_MS);
+            fade.addUpdateListener(a -> {
+                float factor = (float) a.getAnimatedValue();
+                float v = Math.max(0f, Math.min(1f, factor * currentVolume));
+                try {
+                    outgoingMp.setVolume(v, v);
+                } catch (Exception ignored) {}
+            });
+            fade.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    try {
+                        if (outgoingMp.isPlaying()) outgoingMp.stop();
+                    } catch (Exception ignored) {}
+                    try {
+                        outgoingMp.reset();
+                    } catch (Exception ignored) {}
+                    try {
+                        outgoingMp.release();
+                    } catch (Exception ignored) {}
+                }
+            });
+            fade.start();
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runFade.run();
+        } else {
+            mainHandler.post(runFade);
+        }
+    }
+
     private void applyVolume(float volume) {
+        cancelVolumeRamp();
         currentVolume = Math.max(0f, Math.min(1f, volume));
         if (nativePlayer != null) {
             try {
@@ -1374,8 +1506,23 @@ public class MusicPlaybackService extends Service {
         updateOutsideAppOverlay();
 
         try {
+            cancelVolumeRamp();
             if (nativePlayer == null) {
                 nativePlayer = new MediaPlayer();
+            } else if (nativePlayerPrepared) {
+                boolean wasPlaying = false;
+                try {
+                    wasPlaying = nativePlayer.isPlaying();
+                } catch (Exception ignored) {}
+                if (wasPlaying) {
+                    MediaPlayer outgoingMp = nativePlayer;
+                    nativePlayer = new MediaPlayer();
+                    nativePlayerPrepared = false;
+                    fadeOutAndReleaseMediaPlayer(outgoingMp);
+                } else {
+                    nativePlayerPrepared = false;
+                    nativePlayer.reset();
+                }
             } else {
                 nativePlayerPrepared = false;
                 try {
@@ -1473,10 +1620,8 @@ public class MusicPlaybackService extends Service {
                 }
                 requestAudioFocus();
                 try {
-                    player.setVolume(1.0f, 1.0f);
-                    if (currentVolume > 0.01f && currentVolume < 0.99f) {
-                        player.setVolume(currentVolume, currentVolume);
-                    }
+                    float startVol = Math.max(0f, Math.min(1f, currentVolume * INCOMING_RAMP_START_FACTOR));
+                    player.setVolume(startVol, startVol);
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Math.abs(currentSpeed - 1.0f) > 0.01f) {
                         PlaybackParams params = player.getPlaybackParams();
                         params.setSpeed(currentSpeed);
@@ -1498,6 +1643,7 @@ public class MusicPlaybackService extends Service {
 
                 if (playbackWanted && (focusGranted || requestAudioFocus())) {
                     player.start();
+                    rampNativeVolume(player, INCOMING_RAMP_START_FACTOR, 1.0f, INCOMING_RAMP_MS, true, null);
                     // Do NOT report isPlaying = true or acquire WakeLock until currentTime advances >= 200ms
                     nativeAdvanceConfirmed = false;
                     isLoading = true;
@@ -1506,6 +1652,7 @@ public class MusicPlaybackService extends Service {
                     scheduleAdvanceTimeout(seq, player, playbackBaselinePosMs);
                 } else if (playbackWanted) {
                     player.start();
+                    rampNativeVolume(player, INCOMING_RAMP_START_FACTOR, 1.0f, INCOMING_RAMP_MS, true, null);
                     nativeAdvanceConfirmed = false;
                     isLoading = true;
                     isPlaying = false;
@@ -1636,19 +1783,30 @@ public class MusicPlaybackService extends Service {
     private void pauseNativeTakeoverPlayback() {
         cancelPrepareTimeout();
         cancelAdvanceTimeout();
+        cancelVolumeRamp();
         playbackWanted = false;
         isPlaying = false;
         isLoading = false;
         stopPositionTicker();
-        if (nativePlayer != null && nativePlayerPrepared) {
+        final MediaPlayer targetMp = nativePlayer;
+        if (targetMp != null && nativePlayerPrepared) {
             try {
                 lastPositionMs = safeGetNativePosition();
                 lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
-                if (nativePlayer.isPlaying()) {
-                    nativePlayer.pause();
+                if (targetMp.isPlaying()) {
+                    final long pauseSeq = nativePlayerSeq;
+                    rampNativeVolume(targetMp, 1.0f, 0.0f, OUTGOING_FADE_MS, false, () -> {
+                        if (!playbackWanted && pauseSeq == nativePlayerSeq && nativePlayer == targetMp && nativePlayerPrepared) {
+                            try {
+                                if (targetMp.isPlaying()) {
+                                    targetMp.pause();
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
-        } else if (nativePlayer != null) {
+        } else if (targetMp != null) {
             releaseNativePlayerOnly();
         }
         releaseLocks();
@@ -1660,6 +1818,7 @@ public class MusicPlaybackService extends Service {
     private void stopNativeTakeoverPlayer() {
         cancelPrepareTimeout();
         cancelAdvanceTimeout();
+        cancelVolumeRamp();
         nativePlayerSeq++;
         takeoverActive = false;
         nativeAdvanceConfirmed = false;
@@ -2172,10 +2331,11 @@ public class MusicPlaybackService extends Service {
             }
         }
         if (expandedPlayBtn != null) {
+            int iconColor = Color.parseColor("#121215");
             expandedPlayBtn.setImageDrawable(
                 isPlaying
-                    ? createPauseDrawable(Color.WHITE, dp(15))
-                    : createPlayDrawable(Color.WHITE, dp(15))
+                    ? createPauseDrawable(iconColor, dp(16))
+                    : createPlayDrawable(iconColor, dp(16))
             );
             expandedPlayBtn.setContentDescription(isPlaying ? "Jeda" : "Putar");
             expandedPlayBtn.invalidate();
@@ -2338,6 +2498,7 @@ public class MusicPlaybackService extends Service {
             lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
             lp.y = resolveOverlayTopPx();
 
+            pill.setAlpha(0f);
             windowManager.addView(pill, lp);
             overlayPillView = pill;
             overlayArtView = art;
@@ -2346,6 +2507,7 @@ public class MusicPlaybackService extends Service {
             overlayPillLp = lp;
             overlayAttached = true;
             syncCompactPillViews();
+            pill.animate().alpha(1f).setDuration(140L).start();
         } catch (Exception ignored) {
             overlayAttached = false;
         }
@@ -2354,13 +2516,17 @@ public class MusicPlaybackService extends Service {
     private void expandOutsideAppOverlay() {
         Runnable doExpand = () -> {
             if (windowManager == null || expandedAttached || appInForeground || isScreenOff) return;
+            if (islandAnim != null) {
+                islandAnim.cancel();
+                islandAnim = null;
+            }
+            isCollapsingIsland = false;
             removeCompactPillOnly();
             try {
                 int windowType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                     ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                     : WindowManager.LayoutParams.TYPE_PHONE;
 
-                // 1. Transparent full-screen backdrop so tapping anywhere outside collapses back to compact pill
                 View backdrop = new View(this);
                 backdrop.setBackgroundColor(Color.TRANSPARENT);
                 backdrop.setOnClickListener(v -> collapseOutsideAppOverlay());
@@ -2380,8 +2546,6 @@ public class MusicPlaybackService extends Service {
                 backdropLp.gravity = Gravity.TOP | Gravity.START;
                 windowManager.addView(backdrop, backdropLp);
 
-                // 2. Expanded Dynamic Island Card (#141417, cornerRadius 28dp, 1dp #2A2A30 border)
-                // Absorb clicks on card root, header, control bar, and lyric box so ONLY art and moreBtn open MainActivity
                 LinearLayout card = new LinearLayout(this);
                 card.setOrientation(LinearLayout.VERTICAL);
                 card.setPadding(dp(14), dp(14), dp(14), dp(14));
@@ -2391,16 +2555,15 @@ public class MusicPlaybackService extends Service {
 
                 GradientDrawable cardBg = new GradientDrawable();
                 cardBg.setColor(Color.parseColor("#141417"));
-                cardBg.setCornerRadius(dp(28));
+                cardBg.setCornerRadius(dp(17));
                 cardBg.setStroke(dp(1), Color.parseColor("#2A2A30"));
                 card.setBackground(cardBg);
 
-                // --- Row 1: Header (44dp rounded art + title/artist + 5-bar animated equalizer) ---
                 LinearLayout headerRow = new LinearLayout(this);
                 headerRow.setOrientation(LinearLayout.HORIZONTAL);
                 headerRow.setGravity(Gravity.CENTER_VERTICAL);
                 headerRow.setClickable(true);
-                headerRow.setOnClickListener(v -> {});
+                headerRow.setOnClickListener(v -> openMainActivityFromIsland());
                 headerRow.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2435,6 +2598,8 @@ public class MusicPlaybackService extends Service {
                 metaLp.setMarginStart(dp(12));
                 metaLp.setMarginEnd(dp(10));
                 metaCol.setLayoutParams(metaLp);
+                metaCol.setClickable(true);
+                metaCol.setOnClickListener(v -> openMainActivityFromIsland());
 
                 TextView titleTv = new TextView(this);
                 titleTv.setTextColor(Color.parseColor("#FFFFFF"));
@@ -2469,7 +2634,6 @@ public class MusicPlaybackService extends Service {
                 headerRow.addView(metaCol);
                 headerRow.addView(eqView);
 
-                // --- Row 2: Control Pill (#1E1E23, cornerRadius 20dp, 12dp padding) ---
                 LinearLayout controlPill = new LinearLayout(this);
                 controlPill.setOrientation(LinearLayout.HORIZONTAL);
                 controlPill.setGravity(Gravity.CENTER_VERTICAL);
@@ -2507,47 +2671,27 @@ public class MusicPlaybackService extends Service {
                 deviceTv.setSingleLine(true);
                 deviceTv.setEllipsize(TextUtils.TruncateAt.END);
 
-                // Play/Pause circular button (38dp) - strictly toggles Play/Pause without opening app
                 ImageButton playBtn = new ImageButton(this);
-                LinearLayout.LayoutParams playBtnLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+                LinearLayout.LayoutParams playBtnLp = new LinearLayout.LayoutParams(dp(42), dp(42));
                 playBtn.setLayoutParams(playBtnLp);
-                GradientDrawable darkCircle1 = new GradientDrawable();
-                darkCircle1.setShape(GradientDrawable.OVAL);
-                darkCircle1.setColor(Color.parseColor("#2C2C33"));
-                playBtn.setBackground(darkCircle1);
+                GradientDrawable whiteCircle = new GradientDrawable();
+                whiteCircle.setShape(GradientDrawable.OVAL);
+                whiteCircle.setColor(Color.parseColor("#FFFFFF"));
+                playBtn.setBackground(whiteCircle);
                 playBtn.setPadding(0, 0, 0, 0);
                 playBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 playBtn.setClickable(true);
                 playBtn.setFocusable(true);
                 playBtn.setOnClickListener(v -> togglePlayPause());
 
-                // White circular "•••" button (38dp) - ONLY tapping "•••" or album art opens MainActivity
-                TextView moreBtn = new TextView(this);
-                LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(dp(38), dp(38));
-                moreLp.setMarginStart(dp(8));
-                moreBtn.setLayoutParams(moreLp);
-                GradientDrawable whiteCircle = new GradientDrawable();
-                whiteCircle.setShape(GradientDrawable.OVAL);
-                whiteCircle.setColor(Color.parseColor("#FFFFFF"));
-                moreBtn.setBackground(whiteCircle);
-                moreBtn.setGravity(Gravity.CENTER);
-                moreBtn.setText("•••");
-                moreBtn.setTextColor(Color.parseColor("#0A0A0C"));
-                moreBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-                moreBtn.setTypeface(Typeface.DEFAULT_BOLD);
-                moreBtn.setContentDescription("Buka Soundway");
-                moreBtn.setClickable(true);
-                moreBtn.setOnClickListener(v -> openMainActivityFromIsland());
-
-                // Circular Next Track button (38dp)
                 ImageButton nextBtn = new ImageButton(this);
                 LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(dp(38), dp(38));
                 nextLp.setMarginStart(dp(8));
                 nextBtn.setLayoutParams(nextLp);
-                GradientDrawable darkCircle2 = new GradientDrawable();
-                darkCircle2.setShape(GradientDrawable.OVAL);
-                darkCircle2.setColor(Color.parseColor("#2C2C33"));
-                nextBtn.setBackground(darkCircle2);
+                GradientDrawable darkCircle = new GradientDrawable();
+                darkCircle.setShape(GradientDrawable.OVAL);
+                darkCircle.setColor(Color.parseColor("#2C2C33"));
+                nextBtn.setBackground(darkCircle);
                 nextBtn.setPadding(0, 0, 0, 0);
                 nextBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 nextBtn.setImageDrawable(createNextDrawable(Color.WHITE, dp(14)));
@@ -2559,10 +2703,8 @@ public class MusicPlaybackService extends Service {
                 controlPill.addView(hpIcon);
                 controlPill.addView(deviceTv);
                 controlPill.addView(playBtn);
-                controlPill.addView(moreBtn);
                 controlPill.addView(nextBtn);
 
-                // --- Row 3: Live Synced Lyrics Box (#1E1E23, cornerRadius 20dp, 14dp padding) ---
                 LinearLayout lyricsBox = new LinearLayout(this);
                 lyricsBox.setOrientation(LinearLayout.VERTICAL);
                 lyricsBox.setPadding(dp(14), dp(12), dp(14), dp(12));
@@ -2607,7 +2749,18 @@ public class MusicPlaybackService extends Service {
                 card.addView(lyricsBox);
 
                 int screenWidth = getResources().getDisplayMetrics().widthPixels;
-                int cardWidth = Math.max(dp(280), screenWidth - dp(28));
+                final int cardWidth = Math.max(dp(280), screenWidth - dp(28));
+                final float pillWidth = (float) resolveOverlayWidthPx();
+                final float pillHeight = (float) resolveOverlayHeightPx();
+                final float startScaleX = Math.max(0.35f, Math.min(0.95f, pillWidth / Math.max(1f, cardWidth)));
+                final float startScaleY = 0.22f;
+
+                card.setPivotX(cardWidth * 0.5f);
+                card.setPivotY(0f);
+                card.setScaleX(startScaleX);
+                card.setScaleY(startScaleY);
+                card.setAlpha(0f);
+
                 WindowManager.LayoutParams cardLp = new WindowManager.LayoutParams(
                     cardWidth,
                     WindowManager.LayoutParams.WRAP_CONTENT,
@@ -2634,14 +2787,49 @@ public class MusicPlaybackService extends Service {
                 expandedEqView = eqView;
                 expandedDeviceView = deviceTv;
                 expandedPlayBtn = playBtn;
-                expandedMoreBtn = moreBtn;
                 expandedNextBtn = nextBtn;
                 expandedCurrentLyricView = curLyricTv;
                 expandedNextLyricView = nextLyricTv;
                 expandedCardLp = cardLp;
+                expandedCardBg = cardBg;
                 expandedAttached = true;
 
                 syncExpandedCardViews();
+
+                final float startCorner = dp(17);
+                final float endCorner = dp(28);
+                ValueAnimator expandAnim = ValueAnimator.ofFloat(0f, 1f);
+                expandAnim.setDuration(280L);
+                expandAnim.setInterpolator(new OvershootInterpolator(0.8f));
+                expandAnim.addUpdateListener(anim -> {
+                    if (expandedCardView != card || isCollapsingIsland) return;
+                    float t = (float) anim.getAnimatedValue();
+                    float clampedT = Math.max(0f, Math.min(1f, t));
+                    float curH = card.getHeight() > 0 ? card.getHeight() : dp(208);
+                    float dynamicStartY = Math.max(0.16f, Math.min(0.85f, pillHeight / Math.max(1f, curH)));
+                    card.setPivotX(cardWidth * 0.5f);
+                    card.setPivotY(0f);
+                    card.setScaleX(startScaleX + (1f - startScaleX) * t);
+                    card.setScaleY(dynamicStartY + (1f - dynamicStartY) * t);
+                    card.setAlpha(Math.min(1f, clampedT * 1.45f));
+                    cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * clampedT);
+                });
+                expandAnim.addListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        if (islandAnim == animation) {
+                            islandAnim = null;
+                        }
+                        if (expandedCardView == card && !isCollapsingIsland) {
+                            card.setScaleX(1f);
+                            card.setScaleY(1f);
+                            card.setAlpha(1f);
+                            cardBg.setCornerRadius(endCorner);
+                        }
+                    }
+                });
+                islandAnim = expandAnim;
+                expandAnim.start();
             } catch (Exception ignored) {
                 removeExpandedCardOnly();
                 attachOutsideAppOverlay();
@@ -2657,10 +2845,66 @@ public class MusicPlaybackService extends Service {
 
     private void collapseOutsideAppOverlay() {
         Runnable doCollapse = () -> {
-            removeExpandedCardOnly();
-            if (!appInForeground && !"Soundway".equals(currentTitle)) {
-                updateOutsideAppOverlay();
+            if (!expandedAttached || expandedCardView == null || isCollapsingIsland) {
+                removeExpandedCardOnly();
+                if (!appInForeground && !"Soundway".equals(currentTitle)) {
+                    updateOutsideAppOverlay();
+                }
+                return;
             }
+            if (islandAnim != null) {
+                islandAnim.cancel();
+                islandAnim = null;
+            }
+            isCollapsingIsland = true;
+            final View card = expandedCardView;
+            final GradientDrawable cardBg = expandedCardBg;
+            final float curW = card.getWidth() > 0 ? card.getWidth() : Math.max(dp(280), getResources().getDisplayMetrics().widthPixels - dp(28));
+            final float curH = card.getHeight() > 0 ? card.getHeight() : dp(208);
+            final float targetScaleX = Math.max(0.35f, Math.min(0.95f, resolveOverlayWidthPx() / Math.max(1f, curW)));
+            final float targetScaleY = Math.max(0.16f, Math.min(0.85f, resolveOverlayHeightPx() / Math.max(1f, curH)));
+            final float startCorner = dp(28);
+            final float endCorner = dp(17);
+
+            ValueAnimator collapseAnim = ValueAnimator.ofFloat(0f, 1f);
+            collapseAnim.setDuration(220L);
+            collapseAnim.setInterpolator(new FastOutSlowInInterpolator());
+            collapseAnim.addUpdateListener(anim -> {
+                if (expandedCardView != card || !isCollapsingIsland) return;
+                float t = (float) anim.getAnimatedValue();
+                card.setPivotX(curW * 0.5f);
+                card.setPivotY(0f);
+                card.setScaleX(1f + (targetScaleX - 1f) * t);
+                card.setScaleY(1f + (targetScaleY - 1f) * t);
+                card.setAlpha(Math.max(0f, 1f - t * 1.15f));
+                if (cardBg != null) {
+                    cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * t);
+                }
+            });
+            collapseAnim.addListener(new AnimatorListenerAdapter() {
+                private boolean cancelled = false;
+
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    cancelled = true;
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (islandAnim == animation) {
+                        islandAnim = null;
+                    }
+                    isCollapsingIsland = false;
+                    if (!cancelled) {
+                        removeExpandedCardOnly();
+                        if (!appInForeground && !"Soundway".equals(currentTitle)) {
+                            updateOutsideAppOverlay();
+                        }
+                    }
+                }
+            });
+            islandAnim = collapseAnim;
+            collapseAnim.start();
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
             doCollapse.run();
@@ -2704,6 +2948,11 @@ public class MusicPlaybackService extends Service {
     }
 
     private void removeExpandedCardOnly() {
+        if (islandAnim != null) {
+            islandAnim.cancel();
+            islandAnim = null;
+        }
+        isCollapsingIsland = false;
         if (expandedEqView != null) {
             expandedEqView.setPlaying(false);
         }
@@ -2727,11 +2976,11 @@ public class MusicPlaybackService extends Service {
         expandedEqView = null;
         expandedDeviceView = null;
         expandedPlayBtn = null;
-        expandedMoreBtn = null;
         expandedNextBtn = null;
         expandedCurrentLyricView = null;
         expandedNextLyricView = null;
         expandedCardLp = null;
+        expandedCardBg = null;
         expandedAttached = false;
     }
 

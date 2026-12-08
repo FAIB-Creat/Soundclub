@@ -74,22 +74,34 @@ interface FullPlayerProps {
   onSaveToPlaylist: (track: Track) => void;
 }
 
-const COVER_SLIDE_VARIANTS = {
-  enter: (dir: number) => ({
-    opacity: 0,
-    x: dir >= 0 ? 54 : -54,
-    scale: 0.9,
-  }),
+const COVER_TRANSITION_VARIANTS = {
+  enter: {
+    opacity: 0.6,
+    scale: 0.96,
+  },
   center: {
     opacity: 1,
-    x: 0,
     scale: 1,
   },
-  exit: (dir: number) => ({
+  exit: {
     opacity: 0,
-    x: dir >= 0 ? -42 : 42,
-    scale: 0.93,
-  }),
+    scale: 0.96,
+  },
+};
+
+const METADATA_TRANSITION_VARIANTS = {
+  enter: {
+    opacity: 0.6,
+    scale: 0.96,
+  },
+  center: {
+    opacity: 1,
+    scale: 1,
+  },
+  exit: {
+    opacity: 0,
+    scale: 0.96,
+  },
 };
 
 const EFFECT_CARDS: Array<{
@@ -1391,19 +1403,18 @@ export const FullPlayer = memo(function FullPlayer({
                     boxShadow: `0 18px 40px -12px ${glowColor}55`,
                   }}
                 >
-                  <AnimatePresence mode="popLayout" custom={transitionDirection}>
+                  <AnimatePresence mode="popLayout" initial={false}>
                     <motion.div
                       key={track.id}
-                      custom={transitionDirection}
-                      variants={COVER_SLIDE_VARIANTS}
+                      variants={COVER_TRANSITION_VARIANTS}
                       initial="enter"
                       animate="center"
                       exit="exit"
                       transition={{
-                        x: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
-                        scale: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
-                        opacity: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
+                        duration: 0.26,
+                        ease: [0.22, 1, 0.36, 1],
                       }}
+                      style={{ willChange: 'transform, opacity' }}
                       className="w-full h-full"
                     >
                       <TrackArtwork
@@ -1446,11 +1457,26 @@ export const FullPlayer = memo(function FullPlayer({
         {/* Title, Artist, Active TWS 8D Toggle, Like & Progress Scrubber */}
         <div className="space-y-3 shrink-0">
           <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <h2 className="text-xl sm:text-2xl font-bold text-[#F4F4F5] truncate">
-                {track.title}
-              </h2>
-              <p className="text-sm text-[#A1A1AA] truncate mt-0.5">{track.artist}</p>
+            <div className="min-w-0 flex-1 overflow-hidden">
+              <AnimatePresence mode="popLayout" initial={false}>
+                <motion.div
+                  key={track.id}
+                  variants={METADATA_TRANSITION_VARIANTS}
+                  initial="enter"
+                  animate="center"
+                  exit="exit"
+                  transition={{
+                    duration: 0.26,
+                    ease: [0.22, 1, 0.36, 1],
+                  }}
+                  style={{ transformOrigin: 'left center', willChange: 'transform, opacity' }}
+                >
+                  <h2 className="text-xl sm:text-2xl font-bold text-[#F4F4F5] truncate">
+                    {track.title}
+                  </h2>
+                  <p className="text-sm text-[#A1A1AA] truncate mt-0.5">{track.artist}</p>
+                </motion.div>
+              </AnimatePresence>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               {deviceStatus.twsConnected && (

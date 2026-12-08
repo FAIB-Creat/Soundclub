@@ -287,7 +287,9 @@ export function deduplicateTracksByTitle(tracks: Track[]): Track[] {
 }
 
 const NON_STUDIO_VARIANT_RE =
-  /\b(cover|cover by|live|aransemen(?:\s+baru)?|lirik|lyrics?|karaoke|remix|sped up|slowed|reverb|acoustic|akustik|tribute|instrumental)\b/i;
+  /\b(cover|cover by|live|aransemen(?:\s+baru)?|lirik|lyrics?|karaoke|remix|sped up|slowed|reverb|acoustic|akustik|tribute|instrumental|mashup|medley|nightcore)\b/i;
+
+const MASHUP_OR_MEDLEY_TITLE_RE = /(?:\s+x\s+|\b(?:mashup|medley|megamix)\b)/i;
 
 const CJK_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
 
@@ -321,6 +323,9 @@ function scoreStudioVersionPriority(track: Track): number {
   }
   if (NON_STUDIO_VARIANT_RE.test(track.title)) {
     score -= 80;
+  }
+  if (MASHUP_OR_MEDLEY_TITLE_RE.test(track.title)) {
+    score -= 120;
   }
   if (/\b(cover|lirik|lyrics|karaoke)\b/i.test(track.artist)) {
     score -= 35;
@@ -704,6 +709,191 @@ export async function searchLastFmTracks(
   } catch {
     return [];
   }
+}
+
+export interface LyricSnippetTrackHit {
+  title: string;
+  artist: string;
+  duration?: number;
+  source: 'lrclib' | 'netease';
+  isConfirmedLyricMatch: boolean;
+  dedupeKey: string;
+}
+
+function buildTrackDedupeKey(title: string, artist: string): string {
+  const titleNorm = normalizeMatchText(title);
+  const titleBaseNorm = normalizeMatchText(title.replace(/\(.*?\)|\[.*?\]/g, ' '));
+  const artistKey = extractPrimaryArtistKey(artist);
+  return `${titleBaseNorm || titleNorm}::${artistKey}`;
+}
+
+const CURATED_POPULAR_TRACK_KEYS: Set<string> = (() => {
+  const keys = new Set<string>();
+  for (const list of Object.values(STARTER_TRACKS_BY_MOOD)) {
+    for (const track of list) {
+      const key = buildTrackDedupeKey(track.title, track.artist);
+      if (key && key !== '::') keys.add(key);
+    }
+  }
+  return keys;
+})();
+
+function countLyricQueryOverlap(lyricsText: string, queryNorm: string, queryWords: string[]): boolean {
+  if (!lyricsText || !queryNorm) return false;
+  const cleanLyrics = normalizeMatchText(lyricsText.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/g, ' '));
+  if (!cleanLyrics) return false;
+  if (cleanLyrics.includes(queryNorm)) return true;
+  if (queryWords.length < 3) return false;
+  const matchedWords = queryWords.filter((w) => w.length >= 2 && cleanLyrics.includes(w));
+  return matchedWords.length >= Math.ceil(queryWords.length * 0.75);
+}
+
+export async function searchLrclibTracksAndSnippets(
+  term: string,
+  externalSignal?: AbortSignal
+): Promise<LyricSnippetTrackHit[]> {
+  const clean = term.trim();
+  if (!clean) return [];
+  const queryNorm = normalizeMatchText(clean);
+  const queryWords = queryNorm.split(' ').filter(Boolean);
+  const queryHasModifier = SECONDARY_MODIFIER_RE.test(clean) || MASHUP_OR_MEDLEY_TITLE_RE.test(clean);
+  const queryHasCjk = hasCjkScript(clean);
+
+  try {
+    const url = `https://lrclib.net/api/search?q=${encodeURIComponent(clean)}`;
+    const res = await fetchJsonWithTimeout<
+      Array<{
+        id?: number;
+        trackName?: string;
+        artistName?: string;
+        duration?: number;
+        instrumental?: boolean;
+        plainLyrics?: string;
+        syncedLyrics?: string;
+      }>
+    >(url, 4500, externalSignal);
+
+    if (!res.ok || !Array.isArray(res.data)) return [];
+
+    const seen = new Set<string>();
+    const hits: LyricSnippetTrackHit[] = [];
+
+    for (const item of res.data) {
+      const title = (item.trackName || '').trim();
+      const artist = (item.artistName || '').trim();
+      const duration = typeof item.duration === 'number' ? Math.round(item.duration) : 0;
+      if (!title || !artist) continue;
+      if (duration > 0 && duration < 70) continue;
+      if (item.instrumental && !/\binstrumental\b/i.test(clean)) continue;
+      if (!queryHasCjk && (hasCjkScript(title) || hasCjkScript(artist))) continue;
+      if (
+        !queryHasModifier &&
+        (NON_STUDIO_VARIANT_RE.test(`${title} ${artist}`) || MASHUP_OR_MEDLEY_TITLE_RE.test(title))
+      ) {
+        continue;
+      }
+
+      const dedupeKey = buildTrackDedupeKey(title, artist);
+      if (!dedupeKey || seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const lyricBlob = `${item.plainLyrics || ''} ${item.syncedLyrics || ''}`;
+      const isConfirmedLyricMatch =
+        countLyricQueryOverlap(lyricBlob, queryNorm, queryWords) || hits.length === 0;
+
+      hits.push({
+        title,
+        artist,
+        duration: duration > 0 ? duration : undefined,
+        source: 'lrclib',
+        isConfirmedLyricMatch,
+        dedupeKey,
+      });
+
+      if (hits.length >= 8) break;
+    }
+
+    hits.sort((a, b) => Number(b.isConfirmedLyricMatch) - Number(a.isConfirmedLyricMatch));
+    return hits;
+  } catch {
+    return [];
+  }
+}
+
+export async function searchNetEaseTracks(
+  term: string,
+  externalSignal?: AbortSignal
+): Promise<LyricSnippetTrackHit[]> {
+  const clean = term.trim();
+  if (!clean) return [];
+  const queryHasModifier = SECONDARY_MODIFIER_RE.test(clean) || MASHUP_OR_MEDLEY_TITLE_RE.test(clean);
+  const queryHasCjk = hasCjkScript(clean);
+
+  const endpoints = [
+    `https://music.163.com/api/search/get/web?s=${encodeURIComponent(clean)}&type=1&limit=10`,
+    `https://music.163.com/api/search/get?s=${encodeURIComponent(clean)}&type=1&limit=10`,
+  ];
+
+  for (const url of endpoints) {
+    try {
+      const res = await fetchJsonWithTimeout<{
+        result?: {
+          songs?: Array<{
+            id?: number;
+            name?: string;
+            duration?: number;
+            artists?: Array<{ name?: string }>;
+          }>;
+        };
+      }>(url, 4000, externalSignal);
+
+      const songs = res.ok && res.data?.result?.songs;
+      if (!Array.isArray(songs) || songs.length === 0) continue;
+
+      const seen = new Set<string>();
+      const hits: LyricSnippetTrackHit[] = [];
+      for (const song of songs) {
+        const title = (song.name || '').trim();
+        const artist = (song.artists || [])
+          .map((a) => a.name?.trim())
+          .filter(Boolean)
+          .join(', ');
+        const duration =
+          typeof song.duration === 'number' ? Math.round(song.duration / 1000) : 0;
+
+        if (!title || !artist) continue;
+        if (duration > 0 && duration < 70) continue;
+        if (!queryHasCjk && (hasCjkScript(title) || hasCjkScript(artist))) continue;
+        if (
+          !queryHasModifier &&
+          (NON_STUDIO_VARIANT_RE.test(`${title} ${artist}`) || MASHUP_OR_MEDLEY_TITLE_RE.test(title))
+        ) {
+          continue;
+        }
+
+        const dedupeKey = buildTrackDedupeKey(title, artist);
+        if (!dedupeKey || seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+
+        hits.push({
+          title,
+          artist,
+          duration: duration > 0 ? duration : undefined,
+          source: 'netease',
+          isConfirmedLyricMatch: hits.length === 0,
+          dedupeKey,
+        });
+
+        if (hits.length >= 6) break;
+      }
+
+      if (hits.length > 0) return hits;
+    } catch {
+      continue;
+    }
+  }
+
+  return [];
 }
 
 export interface RawChartCandidate {
@@ -3116,7 +3306,7 @@ const DEMOTED_VERSION_RULES: Array<{ label: string; queryRe: RegExp; trackRe: Re
 ];
 
 const SECONDARY_MODIFIER_RE =
-  /\b(acoustic|akustik|live|remix|sped up|slowed|reverb|nightcore|8d audio|music box|lullaby|demo|mashup|edit)\b/i;
+  /\b(acoustic|akustik|live|remix|sped up|slowed|reverb|nightcore|8d audio|music box|lullaby|demo|mashup|medley|edit|koplo|jedag)\b/i;
 
 export function isDemotedNonOriginalTrack(
   track: Pick<Track, 'title' | 'artist'>,
@@ -3167,6 +3357,7 @@ export interface SearchRankingOptions {
   lastFmMatches?: LastFmTrackMatch[];
   idRanks?: Map<string, number>;
   usRanks?: Map<string, number>;
+  lyricMatchKeys?: Set<string>;
 }
 
 export function rankSearchResults(
@@ -3177,11 +3368,12 @@ export function rankSearchResults(
   const queryNorm = normalizeMatchText(rawQuery);
   const queryWords = queryNorm.split(' ').filter(Boolean);
   const queryHasSecondaryModifier = SECONDARY_MODIFIER_RE.test(rawQuery);
+  const queryHasMashup = MASHUP_OR_MEDLEY_TITLE_RE.test(rawQuery);
   const lastFmMatches = options?.lastFmMatches || [];
   const idRanks = options?.idRanks;
   const usRanks = options?.usRanks;
+  const lyricMatchKeys = options?.lyricMatchKeys;
 
-  // Deduplicate keeping unique (normalizedTitle + primaryArtist) so same title by different artists stays distinct!
   const byTitleArtist = new Map<
     string,
     { track: Track; score: number; demoted: boolean }
@@ -3200,10 +3392,13 @@ export function rankSearchResults(
     const hasSecondaryModifier =
       !queryHasSecondaryModifier &&
       SECONDARY_MODIFIER_RE.test(`${track.title} ${track.artist}`);
+    const isUnwantedMashup =
+      !queryHasMashup && MASHUP_OR_MEDLEY_TITLE_RE.test(track.title);
+    const isCleanStudio = !isDemoted && !hasSecondaryModifier && !isUnwantedMashup;
 
     let score = 0;
 
-    // 1. Exact Title & Artist Relevance Match
+    // 1. Exact Title & Artist / Lyric Snippet Relevance Match
     const titleWordTokens = (titleBaseNorm || titleNorm).split(' ').filter(Boolean);
     const allTitleWordsInQuery =
       titleWordTokens.length > 0 &&
@@ -3213,27 +3408,54 @@ export function rankSearchResults(
       (queryNorm.includes(artistKey) ||
         artistKey.split(' ').some((aw) => aw.length >= 3 && queryWords.includes(aw)));
 
-    if (titleBaseNorm === queryNorm || titleNorm === queryNorm) {
-      score += 125;
-      if (titleNorm === queryNorm && !hasSecondaryModifier) {
-        score += 18;
+    const isConfirmedLyricHit = Boolean(lyricMatchKeys?.has(dedupeKey));
+    const isExactStudioMatch =
+      titleBaseNorm === queryNorm ||
+      titleNorm === queryNorm ||
+      (queryWords.length >= 2 && allTitleWordsInQuery && artistInQuery);
+
+    if (isConfirmedLyricHit && isCleanStudio) {
+      score += 250;
+    }
+
+    if (isExactStudioMatch && isCleanStudio) {
+      score += 250;
+      if (titleNorm === queryNorm) {
+        score += 24;
       }
-    } else if (queryWords.length >= 2 && allTitleWordsInQuery && artistInQuery) {
-      score += 138;
+    } else if (titleBaseNorm === queryNorm || titleNorm === queryNorm) {
+      score += 120;
     } else if (titleBaseNorm.startsWith(queryNorm) || titleNorm.startsWith(queryNorm)) {
       score += 75;
     } else {
+      const meaningfulQueryWords = queryWords.filter((w) => w.length >= 3);
+      const titleHitCount = meaningfulQueryWords.filter((w) => titleNorm.includes(w)).length;
+      const artistHitCount = meaningfulQueryWords.filter((w) => fullArtistNorm.includes(w)).length;
       const hitCount = queryWords.filter(
         (w) => titleNorm.includes(w) || fullArtistNorm.includes(w)
       ).length;
       score += hitCount * 22;
+
+      if (
+        !isConfirmedLyricHit &&
+        meaningfulQueryWords.length >= 2 &&
+        titleHitCount === 0 &&
+        artistHitCount <= 1
+      ) {
+        score -= 350;
+      }
     }
 
-    // 2. Last.fm Global/ID Listener Popularity Score (logarithmic scale + top-hit tiers)
+    // 2. Curated Popular Catalog Boost (original studio tracks)
+    if (isCleanStudio && CURATED_POPULAR_TRACK_KEYS.has(dedupeKey)) {
+      score += 150;
+    }
+
+    // 3. Last.fm Listener Popularity Score
     const listeners = findLastFmListenerCount(
       track,
       lastFmMatches,
-      isDemoted || hasSecondaryModifier
+      !isCleanStudio
     );
     if (listeners > 0) {
       score += Math.log10(listeners + 1) * 16;
@@ -3241,7 +3463,7 @@ export function rankSearchResults(
       else if (listeners >= 100000) score += 8;
     }
 
-    // 3. Official iTunes Search Relevance Order (Indonesia + Global/US)
+    // 4. Official iTunes Search Relevance Order (Indonesia + Global/US)
     const idRank = idRanks?.get(dedupeKey) ?? idRanks?.get(track.id);
     const usRank = usRanks?.get(dedupeKey) ?? usRanks?.get(track.id);
     if (typeof idRank === 'number') {
@@ -3262,18 +3484,15 @@ export function rankSearchResults(
       }
     }
 
-    // 4. Penalize secondary variants (acoustic, live, remix, sped up, slowed) unless explicitly searched
-    if (hasSecondaryModifier) {
-      score -= 48;
-    }
-    if (isDemoted) {
-      score -= 180;
+    // 5. Heavy penalty (-350) for mashups (" x "), covers, and unrequested variants
+    if (!isCleanStudio) {
+      score -= 350;
     }
     if (!hasCjkScript(rawQuery) && (hasCjkScript(track.title) || hasCjkScript(track.artist))) {
       score -= 140;
     }
 
-    // 5. Prefer tracks with valid HD artwork
+    // 6. Prefer tracks with valid HD artwork
     if (track.artworkUrl && track.artworkUrl.startsWith('https://')) {
       score += 8;
     }
@@ -3284,14 +3503,15 @@ export function rankSearchResults(
         : track;
 
     const existing = byTitleArtist.get(dedupeKey);
+    const effectiveDemoted = isDemoted || isUnwantedMashup || hasSecondaryModifier;
     if (!existing) {
       byTitleArtist.set(dedupeKey, {
         track: enrichedTrack,
         score,
-        demoted: isDemoted,
+        demoted: effectiveDemoted,
       });
-    } else if (existing.demoted !== isDemoted) {
-      if (!isDemoted) {
+    } else if (existing.demoted !== effectiveDemoted) {
+      if (!effectiveDemoted) {
         byTitleArtist.set(dedupeKey, {
           track: enrichedTrack,
           score,
@@ -3302,7 +3522,7 @@ export function rankSearchResults(
       byTitleArtist.set(dedupeKey, {
         track: enrichedTrack,
         score,
-        demoted: isDemoted,
+        demoted: effectiveDemoted,
       });
     }
   });
@@ -3389,10 +3609,12 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
   const clean = term.trim();
   if (!clean) return [];
 
-  const [serverSearchRes, lastFmRes, pipedRes] = await Promise.allSettled([
+  const [serverSearchRes, lrclibRes, neteaseRes, lastFmRes, pipedRes] = await Promise.allSettled([
     fetchServerCatalogSearch(clean),
+    searchLrclibTracksAndSnippets(clean),
+    searchNetEaseTracks(clean),
     searchLastFmTracks(clean, 25),
-    searchPiped(clean, 12),
+    searchPiped(clean, 10),
   ]);
 
   let itunesIdTracks: Track[] = [];
@@ -3405,17 +3627,71 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
     deezerTracks = serverSearchRes.value.deezerTracks;
   } else {
     const [idDirectRes, usDirectRes, dzDirectRes] = await Promise.allSettled([
-      searchItunesMetadata(clean, 25, 'ID'),
-      searchItunesMetadata(clean, 25, 'US'),
-      searchDeezerTracks(clean, 25),
+      searchItunesMetadata(clean, 15, 'ID'),
+      searchItunesMetadata(clean, 15, 'US'),
+      searchDeezerTracks(clean, 20),
     ]);
     itunesIdTracks = idDirectRes.status === 'fulfilled' ? idDirectRes.value : [];
     itunesUsTracks = usDirectRes.status === 'fulfilled' ? usDirectRes.value : [];
     deezerTracks = dzDirectRes.status === 'fulfilled' ? dzDirectRes.value : [];
   }
 
+  const lrclibHits = lrclibRes.status === 'fulfilled' ? lrclibRes.value : [];
+  const neteaseHits = neteaseRes.status === 'fulfilled' ? neteaseRes.value : [];
   const lastFmMatches = lastFmRes.status === 'fulfilled' ? lastFmRes.value : [];
   const pipedTracks = pipedRes.status === 'fulfilled' ? pipedRes.value : [];
+
+  const lyricMatchKeys = new Set<string>();
+  const combinedLyricHits: LyricSnippetTrackHit[] = [];
+  const seenLyricKeys = new Set<string>();
+  for (const hit of [...lrclibHits, ...neteaseHits]) {
+    if (!hit.dedupeKey || seenLyricKeys.has(hit.dedupeKey)) continue;
+    seenLyricKeys.add(hit.dedupeKey);
+    if (hit.isConfirmedLyricMatch) {
+      lyricMatchKeys.add(hit.dedupeKey);
+    }
+    combinedLyricHits.push(hit);
+  }
+
+  const existingIdKeys = new Set(
+    itunesIdTracks.map((t) => buildTrackDedupeKey(t.title, t.artist))
+  );
+
+  const hitsNeedingItunesEnrichment = combinedLyricHits
+    .filter((hit) => !existingIdKeys.has(hit.dedupeKey))
+    .slice(0, 4);
+
+  if (hitsNeedingItunesEnrichment.length > 0) {
+    const enrichedIdResults = await Promise.allSettled(
+      hitsNeedingItunesEnrichment.map(async (hit) => {
+        const candidates = await searchItunesMetadata(`${hit.title} ${hit.artist}`, 5, 'ID');
+        const matched = candidates.filter((cand) => {
+          const candKey = buildTrackDedupeKey(cand.title, cand.artist);
+          return (
+            candKey === hit.dedupeKey ||
+            (areTitlesSimilar(cand.title, hit.title, 0.78, cand.artist, hit.artist) &&
+              artistsOverlap(cand.artist, hit.artist))
+          );
+        });
+        return { hit, matched: matched.length > 0 ? matched : candidates.slice(0, 1) };
+      })
+    );
+
+    const addedFromLyrics: Track[] = [];
+    for (const res of enrichedIdResults) {
+      if (res.status !== 'fulfilled') continue;
+      for (const track of res.value.matched) {
+        addedFromLyrics.push(track);
+        const resolvedKey = buildTrackDedupeKey(track.title, track.artist);
+        if (res.value.hit.isConfirmedLyricMatch && resolvedKey) {
+          lyricMatchKeys.add(resolvedKey);
+        }
+      }
+    }
+    if (addedFromLyrics.length > 0) {
+      itunesIdTracks = deduplicateTracks([...addedFromLyrics, ...itunesIdTracks]);
+    }
+  }
 
   const idRanks = buildTrackRankMap(itunesIdTracks);
   const usRanks = buildTrackRankMap([...itunesUsTracks, ...deezerTracks]);
@@ -3428,7 +3704,6 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
     ...pipedTracks,
   ]);
 
-  // Smart Query Expansion if results are few (< 6)
   if (combined.length < 6) {
     const expansionQueries = [`${clean} official audio`, `${clean} song`];
     const expansionResults = await Promise.allSettled(
@@ -3446,8 +3721,6 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
     (t) => !hasCjkScript(t.title) && !hasCjkScript(t.artist)
   );
 
-  // Filter out podcasts, siaran ulang, compilations, karaoke, <90s and >480s items,
-  // clean Piped upload titles, ensure Latin/international titles when available, then rank & deduplicate
   const cleanCandidates = combined.filter((t) => isCleanQualityTrack(t));
 
   const enriched = cleanCandidates
@@ -3521,6 +3794,7 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
     lastFmMatches,
     idRanks,
     usRanks,
+    lyricMatchKeys,
   });
 
   return deduplicateBestStudioByTitle(ranked);

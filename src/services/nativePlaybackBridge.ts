@@ -146,7 +146,10 @@ const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('So
 const NATIVE_FAILOVER_WATCHDOG_MS = 4500;
 const HTML5_LOAD_TIMEOUT_MS = 6500;
 const HTML5_STALL_WATCHDOG_MS = 2200;
-const USER_TOGGLE_GUARD_MS = 450;
+const USER_TOGGLE_GUARD_MS = 800;
+const OUTGOING_FADE_MS = 140;
+const INCOMING_RAMP_MS = 320;
+const INCOMING_RAMP_START_FACTOR = 0.15;
 const SILENT_UNLOCK_WAV =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
@@ -163,9 +166,13 @@ let lastPosSyncAt = 0;
 let hasSyncedTrackInSession = false;
 let lastLyricSent = '';
 let lastUserToggleAt = 0;
+let lastUserIntendedPlaying: boolean | null = null;
 
-export function markUserToggleAction(): void {
+export function markUserToggleAction(intendedPlaying?: boolean): void {
   lastUserToggleAt = Date.now();
+  if (typeof intendedPlaying === 'boolean') {
+    lastUserIntendedPlaying = intendedPlaying;
+  }
 }
 
 // --- Strict Single-Engine Failover State (Native MusicPlayback OR HTML5 <audio>) ---
@@ -347,26 +354,124 @@ function destroyFallbackHls(): void {
   }
 }
 
-function stopFallbackHtmlAudio(): void {
-  clearHtmlLoadTimeout();
-  clearHtmlStallWatchdog();
-  destroyFallbackHls();
-  if (!fallbackAudioEl) return;
+let htmlVolumeRampCancel: (() => void) | null = null;
+
+function cancelHtmlVolumeRamp(): void {
+  if (htmlVolumeRampCancel) {
+    htmlVolumeRampCancel();
+    htmlVolumeRampCancel = null;
+  }
+}
+
+function rampHtmlAudioVolume(
+  audio: HTMLAudioElement,
+  fromVol: number,
+  toVol: number,
+  durationMs: number,
+  easing: 'linear' | 'cubicOut',
+  onComplete?: () => void
+): () => void {
+  const safeFrom = Math.max(0, Math.min(1, fromVol));
+  const safeTo = Math.max(0, Math.min(1, toVol));
   try {
-    fallbackAudioEl.onloadedmetadata = null;
-    fallbackAudioEl.onplaying = null;
-    fallbackAudioEl.ontimeupdate = null;
-    fallbackAudioEl.onpause = null;
-    fallbackAudioEl.onended = null;
-    fallbackAudioEl.onerror = null;
-    const currentSrc = fallbackAudioEl.getAttribute('src') || '';
-    if (currentSrc.startsWith('data:')) {
-      // Preserve unlocked gesture audio element without wiping src right after unlock
+    audio.volume = safeFrom;
+  } catch {
+    // ignore
+  }
+  if (durationMs <= 0 || Math.abs(safeTo - safeFrom) < 0.005) {
+    try {
+      audio.volume = safeTo;
+    } catch {
+      // ignore
+    }
+    onComplete?.();
+    return () => {};
+  }
+
+  let cancelled = false;
+  let rafId: number | null = null;
+  let timerId: number | null = null;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  const step = () => {
+    if (cancelled) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const rawT = Math.max(0, Math.min(1, (now - startedAt) / durationMs));
+    const easedT = easing === 'cubicOut' ? 1 - Math.pow(1 - rawT, 3) : rawT;
+    const nextVol = safeFrom + (safeTo - safeFrom) * easedT;
+    try {
+      audio.volume = Math.max(0, Math.min(1, nextVol));
+    } catch {
+      // ignore
+    }
+    if (rawT >= 1) {
+      onComplete?.();
       return;
     }
-    fallbackAudioEl.pause();
-    fallbackAudioEl.removeAttribute('src');
-    fallbackAudioEl.load();
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(step);
+    } else if (typeof window !== 'undefined') {
+      timerId = window.setTimeout(step, 16);
+    }
+  };
+
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    rafId = window.requestAnimationFrame(step);
+  } else if (typeof window !== 'undefined') {
+    timerId = window.setTimeout(step, 16);
+  } else {
+    try {
+      audio.volume = safeTo;
+    } catch {
+      // ignore
+    }
+    onComplete?.();
+  }
+
+  return () => {
+    cancelled = true;
+    if (typeof window !== 'undefined') {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (timerId !== null) window.clearTimeout(timerId);
+    }
+  };
+}
+
+function stopFallbackHtmlAudio(fadeOutMs = 0): void {
+  clearHtmlLoadTimeout();
+  clearHtmlStallWatchdog();
+  cancelHtmlVolumeRamp();
+  destroyFallbackHls();
+  if (!fallbackAudioEl) return;
+  const audio = fallbackAudioEl;
+  try {
+    audio.onloadedmetadata = null;
+    audio.onplaying = null;
+    audio.ontimeupdate = null;
+    audio.onpause = null;
+    audio.onended = null;
+    audio.onerror = null;
+    const currentSrc = audio.getAttribute('src') || '';
+    if (currentSrc.startsWith('data:')) {
+      return;
+    }
+    if (fadeOutMs > 0 && !audio.paused && audio.volume > 0.02) {
+      fallbackAudioEl = null;
+      htmlAudioUnlocked = false;
+      rampHtmlAudioVolume(audio, audio.volume, 0, fadeOutMs, 'linear', () => {
+        try {
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+        } catch {
+          // ignore cleanup errors
+        }
+      });
+      return;
+    }
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
   } catch {
     // ignore cleanup errors
   }
@@ -379,7 +484,6 @@ function ensureFallbackHtmlAudio(): HTMLAudioElement | null {
     audio.preload = 'auto';
     audio.muted = false;
     audio.volume = 1.0;
-    // Never set crossOrigin on failover HTML5 audio so JioSaavn/SoundCloud/YouTube CDN streams always load cleanly
     audio.removeAttribute('crossorigin');
     fallbackAudioEl = audio;
   }
@@ -426,7 +530,7 @@ export function stopNativePlaybackImmediateForSwitch(): void {
   clearFailoverWatchdog();
   clearHtmlLoadTimeout();
   clearHtmlStallWatchdog();
-  stopFallbackHtmlAudio();
+  stopFallbackHtmlAudio(activeEngine === 'html5' ? OUTGOING_FADE_MS : 0);
   activeEngine = 'native';
   lockedEngine = null;
   nativeConfirmedPlaying = false;
@@ -442,15 +546,22 @@ function ensureNativeListenerAttached(): void {
   nativeBridgeListenerAttached = true;
   void MusicPlayback.addListener('playbackStateChanged', (event) => {
     if (!event) return;
-    // Strict single-engine lock: ignore native events once HTML5 is active/locked
     if (activeEngine !== 'native' || lockedEngine === 'html5') {
       return;
     }
-
-    // 450ms User-Action Guard: ignore stale async state-flip broadcasts right after a manual tap
     if (
-      (event.state === 'PLAYING' || event.state === 'PAUSED') &&
-      Date.now() - lastUserToggleAt < USER_TOGGLE_GUARD_MS
+      typeof event.playSessionId === 'number' &&
+      event.playSessionId > 0 &&
+      sessionPlaySessionId > 0 &&
+      event.playSessionId !== sessionPlaySessionId
+    ) {
+      return;
+    }
+
+    const withinUserActionLock = Date.now() - lastUserToggleAt < USER_TOGGLE_GUARD_MS;
+    if (
+      withinUserActionLock &&
+      (event.state === 'PLAYING' || event.state === 'PAUSED' || event.state === 'LOADING')
     ) {
       return;
     }
@@ -493,7 +604,16 @@ function ensureNativeListenerAttached(): void {
       return;
     }
 
-    if (event.state === 'PAUSED' || event.state === 'ENDED') {
+    if (event.state === 'PAUSED') {
+      if (!nativeConfirmedPlaying && lastUserIntendedPlaying !== false) {
+        return;
+      }
+      clearFailoverWatchdog();
+      emitPlaybackStateEvent(event);
+      return;
+    }
+
+    if (event.state === 'ENDED') {
       clearFailoverWatchdog();
       emitPlaybackStateEvent(event);
       return;
@@ -663,9 +783,20 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     ) {
       return;
     }
+    const firstStart = !playingFired;
     playingFired = true;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
+    if (firstStart && sessionVolume > 0.01) {
+      cancelHtmlVolumeRamp();
+      htmlVolumeRampCancel = rampHtmlAudioVolume(
+        audio,
+        sessionVolume * INCOMING_RAMP_START_FACTOR,
+        sessionVolume,
+        INCOMING_RAMP_MS,
+        'cubicOut'
+      );
+    }
     const curSec = audio.currentTime || 0;
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
@@ -706,6 +837,13 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlStallWatchdog();
     if (audio.ended || failedForThisIdx) return;
+    if (!html5ConfirmedPlaying && lastUserIntendedPlaying !== false) return;
+    if (
+      Date.now() - lastUserToggleAt < USER_TOGGLE_GUARD_MS &&
+      lastUserIntendedPlaying === true
+    ) {
+      return;
+    }
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
         1000
@@ -728,6 +866,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
+    cancelHtmlVolumeRamp();
     audio.ontimeupdate = null;
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
@@ -746,14 +885,10 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
 
   try {
     destroyFallbackHls();
+    cancelHtmlVolumeRamp();
     audio.pause();
     audio.muted = false;
-    audio.volume = 1.0;
-    if (sessionVolume === 0) {
-      audio.volume = 0;
-    } else if (sessionVolume > 0 && sessionVolume < 0.99) {
-      audio.volume = sessionVolume;
-    }
+    audio.volume = Math.max(0, Math.min(1, sessionVolume * INCOMING_RAMP_START_FACTOR));
     audio.playbackRate = sessionPlaybackSpeed > 0 ? sessionPlaybackSpeed : 1;
 
     const triggerHtml5Play = () => {
@@ -947,7 +1082,7 @@ export async function playNativeStream(options: {
   activeEngine = 'native';
   lockedEngine = null;
   nativeConfirmedPlaying = false;
-  lastUserToggleAt = 0;
+  markUserToggleAction(true);
   diagnosticReasons = [];
   hasSyncedTrackInSession = true;
   lastLyricSent = '';
@@ -993,13 +1128,25 @@ export async function playNativeStream(options: {
 
 export function pauseNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
-  markUserToggleAction();
+  markUserToggleAction(false);
   clearFailoverWatchdog();
   if (activeEngine === 'html5' && fallbackAudioEl) {
-    try {
-      fallbackAudioEl.pause();
-    } catch {
-      // ignore
+    const audio = fallbackAudioEl;
+    cancelHtmlVolumeRamp();
+    if (!audio.paused && audio.volume > 0.02) {
+      htmlVolumeRampCancel = rampHtmlAudioVolume(audio, audio.volume, 0, OUTGOING_FADE_MS, 'linear', () => {
+        try {
+          audio.pause();
+        } catch {
+          // ignore
+        }
+      });
+    } else {
+      try {
+        audio.pause();
+      } catch {
+        // ignore
+      }
     }
     return;
   }
@@ -1009,9 +1156,27 @@ export function pauseNativeStream(): void {
 
 export function resumeNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
-  markUserToggleAction();
+  markUserToggleAction(true);
   if (activeEngine === 'html5' && fallbackAudioEl) {
-    void fallbackAudioEl.play().catch(() => {});
+    const audio = fallbackAudioEl;
+    cancelHtmlVolumeRamp();
+    try {
+      audio.volume = Math.max(0, Math.min(1, sessionVolume * INCOMING_RAMP_START_FACTOR));
+    } catch {
+      // ignore
+    }
+    void audio.play().then(() => {
+      if (sessionVolume > 0.01) {
+        cancelHtmlVolumeRamp();
+        htmlVolumeRampCancel = rampHtmlAudioVolume(
+          audio,
+          sessionVolume * INCOMING_RAMP_START_FACTOR,
+          sessionVolume,
+          INCOMING_RAMP_MS,
+          'cubicOut'
+        );
+      }
+    }).catch(() => {});
     return;
   }
   stopFallbackHtmlAudio();
@@ -1048,6 +1213,7 @@ export function setNativeVolume(volume: number): void {
   if (!isNativeAndroidPlatform()) return;
   sessionVolume = Math.max(0, Math.min(1, volume));
   if (activeEngine === 'html5' && fallbackAudioEl) {
+    cancelHtmlVolumeRamp();
     try {
       fallbackAudioEl.volume = sessionVolume;
     } catch {
@@ -1313,7 +1479,7 @@ export function stopNativePlaybackService(): void {
   if (!isNativeAndroidPlatform()) return;
   bridgeSessionSeq += 1;
   clearFailoverWatchdog();
-  stopFallbackHtmlAudio();
+  stopFallbackHtmlAudio(activeEngine === 'html5' ? OUTGOING_FADE_MS : 0);
   activeEngine = 'native';
   lockedEngine = null;
   nativeConfirmedPlaying = false;
@@ -1400,9 +1566,11 @@ export function registerNativeMediaActionHandlers(handlers: {
 
     switch (event.action) {
       case 'play':
+        markUserToggleAction(true);
         handlers.onPlay();
         break;
       case 'pause':
+        markUserToggleAction(false);
         handlers.onPause();
         break;
       case 'next':
