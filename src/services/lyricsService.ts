@@ -169,18 +169,41 @@ export function sanitizeLyricsResultForLanguage(
 ): LyricsResult {
   const effectiveTitle = title ?? result.trackName;
   const effectiveArtist = artist ?? result.artistName;
+
+  const rawLinesInput = Array.isArray(result.syncedLines) ? result.syncedLines : [];
+  const titleJoined = normalizeLyricPlain(stripBracketsAndFeat(effectiveTitle || '')).replace(/\s+/g, '');
+  const artistJoined = normalizeLyricPlain(extractPrimaryArtist(effectiveArtist || '')).replace(/\s+/g, '');
+  const rawLines = rawLinesInput.filter((line, idx) => {
+    if (idx === 0 && line.time <= 2.0 && titleJoined && artistJoined) {
+      const lineJoined = normalizeLyricPlain(line.text).replace(/\s+/g, '');
+      if (
+        lineJoined === `${titleJoined}${artistJoined}` ||
+        lineJoined === `${artistJoined}${titleJoined}`
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
+
   if (hasCjkMetadata(effectiveTitle, effectiveArtist)) {
-    return result;
+    if (rawLines.length === rawLinesInput.length) return result;
+    const rebuilt = buildServerWordTimeline(rawLines, result.matchedDuration);
+    return {
+      ...result,
+      syncedLines: rebuilt.syncedLines,
+      plainLyrics: rebuilt.syncedLines.map((l) => l.text).join('\n'),
+      wordTimeline: rebuilt.wordTimeline,
+    };
   }
 
-  const rawLines = Array.isArray(result.syncedLines) ? result.syncedLines : [];
   const filteredLines = filterMandarinLyricLines(rawLines, effectiveTitle, effectiveArtist);
   const filteredPlain = filterMandarinPlainLyrics(
     result.plainLyrics || '',
     effectiveTitle,
     effectiveArtist
   );
-  const removedAnyLines = filteredLines.length !== rawLines.length;
+  const removedAnyLines = filteredLines.length !== rawLinesInput.length;
 
   let nextWordTimeline = result.wordTimeline;
   if (removedAnyLines || (nextWordTimeline && nextWordTimeline.some((w) => MANDARIN_CJK_RE.test(w.word)))) {
@@ -983,7 +1006,7 @@ function scoreClientLyricCandidate(
   let durDiff = 0;
   if (hasExpected && candDurationSec > 20) {
     durDiff = Math.abs(candDurationSec - (expectedDuration as number));
-    if (durDiff > 3) {
+    if (durDiff > 4) {
       return { ok: false, score: -1, durDiff };
     }
   }
@@ -1400,7 +1423,7 @@ export function isStrictLyricRecordMatch(
   const hasExpectedDuration =
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
   if (hasExpectedDuration && typeof record.duration === 'number' && record.duration > 0) {
-    if (Math.abs(record.duration - (expectedDuration as number)) > 3) {
+    if (Math.abs(record.duration - (expectedDuration as number)) > 4) {
       return false;
     }
   }
@@ -1454,7 +1477,7 @@ export function pickBestSearchMatch(
         score += 30;
       }
 
-      // 3. Strict Studio Duration Precision Match (<= 3s verified above, <= 1.5s strongly prioritized)
+      // 3. Strict Studio Duration Precision Match (<= 4s verified above, <= 1.5s strongly prioritized)
       let durationDiff = Number.POSITIVE_INFINITY;
       if (hasExpectedDuration && typeof r.duration === 'number' && r.duration > 0) {
         durationDiff = Math.abs(r.duration - (expectedDuration as number));
@@ -1495,7 +1518,7 @@ export async function fetchTrackLyrics(
     cached &&
     (!hasExpectedDuration ||
       !cached.matchedDuration ||
-      Math.abs(cached.matchedDuration - (expectedDuration as number)) <= 3)
+      Math.abs(cached.matchedDuration - (expectedDuration as number)) <= 4)
   ) {
     return sanitizeLyricsResultForLanguage(cached, title, artist);
   }

@@ -3,11 +3,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ChevronUp, Disc3, Headphones, Pause, Play, SkipForward } from 'lucide-react';
 import { soundclubEngine } from '../audio/soundclubEngine';
 import {
-  createInitialKaraokeTrackerState,
-  stepKaraokeWordTracker,
-} from '../services/karaokeSync';
-import {
   buildLineWordTimings,
+  computeExactEnhancedWordProgress,
   evaluateLyricsTimeline,
   filterMandarinLyricLines,
   filterMandarinPlainLyrics,
@@ -127,7 +124,6 @@ export const DynamicIsland = memo(function DynamicIsland({
   const shrinkTimerRef = useRef<number | null>(null);
   const expandedCollapseTimerRef = useRef<number | null>(null);
   const activeWordSpansRef = useRef<Array<HTMLSpanElement | null>>([]);
-  const karaokeTrackerRef = useRef(createInitialKaraokeTrackerState());
   const activeLineIdxRef = useRef(-1);
   const isLineGapRef = useRef(false);
   const syncSweepRef = useRef<(() => void) | null>(null);
@@ -292,7 +288,6 @@ export const DynamicIsland = memo(function DynamicIsland({
 
   // Reset lyrics trackers when track changes
   useEffect(() => {
-    karaokeTrackerRef.current = createInitialKaraokeTrackerState();
     activeLineIdxRef.current = -1;
     isLineGapRef.current = false;
     setLiveCollapsedLyric('');
@@ -351,7 +346,6 @@ export const DynamicIsland = memo(function DynamicIsland({
     let rafId = 0;
     let anchorRawTime = -1;
     let anchorPerfAt = performance.now();
-    let lastFramePerfAt = anchorPerfAt;
     let lastDirectRawTime = -1;
     let lastLiveTime = 0;
 
@@ -369,8 +363,6 @@ export const DynamicIsland = memo(function DynamicIsland({
       const audioEl = soundclubEngine.getActiveAudioElement();
       const clock = soundclubEngine.getLiveLyricsClock();
       const now = performance.now();
-      const frameDtSec = Math.max(0.001, Math.min(0.08, (now - lastFramePerfAt) / 1000));
-      lastFramePerfAt = now;
 
       const frozen = !clock.isPlaying || clock.isBuffering;
       const directRawTime = clock.time;
@@ -424,37 +416,12 @@ export const DynamicIsland = memo(function DynamicIsland({
       const meta =
         timeline.activeIndex >= 0 ? wordMetaPerLine[timeline.activeIndex] : undefined;
       if (meta && meta.hasEnhancedTimestamps && meta.words.length > 0 && timeline.mode === 'line') {
-        const activeLine = cleanSyncedLines[timeline.activeIndex];
-        const schedules = resolveLineWordSchedules(meta, activeLine.time, timeline.singDuration);
-        const stepRes = stepKaraokeWordTracker(karaokeTrackerRef.current, {
-          lineIndex: timeline.activeIndex,
-          wordMeta: meta,
-          schedules,
-          calibratedTime,
-          dtSec: frameDtSec,
-          nowMs: now,
-          frozen,
-          vocal: {
-            energy: 0,
-            peak: 0,
-            bassEnergy: 0,
-            vocalDelta: 0,
-            spectralFlux: 0,
-            ambientFloor: 0,
-            isVocalActive: false,
-            isVocalBurst: false,
-            sustainedIntensity: 0,
-            hasLiveAudioData: false,
-          },
-          nextLineStartTime: timeline.nextLineStartTime,
-        });
-
         const spans = activeWordSpansRef.current;
-        const wordCount = stepRes.wordProgresses.length;
+        const wordCount = meta.words.length;
         for (let wPos = 0; wPos < wordCount; wPos++) {
           const span = spans[wPos];
           if (!span) continue;
-          const wordProg = stepRes.wordProgresses[wPos];
+          const wordProg = computeExactEnhancedWordProgress(meta.words[wPos], calibratedTime);
           const pct = (Math.max(0, Math.min(1, wordProg)) * 100).toFixed(2);
           span.style.setProperty('--p', `${pct}%`);
 
@@ -1159,7 +1126,7 @@ export const DynamicIsland = memo(function DynamicIsland({
                   <div className="flex flex-col justify-center gap-0.5">
                     <p className="text-xs font-medium text-white/75 leading-snug">
                       {currentTrack
-                        ? 'Lirik real-time belum tersedia untuk lagu ini'
+                        ? 'Lirik belum tersedia untuk lagu ini'
                         : 'Ketuk lagu untuk menampilkan lirik live'}
                     </p>
                     <p className="text-[11px] text-white/40 leading-snug">

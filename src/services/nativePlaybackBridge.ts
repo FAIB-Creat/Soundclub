@@ -143,9 +143,9 @@ interface SoundwayBackgroundPluginInterface {
 const MusicPlayback = registerPlugin<MusicPlaybackPluginInterface>('MusicPlayback');
 const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('SoundwayBackground');
 
-const NATIVE_FAILOVER_WATCHDOG_MS = 7000;
-const HTML5_LOAD_TIMEOUT_MS = 4500;
-const HTML5_STALL_WATCHDOG_MS = 3500;
+const NATIVE_FAILOVER_WATCHDOG_MS = 4500;
+const HTML5_LOAD_TIMEOUT_MS = 6500;
+const HTML5_STALL_WATCHDOG_MS = 2200;
 const USER_TOGGLE_GUARD_MS = 450;
 const SILENT_UNLOCK_WAV =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -224,13 +224,23 @@ function isPreviewStreamUrl(url: string): boolean {
     lower.includes('audio-ssl.itunes.apple.com') ||
     lower.includes('dzcdn.net') ||
     lower.includes('cdnt-preview') ||
-    lower.includes('cdns-preview')
+    lower.includes('cdns-preview') ||
+    lower.includes('akamaized.net') ||
+    lower.includes('api.audius.co') ||
+    lower.includes('audius.co')
   );
 }
 
 function isHlsStreamUrl(url: string): boolean {
   const lower = url.toLowerCase();
-  return lower.includes('.m3u8') || lower.includes('manifest/hls') || lower.includes('hls_playlist');
+  return (
+    lower.includes('.m3u8') ||
+    lower.includes('/playlist/') ||
+    lower.includes('/stream/hls') ||
+    lower.includes('hls_playlist') ||
+    lower.includes('media-streaming.soundcloud.cloud') ||
+    lower.includes('manifest/hls')
+  );
 }
 
 function formatUrlHost(rawUrl: string): string {
@@ -447,14 +457,14 @@ function ensureNativeListenerAttached(): void {
 
     if (event.state === 'PLAYING') {
       const idx = candidateIndex;
-      if (event.durationMs > 0 && event.durationMs <= 60_000) {
+      if (event.durationMs > 0 && event.durationMs < 70_000) {
         clearFailoverWatchdog();
         const failedUrl = candidateUrls[idx] || event.streamUrl || '';
         recordCandidateDiagnostic(
           idx,
           failedUrl,
           'native',
-          `Rejected <=60s preview stream (${Math.round(event.durationMs / 1000)}s)`
+          `Rejected <70s preview stream (${Math.round(event.durationMs / 1000)}s)`
         );
         if (lockedEngine !== 'native' && candidateUrls.length > 0 && idx < candidateUrls.length) {
           void MusicPlayback.pause().catch(() => {});
@@ -502,6 +512,10 @@ function ensureNativeListenerAttached(): void {
       );
       if (lockedEngine !== 'native' && candidateUrls.length > 0 && idx < candidateUrls.length) {
         activateHtml5ForCurrentCandidate(seq, idx);
+        return;
+      }
+      if (lockedEngine === 'native' && idx + 1 < candidateUrls.length) {
+        void startNativeCandidateAt(seq, idx + 1);
         return;
       }
       emitPlaybackStateEvent({
@@ -583,8 +597,8 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
 
   audio.onloadedmetadata = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
-    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration <= 60) {
-      handleFailure(`Rejected <=60s preview stream (${Math.round(audio.duration)}s)`);
+    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration < 70) {
+      handleFailure(`Rejected <70s preview stream (${Math.round(audio.duration)}s)`);
       return;
     }
     if (Number.isFinite(audio.duration) && audio.duration > 1) {
@@ -609,8 +623,8 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     ) {
       return;
     }
-    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration <= 60) {
-      handleFailure(`Rejected <=60s preview stream (${Math.round(audio.duration)}s)`);
+    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration < 70) {
+      handleFailure(`Rejected <70s preview stream (${Math.round(audio.duration)}s)`);
       return;
     }
     const curSec = audio.currentTime || 0;
@@ -843,7 +857,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       ) {
         return;
       }
-      // Native MediaPlayer stalled/muted for 8000ms -> failover same URL to unlocked HTMLAudioElement
+      // Native MediaPlayer stalled/muted -> failover same URL to unlocked HTMLAudioElement
       recordCandidateDiagnostic(
         idx,
         targetUrl,

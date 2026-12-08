@@ -17,7 +17,7 @@ import {
   isCleanQualityTrack,
   LATIN_CATALOG_VERSION_KEY,
   normalizeTitleDedupeKey,
-  prewarmNextTrackMetadataOnly,
+  prewarmTracksConcurrency,
   purgeLegacyStreamCaches,
   purgeStaleSearchCatalogCaches,
   resolveFreshBackupStreams,
@@ -56,8 +56,10 @@ import {
   getNativeIslandCapability,
   isNativeAndroidPlatform,
   moveNativeAppToBackground,
+  pauseNativeStream,
   registerNativeMediaActionHandlers,
   requestOverlayPermission,
+  stopNativePlaybackImmediateForSwitch,
   stopNativePlaybackService,
   syncNativeCapsuleMode,
   syncNativeIslandOffsetY,
@@ -66,6 +68,7 @@ import {
   updateNativeMetadata,
   type NativeIslandCapability,
 } from './services/nativePlaybackBridge';
+import { purgeLegacyAudioResolverCaches } from './services/audioResolver';
 import type {
   ActiveTab,
   CapsuleCornerPosition,
@@ -348,6 +351,7 @@ export default function App() {
     try {
       purgeStaleSearchCatalogCaches();
       purgeLegacyStreamCaches();
+      purgeLegacyAudioResolverCaches();
 
       for (const [legacyKey, nextKey] of LEGACY_USER_KEY_MIGRATIONS) {
         if (localStorage.getItem(nextKey) === null) {
@@ -376,7 +380,7 @@ export default function App() {
         'soundway_overlay_prompt_dismissed_v1',
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
-        'soundway_stream_cache_v466_verified',
+        'soundway_stream_cache_v466_master',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -384,6 +388,8 @@ export default function App() {
         if (
           key &&
           (key.startsWith('soundclub_') ||
+            (key.startsWith('soundway_stream_cache') &&
+              key !== 'soundway_stream_cache_v466_master') ||
             key.startsWith('soundway_home_tracks_cache') ||
             key.startsWith('soundway_home_mood_cache') ||
             key.startsWith('soundway_multi_charts') ||
@@ -430,6 +436,23 @@ export default function App() {
       syncQueue(curatedForMood);
     }
   }, [selectedMood, syncQueue]);
+
+  const homeMountWarmupDoneRef = useRef(false);
+  useEffect(() => {
+    if (homeMountWarmupDoneRef.current || homeTracks.length === 0) return;
+    homeMountWarmupDoneRef.current = true;
+    const topVisible = homeTracks.slice(0, 3);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      if (!controller.signal.aborted) {
+        void prewarmTracksConcurrency(topVisible, 2, controller.signal);
+      }
+    }, 800);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [homeTracks]);
 
   // Personalized recommendations driven by real-time UserTasteProfile (+5 / -3 scoring)
   const prefSummary = useMemo(() => getTopPreferencesSummary(userTaste), [userTaste]);
@@ -1445,6 +1468,13 @@ export default function App() {
             : track;
           const resolved = await resolveTrackPlayable(durationLockedTrack, controller.signal);
           if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
+          const resolvedStreamUrl = (resolved.streamUrl || '').trim();
+          const hasValidFallback =
+            Array.isArray(resolved.fallbackUrls) &&
+            resolved.fallbackUrls.some((u) => /^https?:\/\//i.test(u));
+          if (!resolvedStreamUrl && !hasValidFallback) {
+            throw new Error(`Stream audio tidak ditemukan untuk "${track.title}"`);
+          }
           const finalOfficialDur =
             (resolved.officialDuration && resolved.officialDuration > 45 ? resolved.officialDuration : undefined) ||
             effectiveOfficialDur ||
@@ -1471,25 +1501,47 @@ export default function App() {
           ) {
             return;
           }
-          try {
-            soundclubEngine.lockMasterVolume(masterVolumeRef.current);
-            await soundclubEngine.playTrack(track, resolvedEffect, sessionId);
-          } catch (playErr) {
-            if (
-              controller.signal.aborted ||
-              sessionId !== playSessionIdRef.current ||
-              (playErr instanceof DOMException && playErr.name === 'AbortError')
-            ) {
+          let finalError: unknown = err;
+          const fallbackUrl = (track.streamUrl || '').trim();
+          const isUsableTrackUrl =
+            /^https?:\/\//i.test(fallbackUrl) &&
+            !fallbackUrl.includes('itunes.apple.com') &&
+            !fallbackUrl.includes('dzcdn.net');
+          if (isUsableTrackUrl) {
+            try {
+              soundclubEngine.lockMasterVolume(masterVolumeRef.current);
+              await soundclubEngine.playTrack(track, resolvedEffect, sessionId);
               return;
+            } catch (playErr) {
+              if (
+                controller.signal.aborted ||
+                sessionId !== playSessionIdRef.current ||
+                (playErr instanceof DOMException && playErr.name === 'AbortError')
+              ) {
+                return;
+              }
+              finalError = playErr;
             }
-            const reason =
-              playErr instanceof Error ? playErr.message : String(playErr || 'Playback error');
-            showAudioToast(reason, 5200);
           }
+          engineIsLoadingRef.current = false;
+          engineIsPlayingRef.current = false;
+          setEngineState((prev) => ({
+            ...prev,
+            isLoading: false,
+            isPlaying: false,
+            currentTime: 0,
+          }));
+          if (isNativeAndroidPlatform()) {
+            pauseNativeStream();
+          }
+          const reason =
+            finalError instanceof Error
+              ? finalError.message
+              : String(finalError || `Gagal memutar "${track.title}"`);
+          showAudioToast(reason, 5200);
         }
       };
 
-      // Synchronous immediate dispatch on normal clicks; short debounce only on rapid multi-taps
       if (debounceMs > 0) {
         skipDebounceTimerRef.current = window.setTimeout(() => {
           skipDebounceTimerRef.current = null;
@@ -1499,7 +1551,7 @@ export default function App() {
         void executeResolveAndPlay();
       }
     },
-    []
+    [showAudioToast]
   );
 
   const handlePlayTrack = useCallback(
@@ -1540,6 +1592,9 @@ export default function App() {
       playAbortControllerRef.current?.abort();
       userIntentPlayRef.current = true;
       shouldAutoPlayRef.current = true;
+      if (isNativeAndroidPlatform()) {
+        stopNativePlaybackImmediateForSwitch();
+      }
       soundclubEngine.unlockAudioForUserGesture();
 
       const now = Date.now();
@@ -1610,8 +1665,7 @@ export default function App() {
     ]
   );
 
-  // Zero-Wait Next-Track URL Pre-Warm (Battery-Safe, JSON-Only):
-  // Once active track is actively playing, wait 1500ms then resolve ONLY the single next track's URL + lyrics via requestIdleCallback.
+  // Zero-Wait Next-Track + Home Top-3 JSON URL Pre-Resolve (Battery-Safe, concurrency=2)
   useEffect(() => {
     if (!currentTrack || !engineState.isPlaying) return;
 
@@ -1628,9 +1682,13 @@ export default function App() {
     } else if (queue.length > 0) {
       nextTrack = queue.find((t) => t.id !== currentTrack.id) || null;
     }
-    if (!nextTrack) return;
 
-    const targetNext = nextTrack;
+    const targets: Track[] = [
+      ...(nextTrack ? [nextTrack] : []),
+      ...homeTracksRef.current.slice(0, 3),
+    ];
+    if (targets.length === 0) return;
+
     const controller = new AbortController();
     let idleHandle: number | null = null;
     let fallbackTimer: number | null = null;
@@ -1639,13 +1697,13 @@ export default function App() {
       if (controller.signal.aborted) return;
       const runPrewarm = () => {
         if (controller.signal.aborted) return;
-        void prewarmNextTrackMetadataOnly(targetNext, controller.signal);
-        if (!getCachedLyrics(targetNext.title, targetNext.artist)) {
+        void prewarmTracksConcurrency(targets, 2, controller.signal);
+        if (nextTrack && !getCachedLyrics(nextTrack.title, nextTrack.artist)) {
           void fetchTrackLyrics(
-            targetNext.title,
-            targetNext.artist,
+            nextTrack.title,
+            nextTrack.artist,
             controller.signal,
-            targetNext.officialDuration || targetNext.duration
+            nextTrack.officialDuration || nextTrack.duration
           ).catch(() => {});
         }
       };
@@ -1655,11 +1713,11 @@ export default function App() {
         cancelIdleCallback?: (id: number) => void;
       };
       if (typeof win.requestIdleCallback === 'function') {
-        idleHandle = win.requestIdleCallback(runPrewarm, { timeout: 2500 });
+        idleHandle = win.requestIdleCallback(runPrewarm, { timeout: 2000 });
       } else {
         fallbackTimer = window.setTimeout(runPrewarm, 0);
       }
-    }, 1500);
+    }, 1000);
 
     return () => {
       controller.abort();
@@ -1747,6 +1805,9 @@ export default function App() {
         playAbortControllerRef.current?.abort();
         userIntentPlayRef.current = true;
         shouldAutoPlayRef.current = true;
+        if (isNativeAndroidPlatform()) {
+          stopNativePlaybackImmediateForSwitch();
+        }
         soundclubEngine.unlockAudioForUserGesture();
       }
 
@@ -1853,6 +1914,9 @@ export default function App() {
     }
 
     playAbortControllerRef.current?.abort();
+    if (isNativeAndroidPlatform()) {
+      stopNativePlaybackImmediateForSwitch();
+    }
     const now = Date.now();
     const isRapidSkip = now - lastTrackDispatchAtRef.current < 150;
     const debounceMs = isRapidSkip ? 120 : 0;

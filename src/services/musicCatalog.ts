@@ -65,10 +65,10 @@ const INVIDIOUS_INSTANCES = [
   'https://yewtu.be',
 ];
 
-const PARALLEL_RACE_TIMEOUT_MS = 7000;
+const PARALLEL_RACE_TIMEOUT_MS = 3500;
 
-export const CLIENT_STREAM_CACHE_TTL_MS = 3 * 60 * 60 * 1000;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_verified';
+export const CLIENT_STREAM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_master';
 
 const VIDEO_ONLY_ITAG_RE =
   /(?:[?&]itag=)(133|134|135|136|137|138|160|242|243|244|245|246|247|248|271|278|298|299|302|303|308|313|315|394|395|396|397|398|399|400|401|402|571|694|695|696|697|698|699|700|701|702)(?:&|$)/i;
@@ -302,7 +302,10 @@ function isPreviewAudioUrl(rawUrl: string): boolean {
     lower.includes('audio-ssl.itunes.apple.com') ||
     lower.includes('dzcdn.net') ||
     lower.includes('cdnt-preview') ||
-    lower.includes('cdns-preview')
+    lower.includes('cdns-preview') ||
+    lower.includes('akamaized.net') ||
+    lower.includes('api.audius.co') ||
+    lower.includes('audius.co')
   );
 }
 
@@ -3934,63 +3937,43 @@ async function resolveTrackInternal(track: Track, signal?: AbortSignal): Promise
       return res;
     })();
 
-    const settledWinners: ClientRaceWinner[] = [];
-    const wrapRaceTask = async (task: Promise<ClientRaceWinner>) => {
-      try {
-        const w = await task;
-        if (w && w.urls.length > 0) settledWinners.push(w);
-      } catch {
-        // ignore per-source failure
+    const validateWinner = async (task: Promise<ClientRaceWinner>): Promise<ClientRaceWinner> => {
+      const w = await task;
+      if (!w || !w.urls || w.urls.length === 0) {
+        throw new Error('Empty stream winner');
       }
+      const cleanUrls = w.urls.filter((u) => Boolean(u) && !isNonAudioStreamCandidate(undefined, u));
+      if (cleanUrls.length === 0) {
+        throw new Error('No audible URLs');
+      }
+      return {
+        ...w,
+        urls: cleanUrls,
+      };
     };
 
+    let chosenMeta: ClientRaceWinner | null = null;
     try {
-      await Promise.race([
-        Promise.allSettled([
-          wrapRaceTask(multiSourceTask),
-          wrapRaceTask(jioSaavnTask),
-          wrapRaceTask(tier1PipedTask),
+      chosenMeta = await Promise.race([
+        Promise.any([
+          validateWinner(multiSourceTask),
+          validateWinner(jioSaavnTask),
+          validateWinner(tier1PipedTask),
         ]),
-        new Promise<void>((resolve) => {
-          raceCtrl.signal.addEventListener('abort', () => resolve(), { once: true });
+        new Promise<never>((_, reject) => {
+          raceCtrl.signal.addEventListener(
+            'abort',
+            () => reject(new Error('Parallel race timed out or aborted')),
+            { once: true }
+          );
         }),
       ]);
+    } catch {
+      chosenMeta = null;
     } finally {
       clearTimeout(raceTimer);
       signal?.removeEventListener('abort', onOuterAbort);
       raceCtrl.abort();
-    }
-
-    let chosenMeta: ClientRaceWinner | null = null;
-    if (settledWinners.length > 0) {
-      const mergedUrls: string[] = [];
-      const mergedHeadersByUrl: Record<string, Record<string, string>> = {};
-      let mergedDuration = 0;
-      let mergedSkipSegments: Array<{ start: number; end: number }> | undefined;
-      for (const w of settledWinners) {
-        if (w.duration >= 70 && !mergedDuration) mergedDuration = w.duration;
-        if (w.skipSegments?.length && !mergedSkipSegments) mergedSkipSegments = w.skipSegments;
-        for (const u of w.urls) {
-          if (u && !isNonAudioStreamCandidate(undefined, u) && !mergedUrls.includes(u)) {
-            mergedUrls.push(u);
-            const hdr = w.headersByUrl?.[u] || w.headers;
-            if (hdr) mergedHeadersByUrl[u] = hdr;
-          }
-        }
-      }
-      if (mergedUrls.length > 0) {
-        chosenMeta = {
-          urls: mergedUrls,
-          duration: mergedDuration || officialDuration || track.duration,
-          ...(Object.keys(mergedHeadersByUrl).length > 0
-            ? {
-                headersByUrl: mergedHeadersByUrl,
-                headers: mergedHeadersByUrl[mergedUrls[0]],
-              }
-            : {}),
-          ...(mergedSkipSegments ? { skipSegments: mergedSkipSegments } : {}),
-        };
-      }
     }
 
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -4418,6 +4401,33 @@ export async function prewarmNextTrackMetadataOnly(
   } catch {
     // ignore prewarm cancellation or transient network failure
   }
+}
+
+export async function prewarmTracksConcurrency(
+  tracks: Array<Track | null | undefined>,
+  concurrency = 2,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) return;
+  const seen = new Set<string>();
+  const queue: Track[] = [];
+  for (const t of tracks) {
+    if (!t || t.source === 'local' || seen.has(t.id) || getValidCachedStreamEntry(t)) continue;
+    seen.add(t.id);
+    queue.push(t);
+  }
+  if (queue.length === 0) return;
+
+  const limit = Math.max(1, Math.min(concurrency, queue.length));
+  let cursor = 0;
+  const worker = async () => {
+    while (!signal?.aborted) {
+      const idx = cursor++;
+      if (idx >= queue.length) break;
+      await prewarmNextTrackMetadataOnly(queue[idx], signal);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => worker()));
 }
 
 export function prefetchTracksInBackground(_tracks: Track[]): void {

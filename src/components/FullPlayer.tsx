@@ -22,20 +22,16 @@ import {
 import { soundclubEngine } from '../audio/soundclubEngine';
 import {
   buildLineWordTimings,
+  computeExactEnhancedWordProgress,
   evaluateLyricsTimeline,
   fetchTrackLyrics,
   getCachedLyrics,
   getCachedTranslation,
   isIndonesianLyricsOrTrack,
-  resolveLineWordSchedules,
   translateLyricsToIndonesian,
   type LyricsResult,
   type LyricsTranslationResult,
 } from '../services/lyricsService';
-import {
-  createInitialKaraokeTrackerState,
-  stepKaraokeWordTracker,
-} from '../services/karaokeSync';
 import type {
   AudioDeviceStatus,
   LyricsTextSize,
@@ -284,6 +280,7 @@ function FullPlayerScrubber({
   const liveDurationRef = useRef(fallbackDuration > 0 ? fallbackDuration : 210);
   const isScrubbingRef = useRef(false);
   const scrubPreviewRef = useRef<number | null>(null);
+  const lastPaintAtRef = useRef(0);
 
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [isScrubHover, setIsScrubHover] = useState(false);
@@ -327,16 +324,26 @@ function FullPlayerScrubber({
   }, [fallbackDuration, trackId, paintScrubberDom]);
 
   useEffect(() => {
+    lastPaintAtRef.current = 0;
     liveTimeRef.current = initialCurrentTime;
     paintScrubberDom(initialCurrentTime, liveDurationRef.current);
   }, [trackId, initialCurrentTime, paintScrubberDom]);
 
   useEffect(() => {
     return soundclubEngine.subscribeProgress(({ currentTime, duration }) => {
+      const prevTime = liveTimeRef.current;
       liveTimeRef.current = currentTime;
       if (duration > 0) liveDurationRef.current = duration;
       if (!isScrubbingRef.current) {
-        paintScrubberDom(currentTime, liveDurationRef.current);
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (
+          now - lastPaintAtRef.current >= 240 ||
+          currentTime <= 0.15 ||
+          Math.abs(currentTime - prevTime) > 1.0
+        ) {
+          lastPaintAtRef.current = now;
+          paintScrubberDom(currentTime, liveDurationRef.current);
+        }
       }
     });
   }, [trackId, paintScrubberDom]);
@@ -588,7 +595,6 @@ export const FullPlayer = memo(function FullPlayer({
   const userScrollingUntilRef = useRef(0);
   const relockTimerRef = useRef<number | null>(null);
   const needsInstantJumpRef = useRef(true);
-  const karaokeTrackerRef = useRef(createInitialKaraokeTrackerState());
   const prevPaintedLineRef = useRef<number>(-1);
 
   const [activeLyricIndex, setActiveLyricIndex] = useState<number>(-1);
@@ -615,7 +621,6 @@ export const FullPlayer = memo(function FullPlayer({
     lineWholeSpanRefs.current = [];
     userScrollingUntilRef.current = 0;
     needsInstantJumpRef.current = true;
-    karaokeTrackerRef.current = createInitialKaraokeTrackerState();
     prevPaintedLineRef.current = -1;
     activeLyricIndexRef.current = -1;
     isLyricGapRef.current = false;
@@ -642,12 +647,12 @@ export const FullPlayer = memo(function FullPlayer({
       audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 20 ? audioEl.duration : 0;
     const expectedDur = audioDur || expectedDurationRef.current || 0;
     const cached = getCachedLyrics(track.title, track.artist);
-    if (
+      if (
       cached &&
       (!expectedDur ||
         expectedDur <= 20 ||
         !cached.matchedDuration ||
-        Math.abs(cached.matchedDuration - expectedDur) <= 3)
+        Math.abs(cached.matchedDuration - expectedDur) <= 4)
     ) {
       setLyricsData(cached);
       setLyricsLoading(false);
@@ -737,7 +742,6 @@ export const FullPlayer = memo(function FullPlayer({
     let rafId = 0;
     let anchorRawTime = -1;
     let anchorPerfAt = performance.now();
-    let lastFramePerfAt = anchorPerfAt;
     let lastDirectRawTime = -1;
     let lastLiveTime = 0;
 
@@ -765,8 +769,6 @@ export const FullPlayer = memo(function FullPlayer({
       const clock = soundclubEngine.getLiveLyricsClock();
       const hardwareLatency = soundclubEngine.getHardwareOutputLatency();
       const now = performance.now();
-      const frameDtSec = Math.max(0.001, Math.min(0.08, (now - lastFramePerfAt) / 1000));
-      lastFramePerfAt = now;
 
       const frozen = !clock.isPlaying || clock.isBuffering;
 
@@ -829,38 +831,13 @@ export const FullPlayer = memo(function FullPlayer({
       const meta = timeline.activeIndex >= 0 ? wordMetaPerLine[timeline.activeIndex] : undefined;
       if (meta && meta.hasEnhancedTimestamps && meta.words.length > 0 && timeline.mode === 'line') {
         prevPaintedLineRef.current = timeline.activeIndex;
-        const activeLine = lines[timeline.activeIndex];
-        const schedules = resolveLineWordSchedules(meta, activeLine.time, timeline.singDuration);
-        const stepRes = stepKaraokeWordTracker(karaokeTrackerRef.current, {
-          lineIndex: timeline.activeIndex,
-          wordMeta: meta,
-          schedules,
-          calibratedTime,
-          dtSec: frameDtSec,
-          nowMs: now,
-          frozen,
-          vocal: {
-            energy: 0,
-            peak: 0,
-            bassEnergy: 0,
-            vocalDelta: 0,
-            spectralFlux: 0,
-            ambientFloor: 0,
-            isVocalActive: false,
-            isVocalBurst: false,
-            sustainedIntensity: 0,
-            hasLiveAudioData: false,
-          },
-          nextLineStartTime: timeline.nextLineStartTime,
-        });
-
         const activeSpans = lineWordSpanRefs.current[timeline.activeIndex];
         if (activeSpans) {
-          const wordCount = stepRes.wordProgresses.length;
+          const wordCount = meta.words.length;
           for (let wPos = 0; wPos < wordCount; wPos++) {
             const span = activeSpans[wPos];
             if (!span) continue;
-            const wordProg = stepRes.wordProgresses[wPos];
+            const wordProg = computeExactEnhancedWordProgress(meta.words[wPos], calibratedTime);
             const pct = (Math.max(0, Math.min(1, wordProg)) * 100).toFixed(2);
             span.style.setProperty('--p', `${pct}%`);
 

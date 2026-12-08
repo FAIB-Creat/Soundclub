@@ -253,8 +253,8 @@ public class MusicPlaybackService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
 
-    private static final long PREPARE_TIMEOUT_MS = 7000L;
-    private static final long ADVANCE_TIMEOUT_MS = 7000L;
+    private static final long PREPARE_TIMEOUT_MS = 5000L;
+    private static final long ADVANCE_TIMEOUT_MS = 2200L;
 
     private MediaPlayer nativePlayer;
     private boolean nativePlayerPrepared = false;
@@ -373,7 +373,7 @@ public class MusicPlaybackService extends Service {
 
                     if (!nativeAdvanceConfirmed) {
                         if (pos >= playbackBaselinePosMs + 200L
-                                && (currentDurationMs <= 0L || currentDurationMs > 60_000L)) {
+                                && (currentDurationMs <= 0L || currentDurationMs >= 70_000L)) {
                             nativeAdvanceConfirmed = true;
                             cancelAdvanceTimeout();
                             isLoading = false;
@@ -905,9 +905,14 @@ public class MusicPlaybackService extends Service {
                 isPlaying = playing;
                 playbackWanted = playing;
             }
+            if (isPlaying || (isValidStreamUrl(nextSafeStream) && positionMs > 0L)) {
+                isLoading = false;
+            }
             lastPositionMs = positionMs;
             lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
-            currentDurationMs = durationMs;
+            if (durationMs > 0L) {
+                currentDurationMs = durationMs;
+            }
             currentSpeed = speed;
         }
         nextTitle = nTitle != null ? nTitle : "";
@@ -1048,6 +1053,7 @@ public class MusicPlaybackService extends Service {
             pauseNativeTakeoverPlayback();
         } else {
             isPlaying = false;
+            isLoading = false;
             lastPositionMs = estimatedPositionMs();
             lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
             releaseLocks();
@@ -1341,7 +1347,7 @@ public class MusicPlaybackService extends Service {
                 isLoading = false;
                 updateMediaSessionAndNotification();
                 updateOutsideAppOverlay();
-                emitStateToBridge("ERROR", "MediaPlayer stalled >7000ms without advancing");
+                emitStateToBridge("ERROR", "MediaPlayer stalled >2200ms without advancing");
             }
         };
         mainHandler.postDelayed(advanceTimeoutRunnable, ADVANCE_TIMEOUT_MS);
@@ -1419,11 +1425,24 @@ public class MusicPlaybackService extends Service {
             } else if (streamUrl.contains("music.163.com") || streamUrl.contains("126.net")) {
                 headers.put("Referer", "https://music.163.com/");
             }
-            if (currentCandidateIndex == 0 && currentStreamUserAgent != null && !currentStreamUserAgent.isEmpty()) {
+            boolean hasExplicitYtClient =
+                streamUrl.contains("c=ANDROID_VR")
+                    || streamUrl.contains("c=TVHTML5_SIMPLY_EMBEDDED_PLAYER")
+                    || streamUrl.contains("c=TVHTML5")
+                    || streamUrl.contains("c=IOS");
+            if (!hasExplicitYtClient && currentStreamUserAgent != null && !currentStreamUserAgent.isEmpty()) {
                 headers.put("User-Agent", currentStreamUserAgent);
             }
-            if (!currentStreamHeaders.isEmpty() && currentCandidateIndex == 0) {
-                headers.putAll(currentStreamHeaders);
+            if (!currentStreamHeaders.isEmpty()) {
+                for (Map.Entry<String, String> entry : currentStreamHeaders.entrySet()) {
+                    String k = entry.getKey();
+                    String v = entry.getValue();
+                    if (k == null || v == null || v.isEmpty()) continue;
+                    if (hasExplicitYtClient && "user-agent".equalsIgnoreCase(k) && currentCandidateIndex > 0) {
+                        continue;
+                    }
+                    headers.put(k, v);
+                }
             }
             try {
                 mp.setDataSource(getApplicationContext(), Uri.parse(streamUrl), headers);
@@ -1435,7 +1454,7 @@ public class MusicPlaybackService extends Service {
                 if (seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) return;
                 cancelPrepareTimeout();
                 int dur = player.getDuration();
-                if (dur > 0 && dur <= 60_000) {
+                if (dur > 0 && dur < 70_000) {
                     nativePlayerPrepared = false;
                     releaseLocks();
                     releaseNativePlayerOnly();
@@ -1557,7 +1576,7 @@ public class MusicPlaybackService extends Service {
                     isLoading = false;
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
-                    emitStateToBridge("ERROR", "MediaPlayer prepare timeout (7000ms)");
+                    emitStateToBridge("ERROR", "MediaPlayer prepare timeout (7500ms)");
                 }
             };
             mainHandler.postDelayed(prepareTimeoutRunnable, PREPARE_TIMEOUT_MS);
