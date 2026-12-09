@@ -2367,7 +2367,7 @@ public class MusicPlaybackService extends Service {
                 )
                 : checkLegacyUsageOp(appOps);
             return mode == AppOpsManager.MODE_ALLOWED;
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
             return false;
         }
     }
@@ -2431,7 +2431,7 @@ public class MusicPlaybackService extends Service {
                     cachedForegroundPkg = bestPkg;
                 }
             }
-        } catch (SecurityException | RuntimeException ignored) {}
+        } catch (RuntimeException ignored) {}
         return cachedForegroundPkg;
     }
 
@@ -2474,7 +2474,7 @@ public class MusicPlaybackService extends Service {
                         isGame = true;
                     }
                 }
-            } catch (PackageManager.NameNotFoundException | SecurityException | RuntimeException ignored) {}
+            } catch (Exception ignored) {}
         }
         packageIsGameCache.put(pkg, isGame);
         return isGame;
@@ -2502,7 +2502,7 @@ public class MusicPlaybackService extends Service {
         try {
             String fgPkg = resolveForegroundPackageName();
             return isKnownOrCategorizedGamePackage(fgPkg);
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
             return false;
         }
     }
