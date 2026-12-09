@@ -1378,20 +1378,24 @@ public class MusicPlaybackService extends Service {
             prefs.edit().putInt(SoundwayBootReceiver.KEY_ISLAND_FINE_OFFSET_DP, clamped).apply();
         } catch (Exception ignored) {}
         Runnable updateLayout = () -> {
-            if (windowManager == null) return;
-            int yPx = resolveOverlayTopPx();
-            if (overlayAttached && overlayPillView != null && overlayPillLp != null) {
-                overlayPillLp.y = yPx;
-                try {
-                    windowManager.updateViewLayout(overlayPillView, overlayPillLp);
-                } catch (Exception ignored) {}
+            if (windowManager == null
+                    || !overlayAttached
+                    || islandRootContainer == null
+                    || !islandRootContainer.isAttachedToWindow()) {
+                return;
             }
-            if (expandedAttached && expandedCardView != null && expandedCardLp != null) {
-                expandedCardLp.y = yPx;
-                try {
-                    windowManager.updateViewLayout(expandedCardView, expandedCardLp);
-                } catch (Exception ignored) {}
+            WindowManager.LayoutParams rootLp = islandRootLp;
+            if (rootLp == null && islandRootContainer.getLayoutParams() instanceof WindowManager.LayoutParams) {
+                rootLp = (WindowManager.LayoutParams) islandRootContainer.getLayoutParams();
+                islandRootLp = rootLp;
             }
+            if (rootLp == null) {
+                return;
+            }
+            rootLp.y = resolveOverlayTopPx();
+            try {
+                windowManager.updateViewLayout(islandRootContainer, rootLp);
+            } catch (Exception ignored) {}
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
             updateLayout.run();
@@ -1422,22 +1426,38 @@ public class MusicPlaybackService extends Service {
                 .apply();
         } catch (Exception ignored) {}
         Runnable updateLayout = () -> {
-            if (windowManager == null) return;
-            int yPx = resolveOverlayTopPx();
-            if (overlayAttached && overlayPillView != null && overlayPillLp != null) {
-                overlayPillLp.width = resolveOverlayWidthPx();
-                overlayPillLp.height = resolveOverlayHeightPx();
-                overlayPillLp.y = yPx;
-                try {
-                    windowManager.updateViewLayout(overlayPillView, overlayPillLp);
-                } catch (Exception ignored) {}
+            if (windowManager == null
+                    || !overlayAttached
+                    || islandRootContainer == null
+                    || !islandRootContainer.isAttachedToWindow()) {
+                return;
             }
-            if (expandedAttached && expandedCardView != null && expandedCardLp != null) {
-                expandedCardLp.y = yPx;
-                try {
-                    windowManager.updateViewLayout(expandedCardView, expandedCardLp);
-                } catch (Exception ignored) {}
+            int nextWidthPx = resolveOverlayWidthPx();
+            int nextHeightPx = resolveOverlayHeightPx();
+            if (overlayPillView != null && overlayPillView.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams pillLp = (FrameLayout.LayoutParams) overlayPillView.getLayoutParams();
+                if (pillLp.width != nextWidthPx || pillLp.height != nextHeightPx) {
+                    pillLp.width = nextWidthPx;
+                    pillLp.height = nextHeightPx;
+                    overlayPillView.setLayoutParams(pillLp);
+                }
             }
+            WindowManager.LayoutParams rootLp = islandRootLp;
+            if (rootLp == null && islandRootContainer.getLayoutParams() instanceof WindowManager.LayoutParams) {
+                rootLp = (WindowManager.LayoutParams) islandRootContainer.getLayoutParams();
+                islandRootLp = rootLp;
+            }
+            if (rootLp == null) {
+                return;
+            }
+            rootLp.y = resolveOverlayTopPx();
+            if (!isIslandExpanded && !expandedAttached && !isCollapsingIsland) {
+                rootLp.width = nextWidthPx;
+                rootLp.height = nextHeightPx;
+            }
+            try {
+                windowManager.updateViewLayout(islandRootContainer, rootLp);
+            } catch (Exception ignored) {}
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
             updateLayout.run();
