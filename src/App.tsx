@@ -35,6 +35,7 @@ import {
   pickSmartNextTrack,
 } from './services/smartQueueService';
 import {
+  detectChorusTimestampSec,
   evaluateLyricsTimeline,
   extractLyricBoundaryTimes,
   fetchTrackLyrics,
@@ -68,6 +69,7 @@ import {
   registerAuthoritativePositionProvider,
   registerNativeMediaActionHandlers,
   requestOverlayPermission,
+  setNativePlaybackSpeed,
   setNextTrack,
   stopNativePlaybackImmediateForSwitch,
   stopNativePlaybackService,
@@ -905,12 +907,37 @@ export default function App() {
   const handleToggleSmartHook = useCallback(() => {
     const next = !engineState.smartHookActive;
     soundclubEngine.setSmartHookEnabled(next);
-    showAudioToast(
-      next
-        ? 'Putar Reff Saja aktif · Sorotan 35 detik tiap lagu'
-        : 'Mode Putar Reff Saja dimatikan'
-    );
+    if (next) {
+      const dur =
+        engineDurationRef.current > 20
+          ? engineDurationRef.current
+          : currentTrackRef.current?.duration || 210;
+      const chorusSec = detectChorusTimestampSec(activeTrackLyricsRef.current, dur);
+      soundclubEngine.seekTo(chorusSec);
+      const mins = Math.floor(chorusSec / 60);
+      const secs = Math.floor(chorusSec % 60);
+      showAudioToast(
+        `Putar Reff Saja · Lompat ke reff (${mins}:${String(secs).padStart(2, '0')})`
+      );
+      return;
+    }
+    showAudioToast('Mode Putar Reff Saja dimatikan');
   }, [engineState.smartHookActive, showAudioToast]);
+
+  const handleSelectEffect = useCallback((eff: SoundEffectMode) => {
+    engineEffectRef.current = eff;
+    soundclubEngine.setEffect(eff);
+    const targetRate = eff === 'sped_up' ? 1.22 : eff === 'slowed_reverb' ? 0.85 : 1.0;
+    setNativePlaybackSpeed(targetRate);
+    const audioEl = soundclubEngine.getActiveAudioElement();
+    if (audioEl) {
+      try {
+        audioEl.playbackRate = targetRate;
+      } catch {
+        // ignore audio element rate errors
+      }
+    }
+  }, []);
 
   const handleSelectSleepTimer = useCallback(
     (preset: SleepTimerPreset) => {
@@ -978,6 +1005,9 @@ export default function App() {
 
       const remMs = Math.max(0, active.endsAtMs - Date.now());
       if (remMs <= 0) {
+        lastUserActionAtRef.current = Date.now();
+        userActionIntentRef.current = false;
+        markUserToggleAction(false);
         userIntentPlayRef.current = false;
         shouldAutoPlayRef.current = false;
         soundclubEngine.setUserIntentPlay(false);
@@ -1209,10 +1239,20 @@ export default function App() {
         if (now - lastMediaPosSyncRef.current >= 900) {
           lastMediaPosSyncRef.current = now;
           const clock = soundclubEngine.getLiveLyricsClock();
-          syncMediaSessionPosition(effectiveDur, currentTime, clock.playbackRate);
+          const effectiveRate =
+            engineEffectRef.current === 'sped_up'
+              ? 1.22
+              : engineEffectRef.current === 'slowed_reverb'
+              ? 0.85
+              : clock.playbackRate || 1;
+          syncMediaSessionPosition(effectiveDur, currentTime, effectiveRate);
           const idx = queueRef.current.findIndex((t) => t.id === track.id);
+          const suppressNativeNext =
+            repeatModeRef.current === 'one' || sleepTimerRef.current?.preset === 'end_of_track';
           const nextItem =
-            idx >= 0 && queueRef.current[idx + 1]
+            suppressNativeNext
+              ? null
+              : idx >= 0 && queueRef.current[idx + 1]
               ? queueRef.current[idx + 1]
               : queueRef.current[0] || null;
           const nextTrack = nextItem && nextItem.id !== track.id ? nextItem : null;
@@ -1224,7 +1264,7 @@ export default function App() {
             ...(track.streamHeaders ? { headers: track.streamHeaders } : {}),
             positionSec: currentTime,
             durationSec: effectiveDur,
-            playbackSpeed: clock.playbackRate,
+            playbackSpeed: effectiveRate,
             lyricLine: canShowLyricsNow ? activeLyricLine : '',
             nextLyricLine: canShowLyricsNow ? nextLyricLine : '',
             lyricWord: canShowLyricsNow ? activeLyricWord : '',
@@ -1943,7 +1983,6 @@ export default function App() {
       const current = currentTrackRef.current;
       const activeQueue = queueRef.current;
       const curIdx = currentQueueIndexRef.current;
-      const prefix = curIdx >= 0 ? activeQueue.slice(0, curIdx + 1) : [current];
       const upcoming = curIdx >= 0 ? activeQueue.slice(curIdx + 1) : activeQueue;
       const candidatePool = filterUnplayedTracks(
         current,
@@ -1957,17 +1996,31 @@ export default function App() {
         playedTrackIdsRef.current,
         playedNormalizedTitlesRef.current
       );
-      const sortedUpcoming = sortTracksForAutoDjMix(current, candidatePool).slice(0, 18);
+      const cohesiveMix = buildCohesiveSmartQueue(
+        current,
+        candidatePool,
+        recentTrackIdsRef.current,
+        16,
+        recentCoreTitlesRef.current
+      ).slice(1);
+      const sortedUpcoming = sortTracksForAutoDjMix(current, cohesiveMix).slice(0, 15);
+      queueIsCustomPlaylistRef.current = false;
+      currentQueueIndexRef.current = 0;
       if (sortedUpcoming.length > 0) {
-        syncQueue([...prefix, ...sortedUpcoming]);
+        syncQueue([current, ...sortedUpcoming]);
+      } else {
+        syncQueue([current]);
+      }
+      if (sortedUpcoming.length < 15) {
+        topUpQueueTailInBackground(current, queueContextIdRef.current);
       }
     }
     showAudioToast(
       next
-        ? 'Mix Lagu aktif · Antrean disesuaikan tempo & crossfade 4 detik'
+        ? 'Mix Lagu aktif · 15 lagu seirama disiapkan'
         : 'Mode Mix Lagu dimatikan'
     );
-  }, [engineState.autoDjMixActive, showAudioToast, syncQueue]);
+  }, [engineState.autoDjMixActive, showAudioToast, syncQueue, topUpQueueTailInBackground]);
 
   const handleNextTrack = useCallback(
     (fromAutoEnded = false) => {
@@ -2337,12 +2390,42 @@ export default function App() {
   }, [handleTogglePlay, handleNextTrack, handlePrevTrack, reconcileNativeAdvancedTrack]);
 
   useEffect(() => {
+    const targetRate =
+      engineState.effect === 'sped_up'
+        ? 1.22
+        : engineState.effect === 'slowed_reverb'
+        ? 0.85
+        : 1.0;
+    setNativePlaybackSpeed(targetRate);
+    const audioEl = soundclubEngine.getActiveAudioElement();
+    if (audioEl && Math.abs((audioEl.playbackRate || 1) - targetRate) > 0.01) {
+      try {
+        audioEl.playbackRate = targetRate;
+      } catch {
+        // ignore audio element rate errors
+      }
+    }
+  }, [engineState.effect, currentTrack?.id, engineState.isPlaying]);
+
+  useEffect(() => {
     syncMediaSessionMetadata(currentTrack, engineState.isPlaying);
     const clock = soundclubEngine.getLiveLyricsClock();
+    const effectiveRate =
+      engineState.effect === 'sped_up'
+        ? 1.22
+        : engineState.effect === 'slowed_reverb'
+        ? 0.85
+        : clock.playbackRate || 1;
     const idx = currentTrack ? queueRef.current.findIndex((t) => t.id === currentTrack.id) : -1;
+    const suppressNativeNext =
+      repeatMode === 'one' || sleepTimerState?.preset === 'end_of_track';
     const nextItem =
-      currentTrack && idx >= 0 && queueRef.current[idx + 1]
+      suppressNativeNext
+        ? null
+        : currentTrack && idx >= 0 && queueRef.current[idx + 1]
         ? queueRef.current[idx + 1]
+        : currentTrack && queueRef.current[0]
+        ? queueRef.current[0]
         : null;
     const nextTrack = nextItem && nextItem.id !== currentTrack?.id ? nextItem : null;
     const nextCached = nextTrack ? getCachedPlayableTrack(nextTrack) : null;
@@ -2352,7 +2435,7 @@ export default function App() {
       ...(currentTrack?.streamHeaders ? { headers: currentTrack.streamHeaders } : {}),
       positionSec: clock.time,
       durationSec: engineState.duration > 0 ? engineState.duration : currentTrack?.duration || 0,
-      playbackSpeed: clock.playbackRate,
+      playbackSpeed: effectiveRate,
       deviceLabel: engineState.deviceStatus.deviceLabel,
       playSessionId: playSessionIdRef.current,
       nextTrack,
@@ -2364,8 +2447,11 @@ export default function App() {
     currentTrack,
     engineState.isPlaying,
     engineState.duration,
+    engineState.effect,
     engineState.deviceStatus.deviceLabel,
     effectiveCapsule.showActiveLyricsInCapsule,
+    repeatMode,
+    sleepTimerState?.preset,
   ]);
 
   useEffect(() => {
@@ -2374,24 +2460,34 @@ export default function App() {
       const track = currentTrackRef.current;
       if (!track) return;
       const clock = soundclubEngine.getLiveLyricsClock();
+      const effectiveRate =
+        engineEffectRef.current === 'sped_up'
+          ? 1.22
+          : engineEffectRef.current === 'slowed_reverb'
+          ? 0.85
+          : clock.playbackRate || 1;
       const dur = engineState.duration > 0 ? engineState.duration : track.duration || 0;
       const idx = queueRef.current.findIndex((t) => t.id === track.id);
+      const suppressNativeNext =
+        repeatModeRef.current === 'one' || sleepTimerRef.current?.preset === 'end_of_track';
       const nextItem =
-        idx >= 0 && queueRef.current[idx + 1]
+        suppressNativeNext
+          ? null
+          : idx >= 0 && queueRef.current[idx + 1]
           ? queueRef.current[idx + 1]
-          : null;
+          : queueRef.current[0] || null;
       const nextTrack = nextItem && nextItem.id !== track.id ? nextItem : null;
       const nextCached = nextTrack ? getCachedPlayableTrack(nextTrack) : null;
       if (clock.isPlaying) {
         syncMediaSessionMetadata(track, true);
-        syncMediaSessionPosition(dur, clock.time, clock.playbackRate);
+        syncMediaSessionPosition(dur, clock.time, effectiveRate);
         syncNativePlaybackState(track, {
           isPlaying: true,
           streamUrl: soundclubEngine.getActiveStreamUrl() || track.streamUrl || '',
           ...(track.streamHeaders ? { headers: track.streamHeaders } : {}),
           positionSec: clock.time,
           durationSec: dur,
-          playbackSpeed: clock.playbackRate,
+          playbackSpeed: effectiveRate,
           deviceLabel: engineDeviceLabelRef.current,
           playSessionId: playSessionIdRef.current,
           nextTrack,
@@ -2934,7 +3030,7 @@ export default function App() {
                 onNext={() => handleNextTrack(false)}
                 onPrev={handlePrevTrack}
                 onSeek={(sec) => soundclubEngine.seekTo(sec)}
-                onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
+                onSelectEffect={handleSelectEffect}
                 onSaveToPlaylist={(track) => setTrackToSave(track)}
               />
             )}
@@ -2992,7 +3088,7 @@ export default function App() {
               open={effectsOpen}
               onClose={() => setEffectsOpen(false)}
               effect={engineState.effect}
-              onSelectEffect={(eff) => soundclubEngine.setEffect(eff)}
+              onSelectEffect={handleSelectEffect}
               deviceStatus={engineState.deviceStatus}
               onToggleEightD={handleToggleEightD}
               onToggleTwsDemo={(connected) => soundclubEngine.simulateTwsConnection(connected)}

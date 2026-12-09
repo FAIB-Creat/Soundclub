@@ -192,6 +192,8 @@ let freshReResolveAttempted = false;
 let failoverWatchdogTimer: number | null = null;
 let htmlLoadTimeoutTimer: number | null = null;
 let htmlStallWatchdogTimer: number | null = null;
+let htmlProgressTimer: number | null = null;
+const MAX_CLOCK_EXTRAPOLATION_MS = 90;
 let candidateUrls: string[] = [];
 let candidateIndex = 0;
 let diagnosticReasons: string[] = [];
@@ -250,14 +252,22 @@ export function registerAuthoritativePositionProvider(provider: (() => number) |
 
 export function getAuthoritativePositionMs(): number {
   if (activeEngine === 'html5' && fallbackAudioEl && Number.isFinite(fallbackAudioEl.currentTime)) {
-    return Math.max(0, Math.round(fallbackAudioEl.currentTime * 1000));
+    const posMs = Math.max(0, Math.round(fallbackAudioEl.currentTime * 1000));
+    const htmlBuffering = fallbackAudioEl.readyState < 3 || lastAuthoritativeNativeBuffering;
+    if (fallbackAudioEl.paused || htmlBuffering) {
+      return posMs;
+    }
+    return posMs;
   }
   if (isNativeAndroidPlatform() && (nativeConfirmedPlaying || anchorPositionMs > 0)) {
     if (lastAuthoritativeNativePlaying && !lastAuthoritativeNativeBuffering && anchorPerfMs > 0) {
       const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const elapsed = Math.max(0, perfNow - anchorPerfMs);
       const rate = lastAuthoritativeNativeSpeed || sessionPlaybackSpeed || 1;
-      return Math.max(0, Math.round(anchorPositionMs + elapsed * rate));
+      const extrapolated = Math.min(
+        MAX_CLOCK_EXTRAPOLATION_MS,
+        Math.max(0, perfNow - anchorPerfMs) * rate
+      );
+      return Math.max(0, Math.round(anchorPositionMs + extrapolated));
     }
     return anchorPositionMs;
   }
@@ -274,9 +284,12 @@ export function getAuthoritativePositionMs(): number {
   if (anchorPerfMs > 0) {
     if (lastAuthoritativeNativePlaying && !lastAuthoritativeNativeBuffering) {
       const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const elapsed = Math.max(0, perfNow - anchorPerfMs);
       const rate = lastAuthoritativeNativeSpeed || sessionPlaybackSpeed || 1;
-      return Math.max(0, Math.round(anchorPositionMs + elapsed * rate));
+      const extrapolated = Math.min(
+        MAX_CLOCK_EXTRAPOLATION_MS,
+        Math.max(0, perfNow - anchorPerfMs) * rate
+      );
+      return Math.max(0, Math.round(anchorPositionMs + extrapolated));
     }
     return anchorPositionMs;
   }
@@ -435,6 +448,13 @@ function clearHtmlStallWatchdog(): void {
   if (htmlStallWatchdogTimer !== null && typeof window !== 'undefined') {
     window.clearTimeout(htmlStallWatchdogTimer);
     htmlStallWatchdogTimer = null;
+  }
+}
+
+function clearHtmlProgressTicker(): void {
+  if (htmlProgressTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(htmlProgressTimer);
+    htmlProgressTimer = null;
   }
 }
 
@@ -815,6 +835,7 @@ function emitExhaustedError(): void {
   clearFailoverWatchdog();
   clearHtmlLoadTimeout();
   clearHtmlStallWatchdog();
+  clearHtmlProgressTicker();
   stampLocalMonotonicClock(anchorPositionMs, false, sessionPlaybackSpeed, false);
   const detail =
     diagnosticReasons.filter(Boolean).slice(-2).join(' | ') ||
@@ -831,6 +852,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
   if (seq !== bridgeSessionSeq || activeEngine !== 'html5') return;
   clearHtmlLoadTimeout();
   clearHtmlStallWatchdog();
+  clearHtmlProgressTicker();
 
   if (idx >= candidateUrls.length) {
     if (sessionTrack && !freshReResolveAttempted) {
@@ -868,7 +890,11 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     failedForThisIdx = true;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
+    clearHtmlProgressTicker();
     audio.ontimeupdate = null;
+    audio.onwaiting = null;
+    audio.onstalled = null;
+    audio.oncanplay = null;
     const mediaErrDetail = audio.error
       ? `MediaError(${audio.error.code}${audio.error.message ? ': ' + audio.error.message : ''})`
       : reason;
@@ -943,6 +969,50 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     }
   };
 
+  const startHtmlProgressTicker = () => {
+    clearHtmlProgressTicker();
+    if (typeof window === 'undefined') return;
+    htmlProgressTimer = window.setInterval(() => {
+      if (
+        seq !== bridgeSessionSeq ||
+        activeEngine !== 'html5' ||
+        candidateIndex !== idx ||
+        lockedEngine === 'native'
+      ) {
+        clearHtmlProgressTicker();
+        return;
+      }
+      if (!audio.paused && !audio.ended && html5ConfirmedPlaying) {
+        const curSec = audio.currentTime || 0;
+        const durSec =
+          Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec;
+        const isBuf = audio.readyState < 3;
+        stampLocalMonotonicClock(Math.round(curSec * 1000), true, sessionPlaybackSpeed, isBuf);
+        if (!isBuf) {
+          publishPlaybackProgress(curSec, durSec);
+        }
+      }
+    }, 100);
+  };
+
+  audio.onwaiting = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    const posMs = Math.round((audio.currentTime || 0) * 1000);
+    stampLocalMonotonicClock(posMs, !audio.paused, sessionPlaybackSpeed, true);
+  };
+
+  audio.onstalled = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    const posMs = Math.round((audio.currentTime || 0) * 1000);
+    stampLocalMonotonicClock(posMs, !audio.paused, sessionPlaybackSpeed, audio.readyState < 3);
+  };
+
+  audio.oncanplay = () => {
+    if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
+    const posMs = Math.round((audio.currentTime || 0) * 1000);
+    stampLocalMonotonicClock(posMs, !audio.paused, sessionPlaybackSpeed, false);
+  };
+
   audio.onplaying = () => {
     if (
       seq !== bridgeSessionSeq ||
@@ -977,6 +1047,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
       lockedEngine = 'html5';
       const posMs = Math.round(curSec * 1000);
       stampLocalMonotonicClock(posMs, true, sessionPlaybackSpeed, false);
+      startHtmlProgressTicker();
       if (sessionTrack) {
         syncMediaSessionMetadata(sessionTrack, true);
         syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
@@ -992,6 +1063,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     }
 
     baselineTimeSec = curSec;
+    startHtmlProgressTicker();
     if (typeof window !== 'undefined') {
       htmlStallWatchdogTimer = window.setTimeout(() => {
         if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
@@ -1006,6 +1078,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
   audio.onpause = () => {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlStallWatchdog();
+    clearHtmlProgressTicker();
     if (audio.ended || failedForThisIdx) return;
     if (!html5ConfirmedPlaying && lastUserIntendedPlaying !== false) return;
     if (
@@ -1019,6 +1092,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
         1000
     );
     const posMs = Math.round((audio.currentTime || 0) * 1000);
+    stampLocalMonotonicClock(posMs, false, sessionPlaybackSpeed, false);
     if (sessionTrack) {
       syncMediaSessionMetadata(sessionTrack, false);
       syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
@@ -1036,12 +1110,17 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
     clearHtmlLoadTimeout();
     clearHtmlStallWatchdog();
+    clearHtmlProgressTicker();
     cancelHtmlVolumeRamp();
     audio.ontimeupdate = null;
+    audio.onwaiting = null;
+    audio.onstalled = null;
+    audio.oncanplay = null;
     const durMs = Math.round(
       (Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec) *
         1000
     );
+    stampLocalMonotonicClock(durMs, false, sessionPlaybackSpeed, false);
     emitPlaybackStateEvent({
       state: 'ENDED',
       isPlaying: false,
@@ -1500,7 +1579,6 @@ export function setNativeVolume(volume: number): void {
 }
 
 export function setNativePlaybackSpeed(speed: number): void {
-  if (!isNativeAndroidPlatform()) return;
   sessionPlaybackSpeed = speed > 0 ? speed : 1;
   stampLocalMonotonicClock(
     getAuthoritativePositionMs(),
@@ -1514,8 +1592,9 @@ export function setNativePlaybackSpeed(speed: number): void {
     } catch {
       // ignore
     }
-    return;
+    if (!isNativeAndroidPlatform()) return;
   }
+  if (!isNativeAndroidPlatform()) return;
   void MusicPlayback.setPlaybackSpeed({ speed: sessionPlaybackSpeed }).catch(() => {});
 }
 

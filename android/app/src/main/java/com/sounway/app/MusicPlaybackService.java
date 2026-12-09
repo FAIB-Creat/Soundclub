@@ -429,7 +429,7 @@ public class MusicPlaybackService extends Service {
                     emitStateToBridge("PLAYING", null);
                 }
             } catch (Exception ignored) {}
-            mainHandler.postDelayed(this, 150L);
+            mainHandler.postDelayed(this, 100L);
         }
     };
 
@@ -636,16 +636,22 @@ public class MusicPlaybackService extends Service {
         } else if (ACTION_RESTORE.equals(action)) {
             applyRestoreIntent(intent);
         } else if (ACTION_PLAY.equals(action)) {
+            if (!foregroundStarted) ensureForegroundStarted();
             handleUserPlayAction();
         } else if (ACTION_PAUSE.equals(action)) {
+            if (!foregroundStarted) ensureForegroundStarted();
             handleUserPauseAction();
         } else if (ACTION_TOGGLE_PLAY_PAUSE.equals(action)) {
+            if (!foregroundStarted) ensureForegroundStarted();
             togglePlayPause();
         } else if (ACTION_NEXT.equals(action)) {
+            if (!foregroundStarted) ensureForegroundStarted();
             handleUserNextAction();
         } else if (ACTION_PREV.equals(action)) {
+            if (!foregroundStarted) ensureForegroundStarted();
             handleUserPrevAction();
         } else if (ACTION_SEEK.equals(action)) {
+            if (!foregroundStarted) ensureForegroundStarted();
             handleUserSeekAction(Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L)));
         } else if (ACTION_SET_VOLUME.equals(action)) {
             float vol = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
@@ -1025,6 +1031,13 @@ public class MusicPlaybackService extends Service {
             if (nHeaders != null && !nHeaders.trim().isEmpty()) {
                 applyNextStreamHeadersJson(nHeaders);
             }
+        } else if (intent.hasExtra(EXTRA_NEXT_STREAM_URL) && (nStream == null || nStream.trim().isEmpty())) {
+            nextTitle = nTitle != null ? nTitle : "";
+            nextArtist = nArtist != null ? nArtist : "";
+            nextArtworkUrl = nArtwork != null ? nArtwork : "";
+            nextStreamUrl = "";
+            nextDurationMs = 0L;
+            nextStreamHeaders.clear();
         } else if (nTitle != null && !nTitle.isEmpty() && !isValidStreamUrl(nextStreamUrl)) {
             nextTitle = nTitle;
             nextArtist = nArtist != null ? nArtist : "";
@@ -1175,28 +1188,40 @@ public class MusicPlaybackService extends Service {
     }
 
     private void handleUserNextAction() {
-        if (hasActiveActionListeners()) {
+        boolean webViewActive = appInForeground && !isScreenOff && hasActiveActionListeners();
+        if (webViewActive) {
             dispatchMediaAction("next", 0L);
             return;
         }
         if (isValidStreamUrl(nextStreamUrl)) {
+            playbackWanted = true;
             advanceToNextTrackNatively();
+            return;
+        }
+        if (hasActiveActionListeners()) {
+            dispatchMediaAction("next", 0L);
         }
     }
 
     private void handleUserPrevAction() {
-        if (hasActiveActionListeners()) {
+        boolean webViewActive = appInForeground && !isScreenOff && hasActiveActionListeners();
+        if (webViewActive) {
             dispatchMediaAction("prev", 0L);
             return;
         }
-        if (takeoverActive && nativePlayer != null && nativePlayerPrepared) {
+        if (takeoverActive && nativePlayer != null && nativePlayerPrepared
+                && (!hasActiveActionListeners() || safeGetNativePosition() > 4000L)) {
             try {
                 nativePlayer.seekTo(0);
                 lastPositionMs = 0L;
                 lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
                 updateMediaSessionAndNotification();
                 emitStateToBridge(isPlaying ? "PLAYING" : "PAUSED", null);
+                return;
             } catch (Exception ignored) {}
+        }
+        if (hasActiveActionListeners()) {
+            dispatchMediaAction("prev", 0L);
         }
     }
 
@@ -1357,9 +1382,13 @@ public class MusicPlaybackService extends Service {
         currentSpeed = speed > 0.25f && speed <= 3.0f ? speed : 1.0f;
         if (nativePlayer != null && nativePlayerPrepared && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
+                boolean wasPlaying = nativePlayer.isPlaying();
                 PlaybackParams params = nativePlayer.getPlaybackParams();
                 params.setSpeed(currentSpeed);
                 nativePlayer.setPlaybackParams(params);
+                if (!wasPlaying && !playbackWanted && nativePlayer.isPlaying()) {
+                    nativePlayer.pause();
+                }
             } catch (Exception ignored) {}
         }
         updateMediaSession(false);
@@ -2165,7 +2194,7 @@ public class MusicPlaybackService extends Service {
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent contentIntent = PendingIntent.getActivity(
             this,
-            0,
+            104,
             openIntent,
             immutablePendingFlags()
         );
@@ -2173,7 +2202,7 @@ public class MusicPlaybackService extends Service {
         PendingIntent prevIntent = servicePendingIntent(ACTION_PREV, 101);
         PendingIntent toggleIntent = servicePendingIntent(isPlaying ? ACTION_PAUSE : ACTION_PLAY, 102);
         PendingIntent nextIntent = servicePendingIntent(ACTION_NEXT, 103);
-        PendingIntent stopIntent = servicePendingIntent(ACTION_STOP, 104);
+        PendingIntent stopIntent = servicePendingIntent(ACTION_STOP, 105);
 
         boolean hasNativeIsland = DeviceIslandDetector.hasNativeSystemIsland(this);
         boolean showLyricsNow = shouldShowLyricsInUi();

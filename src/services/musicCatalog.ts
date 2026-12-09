@@ -850,7 +850,8 @@ export async function searchLrclibTracksAndSnippets(
 
       const lyricBlob = `${item.plainLyrics || ''} ${item.syncedLyrics || ''}`;
       const isConfirmedLyricMatch =
-        countLyricQueryOverlap(lyricBlob, queryNorm, queryWords) || hits.length === 0;
+        countLyricQueryOverlap(lyricBlob, queryNorm, queryWords) ||
+        normalizeMatchText(title) === queryNorm;
 
       hits.push({
         title,
@@ -3710,7 +3711,7 @@ export async function searchAllCatalogs(term: string): Promise<Track[]> {
 
   const hitsNeedingItunesEnrichment = combinedLyricHits
     .filter((hit) => !existingIdKeys.has(hit.dedupeKey))
-    .slice(0, 4);
+    .slice(0, 6);
 
   if (hitsNeedingItunesEnrichment.length > 0) {
     const enrichedIdResults = await Promise.allSettled(

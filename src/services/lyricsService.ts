@@ -429,8 +429,42 @@ export function sanitizeLyrics(lrc: string): string {
     .join('\n');
 }
 
+export function extractLrcOffsetMs(rawText: string): number {
+  if (!rawText) return 0;
+  const match = rawText.match(/\[offset\s*:\s*([+-]?\d+(?:\.\d+)?)\]/i);
+  if (!match) return 0;
+  const ms = Number(match[1]);
+  return Number.isFinite(ms) ? Math.max(-30000, Math.min(30000, ms)) : 0;
+}
+
+function shiftLineWordsByOffset(
+  words: EnhancedWordTimestamp[] | undefined,
+  offsetSec: number
+): EnhancedWordTimestamp[] | undefined {
+  if (!words || words.length === 0 || Math.abs(offsetSec) < 0.001) return words;
+  return words.map((w) => {
+    const startTime = Number(Math.max(0, w.startTime + offsetSec).toFixed(3));
+    const endTime = Number(Math.max(startTime + 0.04, w.endTime + offsetSec).toFixed(3));
+    return {
+      ...w,
+      startTime,
+      endTime,
+      ...(Array.isArray(w.syllables)
+        ? {
+            syllables: w.syllables.map((s) => {
+              const ss = Number(Math.max(0, s.startTime + offsetSec).toFixed(3));
+              const se = Number(Math.max(ss + 0.02, s.endTime + offsetSec).toFixed(3));
+              return { ...s, startTime: ss, endTime: se };
+            }),
+          }
+        : {}),
+    };
+  });
+}
+
 export function parseLrcLyrics(lrc: string): SyncedLyricLine[] {
   if (!lrc) return [];
+  const offsetSec = extractLrcOffsetMs(lrc) / 1000;
   const lines = lrc.split(/\r?\n/);
   const parsed: SyncedLyricLine[] = [];
 
@@ -464,21 +498,23 @@ export function parseLrcLyrics(lrc: string): SyncedLyricLine[] {
 
     if (hasInlineWordTags) {
       // Line contains <mm:ss.xx> or inline [mm:ss.xx] per-word/syllable timestamps
-      const lineTime = leadingTimes[0];
-      const { cleanText, words } = parseEnhancedWordsSegment(rawBody, lineTime);
+      const rawLineTime = leadingTimes[0];
+      const { cleanText, words } = parseEnhancedWordsSegment(rawBody, rawLineTime);
       const sanitized = sanitizeLyricsLine(cleanText);
       if (!sanitized) continue;
+      const lineTime = Number(Math.max(0, rawLineTime + offsetSec).toFixed(3));
+      const shiftedWords = shiftLineWordsByOffset(words, offsetSec);
       parsed.push({
         time: lineTime,
         text: sanitized,
-        ...(words && words.length > 0 ? { words } : {}),
+        ...(shiftedWords && shiftedWords.length > 0 ? { words: shiftedWords } : {}),
       });
     } else {
       const cleanText = sanitizeLyricsLine(rawBody);
       if (!cleanText) continue;
-      for (const time of leadingTimes) {
+      for (const rawTime of leadingTimes) {
         parsed.push({
-          time,
+          time: Number(Math.max(0, rawTime + offsetSec).toFixed(3)),
           text: cleanText,
         });
       }
@@ -520,6 +556,7 @@ const YRC_WORD_RE = /\((\d+),(\d+),(\d+)\)([\s\S]*?)(?=\(\d+,\d+,\d+\)|$)/g;
  */
 export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
   if (!yrcText) return [];
+  const offsetSec = extractLrcOffsetMs(yrcText) / 1000;
   const rawLines = yrcText.split(/\r?\n/);
   const parsed: SyncedLyricLine[] = [];
 
@@ -627,10 +664,13 @@ export function parseYrcLyrics(yrcText: string): SyncedLyricLine[] {
       }
     }
 
+    const shiftedStart = Number(Math.max(0, lineStartSec + offsetSec).toFixed(3));
+    const shiftedWords = shiftLineWordsByOffset(words, offsetSec) || words;
+
     parsed.push({
-      time: lineStartSec,
+      time: shiftedStart,
       text: cleanLineText,
-      words,
+      words: shiftedWords,
     });
   }
 
@@ -661,6 +701,7 @@ const KRC_WORD_RE = /<(\d+),(\d+),(\d+)>([^<]*)/g;
  */
 export function parseKrcLyrics(krcText: string): SyncedLyricLine[] {
   if (!krcText) return [];
+  const offsetSec = extractLrcOffsetMs(krcText) / 1000;
   const rawLines = krcText.split(/\r?\n/);
   const parsed: SyncedLyricLine[] = [];
 
@@ -770,10 +811,13 @@ export function parseKrcLyrics(krcText: string): SyncedLyricLine[] {
       }
     }
 
+    const shiftedStart = Number(Math.max(0, lineStartSec + offsetSec).toFixed(3));
+    const shiftedWords = shiftLineWordsByOffset(words, offsetSec) || words;
+
     parsed.push({
-      time: Number(lineStartSec.toFixed(3)),
+      time: shiftedStart,
       text: cleanLineText,
-      words,
+      words: shiftedWords,
     });
   }
 
@@ -1005,12 +1049,12 @@ function scoreClientLyricCandidate(
   candArtist: string,
   candDurationSec: number,
   expectedDuration?: number
-): { ok: boolean; score: number; durDiff: number } {
+): { ok: boolean; score: number; durDiff: number; inPrimaryTier: boolean } {
   const qTitle = normalizeLyricPlain(queryTitle);
   const rTitle = normalizeLyricPlain(candTitle);
-  if (!qTitle || !rTitle) return { ok: false, score: -1, durDiff: 999 };
+  if (!qTitle || !rTitle) return { ok: false, score: -1, durDiff: 999, inPrimaryTier: false };
   if (hasUnrequestedLyricVariant(`${queryTitle} ${queryArtist}`, `${candTitle} ${candArtist}`)) {
-    return { ok: false, score: -1, durDiff: 999 };
+    return { ok: false, score: -1, durDiff: 999, inPrimaryTier: false };
   }
 
   const titleKeywords = normalizeLyricMatchTokens(queryTitle);
@@ -1020,13 +1064,13 @@ function scoreClientLyricCandidate(
     rTitle.includes(qTitle) ||
     (qTitle.includes(rTitle) && rTitle.length >= 3) ||
     (titleKeywords.length > 0 && titleKeywords.every((kw) => rTitle.includes(kw)));
-  if (!titleMatch) return { ok: false, score: -1, durDiff: 999 };
+  if (!titleMatch) return { ok: false, score: -1, durDiff: 999, inPrimaryTier: false };
 
   const qArtist = normalizeLyricPlain(queryArtist);
   const rArtist = normalizeLyricPlain(candArtist);
   let artistScore = 0;
   if (qArtist) {
-    if (!rArtist) return { ok: false, score: -1, durDiff: 999 };
+    if (!rArtist) return { ok: false, score: -1, durDiff: 999, inPrimaryTier: false };
     const artistKeywords = normalizeLyricMatchTokens(queryArtist);
     const exactArtist = rArtist === qArtist;
     const artistMatch =
@@ -1034,23 +1078,30 @@ function scoreClientLyricCandidate(
       rArtist.includes(qArtist) ||
       (qArtist.includes(rArtist) && rArtist.length >= 2) ||
       (artistKeywords.length > 0 && artistKeywords.every((kw) => rArtist.includes(kw)));
-    if (!artistMatch) return { ok: false, score: -1, durDiff: 999 };
+    if (!artistMatch) return { ok: false, score: -1, durDiff: 999, inPrimaryTier: false };
     artistScore = exactArtist ? 40 : 25;
   }
 
   const hasExpected =
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
   let durDiff = 0;
+  let inPrimaryTier = true;
   if (hasExpected && candDurationSec > 20) {
     durDiff = Math.abs(candDurationSec - (expectedDuration as number));
-    if (durDiff > 3) {
-      return { ok: false, score: -1, durDiff };
+    if (durDiff > 3.0) {
+      return { ok: false, score: -1, durDiff, inPrimaryTier: false };
     }
+    inPrimaryTier = durDiff <= 1.5;
   }
 
   const titleScore = exactTitle ? 50 : 28;
-  const durBonus = hasExpected && candDurationSec > 20 ? Math.max(0, 45 - durDiff * 10) : 10;
-  return { ok: true, score: titleScore + artistScore + durBonus, durDiff };
+  const durBonus =
+    hasExpected && candDurationSec > 20
+      ? inPrimaryTier
+        ? Math.max(80, 120 - durDiff * 20)
+        : Math.max(15, 50 - durDiff * 10)
+      : 10;
+  return { ok: true, score: titleScore + artistScore + durBonus, durDiff, inPrimaryTier };
 }
 
 async function fetchNetEaseYrcClient(
@@ -1105,7 +1156,12 @@ async function fetchNetEaseYrcClient(
       return { song: s, songArtist, durSec, ...evalRes };
     })
     .filter((item) => item.ok)
-    .sort((a, b) => b.score - a.score || a.durDiff - b.durDiff);
+    .sort(
+      (a, b) =>
+        Number(b.inPrimaryTier) - Number(a.inPrimaryTier) ||
+        b.score - a.score ||
+        a.durDiff - b.durDiff
+    );
 
   for (const cand of ranked.slice(0, 2)) {
     const lyricData = await httpGetJsonClient<{
@@ -1222,7 +1278,12 @@ async function fetchKuGouKaraokeClient(
       return { cand: c, durSec, ...evalRes };
     })
     .filter((item) => item.ok)
-    .sort((a, b) => b.score - a.score || a.durDiff - b.durDiff);
+    .sort(
+      (a, b) =>
+        Number(b.inPrimaryTier) - Number(a.inPrimaryTier) ||
+        b.score - a.score ||
+        a.durDiff - b.durDiff
+    );
 
   for (const item of ranked.slice(0, 2)) {
     const id = encodeURIComponent(String(item.cand.id));
@@ -1522,26 +1583,33 @@ export function pickBestSearchMatch(
         score += 30;
       }
 
-      // 3. Strict Studio Duration Precision Match (<= 4s verified above, <= 1.5s strongly prioritized)
       let durationDiff = Number.POSITIVE_INFINITY;
+      let inPrimaryTier = !hasExpectedDuration || typeof r.duration !== 'number' || r.duration <= 0;
       if (hasExpectedDuration && typeof r.duration === 'number' && r.duration > 0) {
         durationDiff = Math.abs(r.duration - (expectedDuration as number));
-        if (durationDiff <= 1.5) {
-          score += r.syncedLyrics ? 160 - durationDiff * 10 : 80 - durationDiff * 6;
+        inPrimaryTier = durationDiff <= 1.5;
+        if (inPrimaryTier) {
+          score += r.syncedLyrics ? 190 - durationDiff * 14 : 95 - durationDiff * 8;
         } else {
-          score += r.syncedLyrics ? 105 - durationDiff * 6 : 55 - durationDiff * 4;
+          score += r.syncedLyrics ? 95 - durationDiff * 8 : 50 - durationDiff * 5;
         }
       }
 
-      return { record: r, score, durationDiff, syncedLineCount };
-    })
-    .sort((a, b) => {
-      if (Math.abs(b.score - a.score) > 0.5) return b.score - a.score;
-      if (b.syncedLineCount !== a.syncedLineCount) return b.syncedLineCount - a.syncedLineCount;
-      return a.durationDiff - b.durationDiff;
+      return { record: r, score, durationDiff, syncedLineCount, inPrimaryTier };
     });
 
-  return scored[0]?.record || null;
+  const primarySynced = scored.filter((item) => item.inPrimaryTier && item.syncedLineCount > 0);
+  const primaryAny = scored.filter((item) => item.inPrimaryTier);
+  const activePool =
+    primarySynced.length > 0 ? primarySynced : primaryAny.length > 0 ? primaryAny : scored;
+
+  activePool.sort((a, b) => {
+    if (Math.abs(b.score - a.score) > 0.5) return b.score - a.score;
+    if (b.syncedLineCount !== a.syncedLineCount) return b.syncedLineCount - a.syncedLineCount;
+    return a.durationDiff - b.durationDiff;
+  });
+
+  return activePool[0]?.record || null;
 }
 
 const inFlightLyricsRequests = new Map<string, Promise<LyricsResult>>();
@@ -1789,7 +1857,14 @@ function rankLyricsResult(res: LyricsResult | null | undefined, expectedDuration
     typeof res.matchedDuration === 'number' &&
     res.matchedDuration > 20
   ) {
-    score -= Math.min(80, Math.abs(res.matchedDuration - expectedDuration) * 8);
+    const diff = Math.abs(res.matchedDuration - expectedDuration);
+    if (diff <= 1.5) {
+      score += 220 - diff * 12;
+    } else if (diff <= 3.0) {
+      score += 60 - diff * 10;
+    } else {
+      score -= 220;
+    }
   }
   return score;
 }
@@ -2547,4 +2622,68 @@ export function persistLyricSyncOffsetSec(
   return safe;
 }
 
+export function detectChorusTimestampSec(
+  lines: SyncedLyricLine[],
+  durationSec?: number
+): number {
+  const validDur =
+    typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 30
+      ? durationSec
+      : lines.length > 0
+      ? Math.max(120, lines[lines.length - 1].time + 20)
+      : 210;
+  const fallbackChorus = Math.max(
+    12,
+    Math.min(Math.round(validDur * 0.32), Math.max(12, Math.round(validDur - 20)))
+  );
+  if (!Array.isArray(lines) || lines.length < 4) {
+    return fallbackChorus;
+  }
+
+  const normalizeHookLine = (text: string): string =>
+    text
+      .toLowerCase()
+      .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+      .replace(/[^a-z0-9\u00c0-\u024f\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const occurrences = new Map<string, number[]>();
+  for (const line of lines) {
+    const norm = normalizeHookLine(line.text);
+    if (norm.length < 8) continue;
+    const list = occurrences.get(norm);
+    if (list) {
+      list.push(line.time);
+    } else {
+      occurrences.set(norm, [line.time]);
+    }
+  }
+
+  const minWindow = Math.max(15, validDur * 0.16);
+  const maxWindow = validDur * 0.68;
+
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].time;
+    if (t < minWindow || t > maxWindow) continue;
+    const norm = normalizeHookLine(lines[i].text);
+    const times = occurrences.get(norm);
+    if (!times || times.length < 2) continue;
+    const hasLaterRepeat = times.some((otherTime) => otherTime - t >= 18);
+    if (!hasLaterRepeat) continue;
+
+    // Step backward up to 2 lines if the chorus block started cleanly just above
+    let blockStartIdx = i;
+    if (i > 0 && t - lines[i - 1].time <= 6.5) {
+      const prevNorm = normalizeHookLine(lines[i - 1].text);
+      const prevTimes = occurrences.get(prevNorm);
+      if (prevTimes && prevTimes.some((ot) => ot - lines[i - 1].time >= 18) && lines[i - 1].time >= minWindow) {
+        blockStartIdx = i - 1;
+      }
+    }
+    return Math.max(10, Number(lines[blockStartIdx].time.toFixed(1)));
+  }
+
+  return fallbackChorus;
+}
 

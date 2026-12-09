@@ -37,6 +37,7 @@ import {
 } from '../services/lyricsService';
 import {
   getAuthoritativePositionMs,
+  getLocalMonotonicClockState,
   isNativeAndroidPlatform,
 } from '../services/nativePlaybackBridge';
 import type {
@@ -117,7 +118,7 @@ const EFFECT_CARDS: Array<{
   caption: string;
 }> = [
   { id: 'original', label: 'Original', caption: 'Studio Master • Multi-band Clarity EQ & Limiter' },
-  { id: 'sped_up', label: 'Sped Up', caption: '1.18x Viral Pitch • Punchy Drum Boost' },
+  { id: 'sped_up', label: 'Sped Up', caption: '1.22x Viral Pitch • Punchy Drum Boost' },
   { id: 'slowed_reverb', label: 'Slowed + Reverb', caption: '0.85x Slowed • Cathedral Reverb 2.2s' },
   { id: 'bass_boost', label: 'Bass Boost', caption: 'Sub-Bass 65Hz +7dB • Mode Jedag-Jedug' },
 ];
@@ -800,12 +801,18 @@ export const FullPlayer = memo(function FullPlayer({
       if (document.visibilityState === 'hidden') return;
       const audioEl = soundclubEngine.getActiveAudioElement();
       const clock = soundclubEngine.getLiveLyricsClock();
+      const nativeClock = getLocalMonotonicClockState();
       const hardwareLatency = isNativeAndroid ? 0 : soundclubEngine.getHardwareOutputLatency();
       const now = performance.now();
 
-      const frozen = !isPlaying || (!isNativeAndroid && (!clock.isPlaying || clock.isBuffering));
+      const htmlPausedOrBuffering = Boolean(audioEl && (audioEl.paused || audioEl.readyState < 3));
+      const frozen =
+        !isPlaying ||
+        (isNativeAndroid
+          ? !nativeClock.isPlaying || nativeClock.isBuffering
+          : !clock.isPlaying || clock.isBuffering || htmlPausedOrBuffering);
 
-      const authMs = getAuthoritativePositionMs();
+      const authMs = isNativeAndroid ? nativeClock.positionMs : getAuthoritativePositionMs();
       const directRawTime = isNativeAndroid
         ? Math.max(0, authMs / 1000)
         : audioEl && Number.isFinite(audioEl.currentTime)
@@ -825,10 +832,13 @@ export const FullPlayer = memo(function FullPlayer({
       }
       lastDirectRawTime = directRawTime;
 
-      const rate = clock.playbackRate || 1;
-      const deltaSec = !frozen
-        ? Math.min(0.06, Math.max(0, (now - anchorPerfAt) / 1000)) * rate
-        : 0;
+      const rate = isNativeAndroid
+        ? nativeClock.speed || clock.playbackRate || 1
+        : clock.playbackRate || 1;
+      const deltaSec =
+        !frozen && !isNativeAndroid
+          ? Math.min(0.09, Math.max(0, (now - anchorPerfAt) / 1000)) * rate
+          : 0;
       const rawInterpolated = Math.max(0, anchorRawTime + deltaSec);
       const liveTime =
         frozen || jumpDelta > 0.18
