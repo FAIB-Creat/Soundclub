@@ -36,27 +36,31 @@ public class MusicPlaybackPlugin extends Plugin {
 
     private final MusicPlaybackService.StateListener serviceStateListener =
         (stateName, isPlaying, positionMs, durationMs, streamUrl, errorMsg) -> {
-            JSObject payload = new JSObject();
-            payload.put("state", stateName);
-            payload.put("isPlaying", isPlaying);
-            payload.put("positionMs", positionMs);
-            payload.put("durationMs", durationMs);
-            payload.put("streamUrl", streamUrl != null ? streamUrl : "");
-            if (errorMsg != null && !errorMsg.isEmpty()) {
-                payload.put("error", errorMsg);
-            }
-            notifyListeners("playbackStateChanged", payload);
-            notifyListeners("playbackState", payload);
+            try {
+                JSObject payload = new JSObject();
+                payload.put("state", stateName);
+                payload.put("isPlaying", isPlaying);
+                payload.put("positionMs", positionMs);
+                payload.put("durationMs", durationMs);
+                payload.put("streamUrl", streamUrl != null ? streamUrl : "");
+                if (errorMsg != null && !errorMsg.isEmpty()) {
+                    payload.put("error", errorMsg);
+                }
+                notifyListeners("playbackStateChanged", payload);
+                notifyListeners("playbackState", payload);
+            } catch (Exception ignored) {}
         };
 
     private final MusicPlaybackService.ActionListener remoteActionListener = (action, seekPositionMs) -> {
-        JSObject payload = new JSObject();
-        payload.put("action", action);
-        if ("seekTo".equals(action)) {
-            payload.put("positionMs", seekPositionMs);
-            payload.put("positionSec", seekPositionMs / 1000.0d);
-        }
-        notifyListeners("remoteControlAction", payload);
+        try {
+            JSObject payload = new JSObject();
+            payload.put("action", action);
+            if ("seekTo".equals(action)) {
+                payload.put("positionMs", seekPositionMs);
+                payload.put("positionSec", seekPositionMs / 1000.0d);
+            }
+            notifyListeners("remoteControlAction", payload);
+        } catch (Exception ignored) {}
     };
 
     @Override
@@ -75,423 +79,505 @@ public class MusicPlaybackPlugin extends Plugin {
 
     @PluginMethod
     public void syncPlaybackState(PluginCall call) {
-        Context context = getContext();
-        if (context == null) {
-            call.resolve();
-            return;
-        }
-        boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
-        if (isPlaying) {
-            maybeRequestPostNotificationPermission(context);
-        }
-
-        ArrayList<String> backupUrls = new ArrayList<>();
-        JSArray backupsArr = call.getArray("backupUrls");
-        if (backupsArr != null) {
-            for (int i = 0; i < backupsArr.length(); i++) {
-                try {
-                    String candidate = backupsArr.getString(i);
-                    if (candidate != null && (candidate.startsWith("https://") || candidate.startsWith("http://"))) {
-                        backupUrls.add(candidate);
-                    }
-                } catch (Exception ignored) {}
+        try {
+            Context context = getContext();
+            if (context == null) {
+                call.resolve();
+                return;
             }
-        }
+            boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
+            if (isPlaying) {
+                maybeRequestPostNotificationPermission(context);
+            }
 
-        Intent intent = new Intent(context, MusicPlaybackService.class);
-        intent.setAction(MusicPlaybackService.ACTION_SYNC);
-        intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_STREAM_URL, call.getString("streamUrl", ""));
-        intent.putStringArrayListExtra(MusicPlaybackService.EXTRA_BACKUP_URLS, backupUrls);
-        intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, isPlaying);
-        intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
-        intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
-        Float speedObj = call.getFloat("playbackSpeed", 1.0f);
-        intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
-        intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, call.getString("lyricLine", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, call.getString("nextLyricLine", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_WORD, call.getString("lyricWord", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, call.getString("engineMode", "native"));
-        intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
-        JSObject headersObj = call.getObject("headers");
-        if (headersObj != null) {
-            intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
-        }
+            ArrayList<String> backupUrls = new ArrayList<>();
+            JSArray backupsArr = call.getArray("backupUrls");
+            if (backupsArr != null) {
+                for (int i = 0; i < backupsArr.length(); i++) {
+                    try {
+                        String candidate = backupsArr.getString(i);
+                        if (candidate != null && (candidate.startsWith("https://") || candidate.startsWith("http://"))) {
+                            backupUrls.add(candidate);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
 
-        startServiceSafely(context, intent);
-        call.resolve();
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_SYNC);
+            intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_STREAM_URL, call.getString("streamUrl", ""));
+            intent.putStringArrayListExtra(MusicPlaybackService.EXTRA_BACKUP_URLS, backupUrls);
+            intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, isPlaying);
+            intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
+            intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
+            Float speedObj = call.getFloat("playbackSpeed", 1.0f);
+            intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
+            intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, call.getString("lyricLine", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, call.getString("nextLyricLine", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_WORD, call.getString("lyricWord", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, call.getString("engineMode", "native"));
+            intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
+            JSObject headersObj = call.getObject("headers");
+            if (headersObj != null) {
+                intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
+            }
+
+            startServiceSafely(context, intent);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
+        }
     }
 
     @PluginMethod
     public void updateMetadata(PluginCall call) {
-        Context context = getContext();
-        if (context == null) {
+        try {
+            Context context = getContext();
+            if (context == null) {
+                call.resolve();
+                return;
+            }
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_UPDATE_METADATA);
+            intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, Boolean.TRUE.equals(call.getBoolean("isPlaying", false)));
+            intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
+            intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
+            startServiceSafely(context, intent);
             call.resolve();
-            return;
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        Intent intent = new Intent(context, MusicPlaybackService.class);
-        intent.setAction(MusicPlaybackService.ACTION_UPDATE_METADATA);
-        intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, Boolean.TRUE.equals(call.getBoolean("isPlaying", false)));
-        intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
-        intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
-        startServiceSafely(context, intent);
-        call.resolve();
     }
 
     @PluginMethod
     public void play(PluginCall call) {
-        Context context = getContext();
-        if (context == null) {
-            call.reject("Context Android tidak tersedia.");
-            return;
-        }
-        String url = call.getString("url", "");
-        if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
-            call.reject("URL audio tidak valid.");
-            return;
-        }
-        maybeRequestPostNotificationPermission(context);
-
-        ArrayList<String> backupUrls = new ArrayList<>();
-        JSArray backupsArr = call.getArray("backupUrls");
-        if (backupsArr != null) {
-            for (int i = 0; i < backupsArr.length(); i++) {
-                try {
-                    String candidate = backupsArr.getString(i);
-                    if (candidate != null && (candidate.startsWith("https://") || candidate.startsWith("http://"))) {
-                        backupUrls.add(candidate);
-                    }
-                } catch (Exception ignored) {}
+        try {
+            Context context = getContext();
+            if (context == null) {
+                call.reject("Context Android tidak tersedia.");
+                return;
             }
-        }
+            String url = call.getString("url", "");
+            if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+                call.reject("URL audio tidak valid.");
+                return;
+            }
+            maybeRequestPostNotificationPermission(context);
 
-        Intent intent = new Intent(context, MusicPlaybackService.class);
-        intent.setAction(MusicPlaybackService.ACTION_PLAY_NATIVE);
-        intent.putExtra(MusicPlaybackService.EXTRA_STREAM_URL, url);
-        intent.putStringArrayListExtra(MusicPlaybackService.EXTRA_BACKUP_URLS, backupUrls);
-        intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
-        intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
-        intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
-        Float speedObj = call.getFloat("playbackSpeed", 1.0f);
-        intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
-        Float volObj = call.getFloat("volume", 1.0f);
-        intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, volObj != null ? volObj : 1.0f);
-        intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
-        intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, "native");
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
-        intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
-        intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
-        JSObject headersObj = call.getObject("headers");
-        if (headersObj != null) {
-            intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
-        }
-        String userAgent = call.getString("userAgent", "");
-        if (userAgent != null && !userAgent.trim().isEmpty()) {
-            intent.putExtra(MusicPlaybackService.EXTRA_USER_AGENT, userAgent.trim());
-        }
+            ArrayList<String> backupUrls = new ArrayList<>();
+            JSArray backupsArr = call.getArray("backupUrls");
+            if (backupsArr != null) {
+                for (int i = 0; i < backupsArr.length(); i++) {
+                    try {
+                        String candidate = backupsArr.getString(i);
+                        if (candidate != null && (candidate.startsWith("https://") || candidate.startsWith("http://"))) {
+                            backupUrls.add(candidate);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
 
-        startServiceSafely(context, intent);
-        call.resolve();
+            Intent intent = new Intent(context, MusicPlaybackService.class);
+            intent.setAction(MusicPlaybackService.ACTION_PLAY_NATIVE);
+            intent.putExtra(MusicPlaybackService.EXTRA_STREAM_URL, url);
+            intent.putStringArrayListExtra(MusicPlaybackService.EXTRA_BACKUP_URLS, backupUrls);
+            intent.putExtra(MusicPlaybackService.EXTRA_TITLE, call.getString("title", "Soundway"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, call.getString("artist", "Pemutar Musik"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ALBUM, call.getString("album", "Soundway"));
+            intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK_URL, call.getString("artworkUrl", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_DURATION_MS, getLongArg(call, "durationMs", 0L));
+            intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
+            Float speedObj = call.getFloat("playbackSpeed", 1.0f);
+            intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speedObj != null ? speedObj : 1.0f);
+            Float volObj = call.getFloat("volume", 1.0f);
+            intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, volObj != null ? volObj : 1.0f);
+            intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
+            intent.putExtra(MusicPlaybackService.EXTRA_ENGINE_MODE, "native");
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_TITLE, call.getString("nextTitle", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTIST, call.getString("nextArtist", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_ARTWORK_URL, call.getString("nextArtworkUrl", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_STREAM_URL, call.getString("nextStreamUrl", ""));
+            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_DURATION_MS, getLongArg(call, "nextDurationMs", 0L));
+            intent.putExtra(MusicPlaybackService.EXTRA_DEVICE_LABEL, call.getString("deviceLabel", "Speaker Perangkat"));
+            JSObject headersObj = call.getObject("headers");
+            if (headersObj != null) {
+                intent.putExtra(MusicPlaybackService.EXTRA_HEADERS, headersObj.toString());
+            }
+            String userAgent = call.getString("userAgent", "");
+            if (userAgent != null && !userAgent.trim().isEmpty()) {
+                intent.putExtra(MusicPlaybackService.EXTRA_USER_AGENT, userAgent.trim());
+            }
+
+            startServiceSafely(context, intent);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
+        }
     }
 
     @PluginMethod
     public void pause(PluginCall call) {
-        Context context = getContext();
-        if (context != null) {
-            Intent intent = new Intent(context, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_PAUSE);
-            startServiceSafely(context, intent);
+        try {
+            Context context = getContext();
+            if (context != null) {
+                Intent intent = new Intent(context, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_PAUSE);
+                startServiceSafely(context, intent);
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void resume(PluginCall call) {
-        Context context = getContext();
-        if (context != null) {
-            maybeRequestPostNotificationPermission(context);
-            Intent intent = new Intent(context, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_PLAY);
-            startServiceSafely(context, intent);
+        try {
+            Context context = getContext();
+            if (context != null) {
+                maybeRequestPostNotificationPermission(context);
+                Intent intent = new Intent(context, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_PLAY);
+                startServiceSafely(context, intent);
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void seekTo(PluginCall call) {
-        Context context = getContext();
-        if (context != null) {
-            Intent intent = new Intent(context, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_SEEK);
-            intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
-            startServiceSafely(context, intent);
+        try {
+            Context context = getContext();
+            if (context != null) {
+                Intent intent = new Intent(context, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_SEEK);
+                intent.putExtra(MusicPlaybackService.EXTRA_POSITION_MS, getLongArg(call, "positionMs", 0L));
+                startServiceSafely(context, intent);
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void stop(PluginCall call) {
-        Context context = getContext();
-        if (context != null) {
-            try {
-                context.stopService(new Intent(context, MusicPlaybackService.class));
-            } catch (Exception ignored) {}
+        try {
+            Context context = getContext();
+            if (context != null) {
+                try {
+                    context.stopService(new Intent(context, MusicPlaybackService.class));
+                } catch (Exception ignored) {}
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void setVolume(PluginCall call) {
-        Context context = getContext();
-        if (context != null) {
-            Float vol = call.getFloat("volume", 1.0f);
-            Intent intent = new Intent(context, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_SET_VOLUME);
-            intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, vol != null ? vol : 1.0f);
-            startServiceSafely(context, intent);
+        try {
+            Context context = getContext();
+            if (context != null) {
+                Float vol = call.getFloat("volume", 1.0f);
+                Intent intent = new Intent(context, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_SET_VOLUME);
+                intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, vol != null ? vol : 1.0f);
+                startServiceSafely(context, intent);
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void setPlaybackSpeed(PluginCall call) {
-        Context context = getContext();
-        if (context != null) {
-            Float speed = call.getFloat("speed", 1.0f);
-            Intent intent = new Intent(context, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_SET_SPEED);
-            intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speed != null ? speed : 1.0f);
-            startServiceSafely(context, intent);
+        try {
+            Context context = getContext();
+            if (context != null) {
+                Float speed = call.getFloat("speed", 1.0f);
+                Intent intent = new Intent(context, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_SET_SPEED);
+                intent.putExtra(MusicPlaybackService.EXTRA_SPEED, speed != null ? speed : 1.0f);
+                startServiceSafely(context, intent);
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void setLyricLine(PluginCall call) {
-        Context context = getContext();
-        if (context != null) {
-            String lyric = call.getString("lyric", "");
-            String nextLyric = call.getString("nextLyric", "");
-            String lyricWord = call.getString("lyricWord", "");
-            Intent intent = new Intent(context, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_SET_LYRIC);
-            intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, lyric != null ? lyric : "");
-            intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, nextLyric != null ? nextLyric : "");
-            intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_WORD, lyricWord != null ? lyricWord : "");
-            try {
-                context.startService(intent);
-            } catch (Exception ignored) {}
+        try {
+            Context context = getContext();
+            if (context != null) {
+                String lyric = call.getString("lyric", "");
+                String nextLyric = call.getString("nextLyric", "");
+                String lyricWord = call.getString("lyricWord", "");
+                Intent intent = new Intent(context, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_SET_LYRIC);
+                intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_LINE, lyric != null ? lyric : "");
+                intent.putExtra(MusicPlaybackService.EXTRA_NEXT_LYRIC_LINE, nextLyric != null ? nextLyric : "");
+                intent.putExtra(MusicPlaybackService.EXTRA_LYRIC_WORD, lyricWord != null ? lyricWord : "");
+                try {
+                    context.startService(intent);
+                } catch (Exception ignored) {}
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void setIslandOffsetY(PluginCall call) {
-        Context ctx = getContext();
-        if (ctx != null) {
-            Double rawObj = call.getDouble("offsetDp", 0.0);
-            int rawDp = rawObj != null ? (int) Math.round(rawObj) : 0;
-            int clampedDp = Math.max(-12, Math.min(20, rawDp));
-            SharedPreferences prefs = ctx.getSharedPreferences(
-                SoundwayBootReceiver.PREFS_NAME,
-                Context.MODE_PRIVATE
-            );
-            prefs.edit()
-                .putInt(SoundwayBootReceiver.KEY_ISLAND_FINE_OFFSET_DP, clampedDp)
-                .apply();
-            Intent intent = new Intent(ctx, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_OFFSET);
-            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_OFFSET_DP, clampedDp);
-            try {
-                ctx.startService(intent);
-            } catch (Exception ignored) {}
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                Double rawObj = call.getDouble("offsetDp", 0.0);
+                int rawDp = rawObj != null ? (int) Math.round(rawObj) : 0;
+                int clampedDp = Math.max(-12, Math.min(20, rawDp));
+                SharedPreferences prefs = ctx.getSharedPreferences(
+                    SoundwayBootReceiver.PREFS_NAME,
+                    Context.MODE_PRIVATE
+                );
+                prefs.edit()
+                    .putInt(SoundwayBootReceiver.KEY_ISLAND_FINE_OFFSET_DP, clampedDp)
+                    .apply();
+                Intent intent = new Intent(ctx, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_OFFSET);
+                intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_OFFSET_DP, clampedDp);
+                try {
+                    ctx.startService(intent);
+                } catch (Exception ignored) {}
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void setIslandBounds(PluginCall call) {
-        Context ctx = getContext();
-        if (ctx == null) {
-            call.resolve();
-            return;
-        }
-        Double wObj = call.getDouble("width", 176.0);
-        Double hObj = call.getDouble("height", 34.0);
-        Double topPxObj = call.getDouble("topPx", 0.0);
-        Double widthPxObj = call.getDouble("widthPx", 0.0);
-        Double heightPxObj = call.getDouble("heightPx", 0.0);
-        int widthDp = Math.max(150, Math.min(210, wObj != null ? (int) Math.round(wObj) : 176));
-        int heightDp = Math.max(28, Math.min(44, hObj != null ? (int) Math.round(hObj) : 34));
-        int localTopPx = topPxObj != null ? Math.max(0, (int) Math.round(topPxObj)) : 0;
-        int widthPx = widthPxObj != null ? Math.max(0, (int) Math.round(widthPxObj)) : 0;
-        int heightPx = heightPxObj != null ? Math.max(0, (int) Math.round(heightPxObj)) : 0;
+        try {
+            Context ctx = getContext();
+            if (ctx == null) {
+                call.resolve();
+                return;
+            }
+            Double wObj = call.getDouble("width", 176.0);
+            Double hObj = call.getDouble("height", 34.0);
+            Double topPxObj = call.getDouble("topPx", 0.0);
+            Double widthPxObj = call.getDouble("widthPx", 0.0);
+            Double heightPxObj = call.getDouble("heightPx", 0.0);
+            int widthDp = Math.max(150, Math.min(210, wObj != null ? (int) Math.round(wObj) : 176));
+            int heightDp = Math.max(28, Math.min(44, hObj != null ? (int) Math.round(hObj) : 34));
+            int localTopPx = topPxObj != null ? Math.max(0, (int) Math.round(topPxObj)) : 0;
+            int widthPx = widthPxObj != null ? Math.max(0, (int) Math.round(widthPxObj)) : 0;
+            int heightPx = heightPxObj != null ? Math.max(0, (int) Math.round(heightPxObj)) : 0;
 
-        Runnable dispatchBounds = () -> {
-            int webViewScreenTop = 0;
-            try {
-                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-                if (webView != null) {
-                    int[] loc = new int[2];
-                    webView.getLocationOnScreen(loc);
-                    webViewScreenTop = Math.max(0, loc[1]);
+            Runnable dispatchBounds = () -> {
+                try {
+                    int webViewScreenTop = 0;
+                    try {
+                        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                        if (webView != null) {
+                            int[] loc = new int[2];
+                            webView.getLocationOnScreen(loc);
+                            webViewScreenTop = Math.max(0, loc[1]);
+                        }
+                    } catch (Exception ignored) {}
+
+                    int screenTopPx = localTopPx > 0 ? webViewScreenTop + localTopPx : 0;
+                    SharedPreferences prefs = ctx.getSharedPreferences(
+                        SoundwayBootReceiver.PREFS_NAME,
+                        Context.MODE_PRIVATE
+                    );
+                    prefs.edit()
+                        .putInt("island_width_dp", widthDp)
+                        .putInt("island_height_dp", heightDp)
+                        .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_TOP_PX, screenTopPx)
+                        .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_WIDTH_PX, widthPx)
+                        .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_HEIGHT_PX, heightPx)
+                        .apply();
+                    Intent intent = new Intent(ctx, MusicPlaybackService.class);
+                    intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_BOUNDS);
+                    intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_WIDTH_DP, widthDp);
+                    intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_DP, heightDp);
+                    intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_TOP_PX, screenTopPx);
+                    intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_WIDTH_PX, widthPx);
+                    intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_PX, heightPx);
+                    try {
+                        ctx.startService(intent);
+                    } catch (Exception ignored) {}
+                    call.resolve();
+                } catch (Exception e) {
+                    call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
                 }
-            } catch (Exception ignored) {}
+            };
 
-            int screenTopPx = localTopPx > 0 ? webViewScreenTop + localTopPx : 0;
-            SharedPreferences prefs = ctx.getSharedPreferences(
-                SoundwayBootReceiver.PREFS_NAME,
-                Context.MODE_PRIVATE
-            );
-            prefs.edit()
-                .putInt("island_width_dp", widthDp)
-                .putInt("island_height_dp", heightDp)
-                .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_TOP_PX, screenTopPx)
-                .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_WIDTH_PX, widthPx)
-                .putInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_HEIGHT_PX, heightPx)
-                .apply();
-            Intent intent = new Intent(ctx, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_SET_ISLAND_BOUNDS);
-            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_WIDTH_DP, widthDp);
-            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_DP, heightDp);
-            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_TOP_PX, screenTopPx);
-            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_WIDTH_PX, widthPx);
-            intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_PX, heightPx);
-            try {
-                ctx.startService(intent);
-            } catch (Exception ignored) {}
-            call.resolve();
-        };
-
-        if (getActivity() != null) {
-            getActivity().runOnUiThread(dispatchBounds);
-        } else {
-            dispatchBounds.run();
+            if (getActivity() != null) {
+                getActivity().runOnUiThread(dispatchBounds);
+            } else {
+                dispatchBounds.run();
+            }
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
 
     @PluginMethod
     public void getState(PluginCall call) {
-        MusicPlaybackService.Snapshot snap = MusicPlaybackService.getSnapshot();
-        JSObject res = new JSObject();
-        res.put("state", snap.stateName);
-        res.put("takeoverActive", snap.takeoverActive);
-        res.put("isPlaying", snap.isPlaying);
-        res.put("positionMs", snap.positionMs);
-        res.put("durationMs", snap.durationMs);
-        res.put("title", snap.title);
-        res.put("artist", snap.artist);
-        res.put("lyricLine", snap.lyricLine);
-        call.resolve(res);
+        try {
+            MusicPlaybackService.Snapshot snap = MusicPlaybackService.getSnapshot();
+            JSObject res = new JSObject();
+            res.put("state", snap.stateName);
+            res.put("takeoverActive", snap.takeoverActive);
+            res.put("isPlaying", snap.isPlaying);
+            res.put("positionMs", snap.positionMs);
+            res.put("durationMs", snap.durationMs);
+            res.put("title", snap.title);
+            res.put("artist", snap.artist);
+            res.put("lyricLine", snap.lyricLine);
+            call.resolve(res);
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
+        }
     }
 
     @PluginMethod
     public void getIslandCapability(PluginCall call) {
-        Context ctx = getActivity() != null ? getActivity() : getContext();
-        JSObject ret = new JSObject();
-        ret.put("hasNativeIsland", DeviceIslandDetector.hasNativeSystemIsland(ctx));
-        ret.put("hasDisplayCutout", DeviceIslandDetector.hasDisplayCutout(ctx));
-        ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(ctx));
-        call.resolve(ret);
+        try {
+            Context ctx = getActivity() != null ? getActivity() : getContext();
+            JSObject ret = new JSObject();
+            ret.put("hasNativeIsland", DeviceIslandDetector.hasNativeSystemIsland(ctx));
+            ret.put("hasDisplayCutout", DeviceIslandDetector.hasDisplayCutout(ctx));
+            ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(ctx));
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
+        }
     }
 
     @PluginMethod
     public void checkOverlayPermission(PluginCall call) {
-        Context ctx = getActivity() != null ? getActivity() : getContext();
-        boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
-            || (ctx != null && Settings.canDrawOverlays(ctx));
-        JSObject ret = new JSObject();
-        ret.put("granted", granted);
-        call.resolve(ret);
+        try {
+            Context ctx = getActivity() != null ? getActivity() : getContext();
+            boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || (ctx != null && Settings.canDrawOverlays(ctx));
+            JSObject ret = new JSObject();
+            ret.put("granted", granted);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
+        }
     }
 
     @PluginMethod
     public void canDrawOverlays(PluginCall call) {
-        checkOverlayPermission(call);
+        try {
+            checkOverlayPermission(call);
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
+        }
     }
 
     @PluginMethod
     public void requestOverlayPermission(PluginCall call) {
-        Context ctx = getActivity() != null ? getActivity() : getContext();
-        if (ctx == null) {
+        try {
+            Context ctx = getActivity() != null ? getActivity() : getContext();
+            if (ctx == null) {
+                JSObject ret = new JSObject();
+                ret.put("granted", false);
+                call.resolve(ret);
+                return;
+            }
+            boolean alreadyGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || Settings.canDrawOverlays(ctx);
+            if (!alreadyGranted) {
+                try {
+                    Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + ctx.getPackageName())
+                    );
+                    if (getActivity() != null) {
+                        getActivity().startActivity(intent);
+                    } else {
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(intent);
+                    }
+                } catch (Exception ignored) {}
+            }
             JSObject ret = new JSObject();
-            ret.put("granted", false);
+            ret.put("granted", alreadyGranted);
             call.resolve(ret);
-            return;
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        boolean alreadyGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
-            || Settings.canDrawOverlays(ctx);
-        if (!alreadyGranted) {
-            try {
-                Intent intent = new Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:" + ctx.getPackageName())
-                );
-                if (getActivity() != null) {
-                    getActivity().startActivity(intent);
-                } else {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(intent);
-                }
-            } catch (Exception ignored) {}
-        }
-        JSObject ret = new JSObject();
-        ret.put("granted", alreadyGranted);
-        call.resolve(ret);
     }
 
     @PluginMethod
     public void setCapsuleMode(PluginCall call) {
-        Context ctx = getContext();
-        if (ctx != null) {
-            String mode = call.getString("mode", "auto");
-            if (mode == null) mode = "auto";
-            SharedPreferences prefs = ctx.getSharedPreferences(
-                SoundwayBootReceiver.PREFS_NAME,
-                Context.MODE_PRIVATE
-            );
-            prefs.edit()
-                .putString(SoundwayBootReceiver.KEY_CAPSULE_MODE, mode)
-                .putBoolean(SoundwayBootReceiver.KEY_ISLAND_ENABLED, !"notification_only".equals(mode))
-                .apply();
-            Intent intent = new Intent(ctx, MusicPlaybackService.class);
-            intent.setAction(MusicPlaybackService.ACTION_REFRESH_OVERLAY);
-            try {
-                ctx.startService(intent);
-            } catch (Exception ignored) {}
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                String mode = call.getString("mode", "auto");
+                if (mode == null) mode = "auto";
+                SharedPreferences prefs = ctx.getSharedPreferences(
+                    SoundwayBootReceiver.PREFS_NAME,
+                    Context.MODE_PRIVATE
+                );
+                prefs.edit()
+                    .putString(SoundwayBootReceiver.KEY_CAPSULE_MODE, mode)
+                    .putBoolean(SoundwayBootReceiver.KEY_ISLAND_ENABLED, !"notification_only".equals(mode))
+                    .apply();
+                Intent intent = new Intent(ctx, MusicPlaybackService.class);
+                intent.setAction(MusicPlaybackService.ACTION_REFRESH_OVERLAY);
+                try {
+                    ctx.startService(intent);
+                } catch (Exception ignored) {}
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void moveToBackground(PluginCall call) {
-        if (getActivity() != null) {
-            getActivity().runOnUiThread(() -> {
-                try {
-                    getActivity().moveTaskToBack(true);
-                } catch (Exception ignored) {}
-            });
+        try {
+            if (getActivity() != null) {
+                getActivity().runOnUiThread(() -> {
+                    try {
+                        if (getActivity() != null) {
+                            getActivity().moveTaskToBack(true);
+                        }
+                    } catch (Exception ignored) {}
+                });
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
-        call.resolve();
     }
 
     private static void startServiceSafely(Context context, Intent intent) {
