@@ -22,6 +22,7 @@ import {
 import { soundclubEngine } from '../audio/soundclubEngine';
 import { extractIntroSkipSec } from '../services/audioResolver';
 import {
+  alignLyricsToAudioDuration,
   buildLineWordTimings,
   computeExactEnhancedWordProgress,
   evaluateLyricsTimeline,
@@ -671,9 +672,11 @@ export const FullPlayer = memo(function FullPlayer({
       (!expectedDur ||
         expectedDur <= 20 ||
         !cached.matchedDuration ||
-        Math.abs(cached.matchedDuration - expectedDur) <= 2.5)
+        Math.abs(cached.matchedDuration - expectedDur) <= 3)
     ) {
-      setLyricsData(skipIntroSec > 0.25 ? shiftLyricsByIntroSkip(cached, skipIntroSec) : cached);
+      const aligned =
+        expectedDur > 20 ? alignLyricsToAudioDuration(cached, expectedDur) : cached;
+      setLyricsData(skipIntroSec > 0.25 ? shiftLyricsByIntroSkip(aligned, skipIntroSec) : aligned);
       setLyricsLoading(false);
       return;
     }
@@ -744,11 +747,19 @@ export const FullPlayer = memo(function FullPlayer({
     return () => controller.abort();
   }, [lyricsOpen, translateIdEnabled, lyricSourceLines, track.id, track.title, track.artist]);
 
-  // Precompute authentic word/note-duration timings (KRC / YRC / Enhanced LRC); plain LRC uses whole-line mode
   const wordMetaPerLine = useMemo(() => {
     const lines = lyricsData?.syncedLines || [];
-    return lines.map((line) => buildLineWordTimings(line.text, line.words));
-  }, [lyricsData?.syncedLines]);
+    const totalDur = duration > 20 ? duration : track.duration;
+    return lines.map((line, idx) => {
+      const nextLineStartSec =
+        idx + 1 < lines.length
+          ? lines[idx + 1].time
+          : totalDur && totalDur > line.time
+          ? Math.min(totalDur, line.time + 8)
+          : undefined;
+      return buildLineWordTimings(line.text, line.words, line.time, nextLineStartSec);
+    });
+  }, [lyricsData?.syncedLines, duration, track.duration]);
 
   // 60fps Hardware Clock Sync, 280-3500Hz Vocal Sustain Tracker & Direct DOM --p Sweep
   useEffect(() => {
@@ -854,7 +865,7 @@ export const FullPlayer = memo(function FullPlayer({
       }
 
       const meta = timeline.activeIndex >= 0 ? wordMetaPerLine[timeline.activeIndex] : undefined;
-      if (meta && meta.hasEnhancedTimestamps && meta.words.length > 0 && timeline.mode === 'line') {
+      if (meta && meta.words.length > 0 && timeline.mode === 'line') {
         prevPaintedLineRef.current = timeline.activeIndex;
         const activeSpans = lineWordSpanRefs.current[timeline.activeIndex];
         if (activeSpans) {

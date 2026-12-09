@@ -220,6 +220,57 @@ function deleteStreamCacheKey(key: string): void {
   }
 }
 
+export function evictCatalogStreamCacheUrl(
+  badUrl: string,
+  trackHint?: Pick<Track, 'id' | 'title' | 'artist'>
+): void {
+  hydrateStreamCacheFromStorage();
+  const cleanBad = (badUrl || '').trim();
+  const hintKey = trackHint ? getTrackCacheKey(trackHint) : '';
+  let changed = false;
+
+  for (const [key, entry] of Array.from(streamCache.entries())) {
+    const matchesTrack =
+      Boolean(trackHint) && (key === trackHint?.id || (Boolean(hintKey) && key === hintKey));
+    const matchesUrl =
+      Boolean(cleanBad) &&
+      (entry.streamUrl === cleanBad || (entry.fallbackUrls || []).includes(cleanBad));
+    if (!matchesUrl && !(matchesTrack && !cleanBad)) continue;
+
+    changed = true;
+    if (!cleanBad) {
+      streamCache.delete(key);
+      continue;
+    }
+
+    const remaining = [entry.streamUrl, ...(entry.fallbackUrls || [])].filter(
+      (u) => Boolean(u) && u.trim() !== cleanBad && !isNonAudioStreamCandidate(undefined, u)
+    );
+    if (remaining.length === 0) {
+      streamCache.delete(key);
+    } else {
+      const nextPrimary = remaining[0];
+      const nextHeadersByUrl = entry.streamHeadersByUrl
+        ? { ...entry.streamHeadersByUrl }
+        : undefined;
+      if (nextHeadersByUrl) {
+        delete nextHeadersByUrl[cleanBad];
+      }
+      streamCache.set(key, {
+        ...entry,
+        streamUrl: nextPrimary,
+        fallbackUrls: remaining.slice(1),
+        streamHeaders: nextHeadersByUrl?.[nextPrimary] || entry.streamHeaders,
+        ...(nextHeadersByUrl ? { streamHeadersByUrl: nextHeadersByUrl } : {}),
+      });
+    }
+  }
+
+  if (changed) {
+    persistStreamCacheToStorage();
+  }
+}
+
 function getValidCachedStreamEntry(track: Pick<Track, 'id' | 'title' | 'artist'>): CachedStreamEntry | null {
   hydrateStreamCacheFromStorage();
   const now = Date.now();

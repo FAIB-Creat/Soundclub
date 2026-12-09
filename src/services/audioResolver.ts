@@ -39,7 +39,8 @@ const YOUTUBE_PLAYER_TIMEOUT_MS = 3000;
 const PATH_STEP_TIMEOUT_MS = 3200;
 const RANGE_VERIFY_TIMEOUT_MS = 1800;
 const SPONSORBLOCK_TIMEOUT_MS = 350;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_complete';
+const STREAM_CACHE_STORAGE_KEY = 'soundway_audio_resolver_cache_v466';
+const LEGACY_SHARED_STREAM_CACHE_KEY = 'soundway_stream_cache_v466_complete';
 const STREAM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const STREAM_CACHE_MAX_ENTRIES = 80;
 const INVIDIOUS_HEALTH_CACHE_KEY = 'soundway_invidious_health_pool_v1';
@@ -59,6 +60,19 @@ const STRICT_FORBIDDEN_VARIANT_KEYWORDS = [
   'version',
   'karaoke',
   'instrumental',
+  'instrumen',
+  'minus one',
+  'minus-one',
+  'no vocal',
+  'no vocals',
+  'without vocals',
+  'vocal removed',
+  'no voice',
+  'tanpa vokal',
+  'backing track',
+  'off vocal',
+  'acapella',
+  'a cappella',
   'acoustic',
   'akustik',
   'slowed',
@@ -203,7 +217,10 @@ export function purgeLegacyAudioResolverCaches(): void {
       const key = localStorage.key(i);
       if (!key) continue;
       if (
-        (key.startsWith('soundway_stream_cache') && key !== STREAM_CACHE_STORAGE_KEY) ||
+        (key.startsWith('soundway_stream_cache') &&
+          key !== STREAM_CACHE_STORAGE_KEY &&
+          key !== LEGACY_SHARED_STREAM_CACHE_KEY) ||
+        (key.startsWith('soundway_audio_resolver_cache') && key !== STREAM_CACHE_STORAGE_KEY) ||
         key.startsWith('soundclub_stream_cache')
       ) {
         toRemove.push(key);
@@ -310,6 +327,98 @@ function writeCachedResolvedStream(cacheKey: string, stream: ResolvedAudioStream
     localStorage.setItem(STREAM_CACHE_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // ignore quota errors
+  }
+}
+
+export function evictStreamCacheUrl(
+  badUrl: string,
+  trackHint?: { title?: string; artist?: string }
+): void {
+  const cleanBad = (badUrl || '').trim();
+  const hintTitle = trackHint?.title ? normalizeMatchPlain(trackHint.title) : '';
+  const hintArtist = trackHint?.artist ? normalizeMatchPlain(trackHint.artist) : '';
+
+  const pruneRecord = (rec: CachedStreamRecord): CachedStreamRecord | null => {
+    const urls = (
+      rec.stream.candidateUrls?.length
+        ? rec.stream.candidateUrls
+        : [rec.stream.primaryUrl || rec.stream.url, ...(rec.stream.backupUrls || [])]
+    ).filter((u) => Boolean(u) && (!cleanBad || u.trim() !== cleanBad));
+
+    if (urls.length === 0) return null;
+    const primary = urls[0];
+    const nextHeadersByUrl = rec.stream.headersByUrl ? { ...rec.stream.headersByUrl } : undefined;
+    if (nextHeadersByUrl && cleanBad) {
+      delete nextHeadersByUrl[cleanBad];
+    }
+    return {
+      ...rec,
+      stream: {
+        ...rec.stream,
+        primaryUrl: primary,
+        url: primary,
+        backupUrls: urls.slice(1),
+        candidateUrls: urls,
+        headers: nextHeadersByUrl?.[primary] || rec.stream.headers,
+        ...(nextHeadersByUrl ? { headersByUrl: nextHeadersByUrl } : {}),
+      },
+    };
+  };
+
+  const matchesHint = (key: string): boolean => {
+    if (!hintTitle) return false;
+    const keyTitle = key.split('::')[0] || '';
+    if (keyTitle !== hintTitle) return false;
+    if (!hintArtist) return true;
+    const keyArtist = key.split('::')[1] || '';
+    return !keyArtist || keyArtist === hintArtist;
+  };
+
+  for (const [k, rec] of Array.from(memStreamCache.entries())) {
+    const recUrls = rec.stream.candidateUrls?.length
+      ? rec.stream.candidateUrls
+      : [rec.stream.primaryUrl || rec.stream.url, ...(rec.stream.backupUrls || [])];
+    const containsBad = Boolean(cleanBad) && recUrls.some((u) => u && u.trim() === cleanBad);
+    if (!containsBad && !(matchesHint(k) && !cleanBad)) continue;
+    const pruned = cleanBad ? pruneRecord(rec) : null;
+    if (!pruned) {
+      memStreamCache.delete(k);
+    } else {
+      memStreamCache.set(k, pruned);
+    }
+  }
+
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(STREAM_CACHE_STORAGE_KEY);
+    if (!raw) return;
+    const map = JSON.parse(raw) as Record<string, CachedStreamRecord>;
+    if (!map || typeof map !== 'object') return;
+    let changed = false;
+    for (const [k, rec] of Object.entries(map)) {
+      if (!rec?.stream) {
+        delete map[k];
+        changed = true;
+        continue;
+      }
+      const recUrls = rec.stream.candidateUrls?.length
+        ? rec.stream.candidateUrls
+        : [rec.stream.primaryUrl || rec.stream.url, ...(rec.stream.backupUrls || [])];
+      const containsBad = Boolean(cleanBad) && recUrls.some((u) => u && u.trim() === cleanBad);
+      if (!containsBad && !(matchesHint(k) && !cleanBad)) continue;
+      changed = true;
+      const pruned = cleanBad ? pruneRecord(rec) : null;
+      if (!pruned) {
+        delete map[k];
+      } else {
+        map[k] = pruned;
+      }
+    }
+    if (changed) {
+      localStorage.setItem(STREAM_CACHE_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -883,7 +992,11 @@ export function isAudibleStreamCandidate(
     return false;
   }
 
-  if (lowerUrl.includes('mime=video') && !lowerUrl.includes('itag=18') && !lowerUrl.includes('mp4a')) {
+  if (
+    /mime=video(?:%2f|\/)/i.test(lowerUrl) &&
+    !/[?&]itag=18(?:&|$)/i.test(lowerUrl) &&
+    !lowerUrl.includes('mp4a')
+  ) {
     return false;
   }
   return true;

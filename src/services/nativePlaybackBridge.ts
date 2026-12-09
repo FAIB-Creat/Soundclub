@@ -2,6 +2,8 @@ import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor
 import Hls from 'hls.js';
 import type { Track } from '../types/music';
 import { syncMediaSessionMetadata, syncMediaSessionPosition } from './mediaSessionService';
+import { evictStreamCacheUrl } from './audioResolver';
+import { evictCatalogStreamCacheUrl, resolveFreshBackupStreams } from './musicCatalog';
 
 export interface NativeMediaActionEvent {
   action: 'play' | 'pause' | 'next' | 'prev' | 'seekTo' | 'stop' | 'ended' | 'nativeTrackAdvanced';
@@ -16,6 +18,7 @@ export interface NativePlaybackStateEvent {
   durationMs: number;
   streamUrl?: string;
   playSessionId?: number;
+  sessionId?: number;
   error?: string;
 }
 
@@ -87,6 +90,7 @@ interface MusicPlaybackPluginInterface {
     playbackSpeed?: number;
     volume?: number;
     playSessionId?: number;
+    sessionId?: number;
     nextTitle?: string;
     nextArtist?: string;
     nextArtworkUrl?: string;
@@ -146,7 +150,7 @@ const SoundwayBackground = registerPlugin<SoundwayBackgroundPluginInterface>('So
 
 const NATIVE_FAILOVER_WATCHDOG_MS = 4500;
 const HTML5_LOAD_TIMEOUT_MS = 6500;
-const HTML5_STALL_WATCHDOG_MS = 2200;
+const HTML5_STALL_WATCHDOG_MS = 2400;
 const USER_TOGGLE_GUARD_MS = 800;
 const OUTGOING_FADE_MS = 140;
 const INCOMING_RAMP_MS = 320;
@@ -176,7 +180,6 @@ export function markUserToggleAction(intendedPlaying?: boolean): void {
   }
 }
 
-// --- Strict Single-Engine Failover State (Native MusicPlayback OR HTML5 <audio>) ---
 type BridgeEngineMode = 'native' | 'html5';
 
 let bridgeSessionSeq = 0;
@@ -185,6 +188,7 @@ let activeEngine: BridgeEngineMode = 'native';
 let lockedEngine: BridgeEngineMode | null = null;
 let nativeConfirmedPlaying = false;
 let nativeBaselinePosMs = 0;
+let freshReResolveAttempted = false;
 let failoverWatchdogTimer: number | null = null;
 let htmlLoadTimeoutTimer: number | null = null;
 let htmlStallWatchdogTimer: number | null = null;
@@ -202,20 +206,42 @@ let fallbackAudioEl: HTMLAudioElement | null = null;
 let fallbackHlsInstance: Hls | null = null;
 let htmlAudioUnlocked = false;
 let nativeBridgeListenerAttached = false;
-let lastAuthoritativeNativePosMs = 0;
-let lastAuthoritativeNativePerfMs = 0;
+let anchorPositionMs = 0;
+let anchorPerfMs = 0;
 let lastAuthoritativeNativePlaying = false;
+let lastAuthoritativeNativeBuffering = false;
 let lastAuthoritativeNativeSpeed = 1;
 let externalAuthoritativePositionProviderMs: (() => number) | null = null;
 
-function stampAuthoritativeNativeClock(posMs: number, playing: boolean, speed?: number): void {
+export function stampLocalMonotonicClock(
+  posMs: number,
+  playing: boolean,
+  speed?: number,
+  buffering = false
+): void {
   const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  lastAuthoritativeNativePosMs = Math.max(0, Math.round(posMs || 0));
-  lastAuthoritativeNativePerfMs = perfNow;
+  anchorPositionMs = Math.max(0, Math.round(posMs || 0));
+  anchorPerfMs = perfNow;
   lastAuthoritativeNativePlaying = playing;
+  lastAuthoritativeNativeBuffering = buffering;
   if (typeof speed === 'number' && Number.isFinite(speed) && speed > 0) {
     lastAuthoritativeNativeSpeed = speed;
   }
+}
+
+export function getLocalMonotonicClockState(): {
+  positionMs: number;
+  isPlaying: boolean;
+  isBuffering: boolean;
+  speed: number;
+} {
+  const positionMs = getAuthoritativePositionMs();
+  return {
+    positionMs,
+    isPlaying: lastAuthoritativeNativePlaying,
+    isBuffering: lastAuthoritativeNativeBuffering,
+    speed: lastAuthoritativeNativeSpeed || sessionPlaybackSpeed || 1,
+  };
 }
 
 export function registerAuthoritativePositionProvider(provider: (() => number) | null): void {
@@ -226,14 +252,14 @@ export function getAuthoritativePositionMs(): number {
   if (activeEngine === 'html5' && fallbackAudioEl && Number.isFinite(fallbackAudioEl.currentTime)) {
     return Math.max(0, Math.round(fallbackAudioEl.currentTime * 1000));
   }
-  if (isNativeAndroidPlatform() && (nativeConfirmedPlaying || lastAuthoritativeNativePosMs > 0)) {
-    if (lastAuthoritativeNativePlaying && lastAuthoritativeNativePerfMs > 0) {
+  if (isNativeAndroidPlatform() && (nativeConfirmedPlaying || anchorPositionMs > 0)) {
+    if (lastAuthoritativeNativePlaying && !lastAuthoritativeNativeBuffering && anchorPerfMs > 0) {
       const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const elapsed = Math.max(0, perfNow - lastAuthoritativeNativePerfMs);
+      const elapsed = Math.max(0, perfNow - anchorPerfMs);
       const rate = lastAuthoritativeNativeSpeed || sessionPlaybackSpeed || 1;
-      return Math.max(0, Math.round(lastAuthoritativeNativePosMs + elapsed * rate));
+      return Math.max(0, Math.round(anchorPositionMs + elapsed * rate));
     }
-    return lastAuthoritativeNativePosMs;
+    return anchorPositionMs;
   }
   if (externalAuthoritativePositionProviderMs) {
     try {
@@ -244,6 +270,15 @@ export function getAuthoritativePositionMs(): number {
     } catch {
       // ignore provider errors
     }
+  }
+  if (anchorPerfMs > 0) {
+    if (lastAuthoritativeNativePlaying && !lastAuthoritativeNativeBuffering) {
+      const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const elapsed = Math.max(0, perfNow - anchorPerfMs);
+      const rate = lastAuthoritativeNativeSpeed || sessionPlaybackSpeed || 1;
+      return Math.max(0, Math.round(anchorPositionMs + elapsed * rate));
+    }
+    return anchorPositionMs;
   }
   return Math.max(0, Math.round((latestBridgeProgress.currentTime || sessionPositionSec || 0) * 1000));
 }
@@ -301,6 +336,20 @@ function formatUrlHost(rawUrl: string): string {
     return new URL(rawUrl).hostname || 'stream';
   } catch {
     return 'stream';
+  }
+}
+
+function evictBadCandidateUrl(badUrl: string): void {
+  if (!badUrl) return;
+  try {
+    evictStreamCacheUrl(badUrl, sessionTrack || undefined);
+  } catch {
+    // ignore cache eviction errors
+  }
+  try {
+    evictCatalogStreamCacheUrl(badUrl, sessionTrack || undefined);
+  } catch {
+    // ignore cache eviction errors
   }
 }
 
@@ -595,11 +644,15 @@ function ensureNativeListenerAttached(): void {
     if (activeEngine !== 'native' || lockedEngine === 'html5') {
       return;
     }
+    const evtSessionId =
+      typeof event.sessionId === 'number' && event.sessionId > 0
+        ? event.sessionId
+        : event.playSessionId;
     if (
-      typeof event.playSessionId === 'number' &&
-      event.playSessionId > 0 &&
+      typeof evtSessionId === 'number' &&
+      evtSessionId > 0 &&
       sessionPlaySessionId > 0 &&
-      event.playSessionId !== sessionPlaySessionId
+      evtSessionId !== sessionPlaySessionId
     ) {
       return;
     }
@@ -612,11 +665,21 @@ function ensureNativeListenerAttached(): void {
       return;
     }
 
+    if (event.state === 'LOADING') {
+      stampLocalMonotonicClock(event.positionMs || 0, false, sessionPlaybackSpeed, true);
+      emitPlaybackStateEvent({
+        ...event,
+        isPlaying: false,
+      });
+      return;
+    }
+
     if (event.state === 'PLAYING') {
       const idx = candidateIndex;
       if (event.durationMs > 0 && event.durationMs < 70_000) {
         clearFailoverWatchdog();
         const failedUrl = candidateUrls[idx] || event.streamUrl || '';
+        evictBadCandidateUrl(failedUrl);
         recordCandidateDiagnostic(
           idx,
           failedUrl,
@@ -629,13 +692,18 @@ function ensureNativeListenerAttached(): void {
         }
         return;
       }
-      if ((event.positionMs || 0) >= nativeBaselinePosMs + 200) {
+      if ((event.positionMs || 0) >= nativeBaselinePosMs + 250) {
         nativeConfirmedPlaying = true;
         lockedEngine = 'native';
         clearFailoverWatchdog();
         stopFallbackHtmlAudio();
       }
-      stampAuthoritativeNativeClock(event.positionMs || 0, nativeConfirmedPlaying, sessionPlaybackSpeed);
+      stampLocalMonotonicClock(
+        event.positionMs || 0,
+        nativeConfirmedPlaying,
+        sessionPlaybackSpeed,
+        !nativeConfirmedPlaying
+      );
       if (!nativeConfirmedPlaying) {
         emitPlaybackStateEvent({
           ...event,
@@ -655,14 +723,14 @@ function ensureNativeListenerAttached(): void {
       if (!nativeConfirmedPlaying && lastUserIntendedPlaying !== false) {
         return;
       }
-      stampAuthoritativeNativeClock(event.positionMs || 0, false, sessionPlaybackSpeed);
+      stampLocalMonotonicClock(event.positionMs || 0, false, sessionPlaybackSpeed, false);
       clearFailoverWatchdog();
       emitPlaybackStateEvent(event);
       return;
     }
 
     if (event.state === 'ENDED') {
-      stampAuthoritativeNativeClock(event.positionMs || 0, false, sessionPlaybackSpeed);
+      stampLocalMonotonicClock(event.positionMs || 0, false, sessionPlaybackSpeed, false);
       clearFailoverWatchdog();
       emitPlaybackStateEvent(event);
       return;
@@ -673,6 +741,7 @@ function ensureNativeListenerAttached(): void {
       const seq = bridgeSessionSeq;
       const idx = candidateIndex;
       const failedUrl = candidateUrls[idx] || event.streamUrl || '';
+      evictBadCandidateUrl(failedUrl);
       recordCandidateDiagnostic(
         idx,
         failedUrl,
@@ -685,6 +754,10 @@ function ensureNativeListenerAttached(): void {
       }
       if (lockedEngine === 'native' && idx + 1 < candidateUrls.length) {
         void startNativeCandidateAt(seq, idx + 1);
+        return;
+      }
+      if (sessionTrack && !freshReResolveAttempted) {
+        void reResolveAndRetrySession(seq);
         return;
       }
       emitPlaybackStateEvent({
@@ -700,10 +773,49 @@ function ensureNativeListenerAttached(): void {
   });
 }
 
+async function reResolveAndRetrySession(seq: number): Promise<void> {
+  if (seq !== bridgeSessionSeq || !sessionTrack || freshReResolveAttempted) {
+    emitExhaustedError();
+    return;
+  }
+  freshReResolveAttempted = true;
+  const track = sessionTrack;
+  evictBadCandidateUrl('');
+  try {
+    const fresh = await resolveFreshBackupStreams(track);
+    if (seq !== bridgeSessionSeq) return;
+    const freshUrls = (fresh?.urls || []).filter(
+      (u) => Boolean(u) && /^https?:\/\//i.test(u) && !isPreviewStreamUrl(u)
+    );
+    if (freshUrls.length === 0) {
+      emitExhaustedError();
+      return;
+    }
+    candidateUrls = freshUrls;
+    candidateIndex = 0;
+    if (fresh?.headersByUrl) {
+      sessionHeadersByUrl = fresh.headersByUrl;
+    }
+    if (fresh?.headers) {
+      sessionDefaultHeaders = fresh.headers;
+    }
+    if (lockedEngine === 'html5') {
+      tryHtml5CandidateOnCurrentUrl(seq, 0);
+    } else {
+      await startNativeCandidateAt(seq, 0);
+    }
+  } catch {
+    if (seq === bridgeSessionSeq) {
+      emitExhaustedError();
+    }
+  }
+}
+
 function emitExhaustedError(): void {
   clearFailoverWatchdog();
   clearHtmlLoadTimeout();
   clearHtmlStallWatchdog();
+  stampLocalMonotonicClock(anchorPositionMs, false, sessionPlaybackSpeed, false);
   const detail =
     diagnosticReasons.filter(Boolean).slice(-2).join(' | ') ||
     'Semua URL audio gagal diputar';
@@ -721,6 +833,10 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
   clearHtmlStallWatchdog();
 
   if (idx >= candidateUrls.length) {
+    if (sessionTrack && !freshReResolveAttempted) {
+      void reResolveAndRetrySession(seq);
+      return;
+    }
     emitExhaustedError();
     return;
   }
@@ -728,6 +844,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
   const targetUrl = candidateUrls[idx];
   const audio = ensureFallbackHtmlAudio();
   if (!audio) {
+    evictBadCandidateUrl(targetUrl);
     recordCandidateDiagnostic(idx, targetUrl, 'html5', 'HTMLAudioElement unavailable');
     void startNativeCandidateAt(seq, idx + 1);
     return;
@@ -755,6 +872,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     const mediaErrDetail = audio.error
       ? `MediaError(${audio.error.code}${audio.error.message ? ': ' + audio.error.message : ''})`
       : reason;
+    evictBadCandidateUrl(targetUrl);
     recordCandidateDiagnostic(idx, targetUrl, 'html5', mediaErrDetail);
     // Keep strict single-engine lock if HTML5 already locked; otherwise advance to next URL
     if (lockedEngine === 'html5') {
@@ -799,13 +917,14 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
     const curSec = audio.currentTime || 0;
     const durSec =
       Number.isFinite(audio.duration) && audio.duration > 1 ? audio.duration : sessionDurationSec;
-    if (playingFired && !html5ConfirmedPlaying && !audio.paused && curSec >= baselineTimeSec + 0.2) {
+    if (playingFired && !html5ConfirmedPlaying && !audio.paused && curSec >= baselineTimeSec + 0.25) {
       html5ConfirmedPlaying = true;
       lockedEngine = 'html5';
       clearHtmlLoadTimeout();
       clearHtmlStallWatchdog();
       const durMs = Math.round(durSec * 1000);
       const posMs = Math.round(curSec * 1000);
+      stampLocalMonotonicClock(posMs, true, sessionPlaybackSpeed, false);
       if (sessionTrack) {
         syncMediaSessionMetadata(sessionTrack, true);
         syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
@@ -819,6 +938,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
       });
     }
     if (html5ConfirmedPlaying && !audio.paused) {
+      stampLocalMonotonicClock(Math.round(curSec * 1000), true, sessionPlaybackSpeed, false);
       publishPlaybackProgress(curSec, durSec);
     }
   };
@@ -852,10 +972,11 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
         1000
     );
 
-    if (html5ConfirmedPlaying || curSec >= baselineTimeSec + 0.2) {
+    if (html5ConfirmedPlaying || curSec >= baselineTimeSec + 0.25) {
       html5ConfirmedPlaying = true;
       lockedEngine = 'html5';
       const posMs = Math.round(curSec * 1000);
+      stampLocalMonotonicClock(posMs, true, sessionPlaybackSpeed, false);
       if (sessionTrack) {
         syncMediaSessionMetadata(sessionTrack, true);
         syncMediaSessionPosition(durMs / 1000, posMs / 1000, sessionPlaybackSpeed);
@@ -875,7 +996,7 @@ function tryHtml5CandidateOnCurrentUrl(seq: number, idx: number): void {
       htmlStallWatchdogTimer = window.setTimeout(() => {
         if (seq !== bridgeSessionSeq || activeEngine !== 'html5' || candidateIndex !== idx) return;
         if (audio.paused || audio.ended || html5ConfirmedPlaying) return;
-        if ((audio.currentTime || 0) < baselineTimeSec + 0.2) {
+        if ((audio.currentTime || 0) < baselineTimeSec + 0.25) {
           handleFailure(`HTMLAudio stalled ${HTML5_STALL_WATCHDOG_MS}ms without advancing`);
         }
       }, HTML5_STALL_WATCHDOG_MS);
@@ -1013,6 +1134,10 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
   stopFallbackHtmlAudio();
 
   if (idx >= candidateUrls.length) {
+    if (sessionTrack && !freshReResolveAttempted) {
+      void reResolveAndRetrySession(seq);
+      return;
+    }
     emitExhaustedError();
     return;
   }
@@ -1041,7 +1166,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       ) {
         return;
       }
-      // Native MediaPlayer stalled/muted -> failover same URL to unlocked HTMLAudioElement
+      evictBadCandidateUrl(targetUrl);
       recordCandidateDiagnostic(
         idx,
         targetUrl,
@@ -1070,6 +1195,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       playbackSpeed: sessionPlaybackSpeed,
       volume: sessionVolume,
       playSessionId: sessionPlaySessionId,
+      sessionId: sessionPlaySessionId,
       nextTitle: sessionNextMeta.title,
       nextArtist: sessionNextMeta.artist,
       nextArtworkUrl: sessionNextMeta.artworkUrl,
@@ -1084,6 +1210,7 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
       candidateIndex === idx
     ) {
       clearFailoverWatchdog();
+      evictBadCandidateUrl(targetUrl);
       recordCandidateDiagnostic(
         idx,
         targetUrl,
@@ -1214,6 +1341,7 @@ export async function playNativeStream(options: {
   activeEngine = 'native';
   lockedEngine = null;
   nativeConfirmedPlaying = false;
+  freshReResolveAttempted = false;
   markUserToggleAction(true);
   diagnosticReasons = [];
   hasSyncedTrackInSession = true;
@@ -1240,7 +1368,7 @@ export async function playNativeStream(options: {
     durationMs: options.nextTrack?.duration ? Math.round(options.nextTrack.duration * 1000) : 0,
     headers: undefined,
   };
-  stampAuthoritativeNativeClock(nativeBaselinePosMs, true, sessionPlaybackSpeed);
+  stampLocalMonotonicClock(nativeBaselinePosMs, true, sessionPlaybackSpeed, true);
 
   const uniqueCandidates: string[] = [];
   for (const u of [options.url, ...(options.backupUrls || [])]) {
@@ -1263,7 +1391,7 @@ export async function playNativeStream(options: {
 export function pauseNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
   markUserToggleAction(false);
-  stampAuthoritativeNativeClock(getAuthoritativePositionMs(), false, sessionPlaybackSpeed);
+  stampLocalMonotonicClock(getAuthoritativePositionMs(), false, sessionPlaybackSpeed, false);
   clearFailoverWatchdog();
   if (activeEngine === 'html5' && fallbackAudioEl) {
     const audio = fallbackAudioEl;
@@ -1292,7 +1420,12 @@ export function pauseNativeStream(): void {
 export function resumeNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
   markUserToggleAction(true);
-  stampAuthoritativeNativeClock(getAuthoritativePositionMs(), true, sessionPlaybackSpeed);
+  stampLocalMonotonicClock(
+    getAuthoritativePositionMs(),
+    true,
+    sessionPlaybackSpeed,
+    activeEngine === 'native' && !nativeConfirmedPlaying
+  );
   if (activeEngine === 'html5' && fallbackAudioEl) {
     const audio = fallbackAudioEl;
     cancelHtmlVolumeRamp();
@@ -1322,7 +1455,12 @@ export function resumeNativeStream(): void {
 export function seekNativeStream(positionSec: number): void {
   if (!isNativeAndroidPlatform()) return;
   const clamped = Math.max(0, positionSec);
-  stampAuthoritativeNativeClock(Math.round(clamped * 1000), lastAuthoritativeNativePlaying, sessionPlaybackSpeed);
+  stampLocalMonotonicClock(
+    Math.round(clamped * 1000),
+    lastAuthoritativeNativePlaying,
+    sessionPlaybackSpeed,
+    lastAuthoritativeNativeBuffering
+  );
   if (activeEngine === 'html5' && fallbackAudioEl) {
     try {
       fallbackAudioEl.currentTime = clamped;
@@ -1364,7 +1502,12 @@ export function setNativeVolume(volume: number): void {
 export function setNativePlaybackSpeed(speed: number): void {
   if (!isNativeAndroidPlatform()) return;
   sessionPlaybackSpeed = speed > 0 ? speed : 1;
-  stampAuthoritativeNativeClock(getAuthoritativePositionMs(), lastAuthoritativeNativePlaying, sessionPlaybackSpeed);
+  stampLocalMonotonicClock(
+    getAuthoritativePositionMs(),
+    lastAuthoritativeNativePlaying,
+    sessionPlaybackSpeed,
+    lastAuthoritativeNativeBuffering
+  );
   if (activeEngine === 'html5' && fallbackAudioEl) {
     try {
       fallbackAudioEl.playbackRate = sessionPlaybackSpeed;

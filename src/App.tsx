@@ -30,6 +30,7 @@ import {
 import {
   buildCohesiveSmartQueue,
   classifyTrackMusicalProfile,
+  extractCoreTitle,
   fetchCohesiveSmartNextCandidates,
   pickSmartNextTrack,
 } from './services/smartQueueService';
@@ -344,12 +345,23 @@ export default function App() {
   const playedTrackIdsRef = useRef<Set<string>>(new Set());
   const playedNormalizedTitlesRef = useRef<Set<string>>(new Set());
   const recentTrackIdsRef = useRef<string[]>([]);
-  const pushRecentTrackId = useCallback((trackId: string) => {
-    if (!trackId) return;
-    recentTrackIdsRef.current = [
-      ...recentTrackIdsRef.current.filter((id) => id !== trackId),
-      trackId,
-    ].slice(-15);
+  const recentCoreTitlesRef = useRef<string[]>([]);
+  const pushRecentTrackId = useCallback((trackId: string, title?: string) => {
+    if (trackId) {
+      recentTrackIdsRef.current = [
+        ...recentTrackIdsRef.current.filter((id) => id !== trackId),
+        trackId,
+      ].slice(-30);
+    }
+    if (title) {
+      const core = extractCoreTitle(title);
+      if (core) {
+        recentCoreTitlesRef.current = [
+          ...recentCoreTitlesRef.current.filter((t) => t !== core),
+          core,
+        ].slice(-30);
+      }
+    }
   }, []);
   const playSessionRef = useRef<{
     trackId: string;
@@ -402,6 +414,7 @@ export default function App() {
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
         'soundway_stream_cache_v466_complete',
+        'soundway_audio_resolver_cache_v466',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -1248,7 +1261,11 @@ export default function App() {
       queueTopUpInFlightRef.current = true;
 
       void Promise.allSettled([
-        fetchCohesiveSmartNextCandidates(seedTrack, recentTrackIdsRef.current),
+        fetchCohesiveSmartNextCandidates(
+          seedTrack,
+          recentTrackIdsRef.current,
+          recentCoreTitlesRef.current
+        ),
         fetchSmartAutoDjExpansion(seedTrack, userTasteRef.current, queueRef.current, {
           playedTrackIds: playedTrackIdsRef.current,
           playedNormalizedTitles: playedNormalizedTitlesRef.current,
@@ -1262,23 +1279,24 @@ export default function App() {
           const mergedPool = deduplicateTracks([...smartCandidates, ...djExpanded]);
           if (mergedPool.length === 0) return;
 
-          const seedGenre = classifyTrackMusicalProfile(seedTrack).genre;
+          const seedSubGenre = classifyTrackMusicalProfile(seedTrack).subGenre;
           const curUpcoming = queueRef.current.slice(1);
-          const matchingGenreCount = curUpcoming.filter(
-            (t) => classifyTrackMusicalProfile(t).genre === seedGenre
+          const matchingSubGenreCount = curUpcoming.filter(
+            (t) => classifyTrackMusicalProfile(t).subGenre === seedSubGenre
           ).length;
 
           const cohesiveOrdered = buildCohesiveSmartQueue(
             seedTrack,
             [...curUpcoming, ...mergedPool],
             recentTrackIdsRef.current,
-            15
+            15,
+            recentCoreTitlesRef.current
           ).slice(1);
 
           if (
             currentTrackRef.current?.id === seedTrack.id &&
             currentQueueIndexRef.current === 0 &&
-            matchingGenreCount < 4 &&
+            matchingSubGenreCount < 5 &&
             cohesiveOrdered.length > 0
           ) {
             const upcomingList = engineState.autoDjMixActive
@@ -1290,7 +1308,13 @@ export default function App() {
 
           const appendedQueue = appendRecommendationsToQueueTail(
             queueRef.current,
-            buildCohesiveSmartQueue(seedTrack, mergedPool, recentTrackIdsRef.current, 12).slice(1),
+            buildCohesiveSmartQueue(
+              seedTrack,
+              mergedPool,
+              recentTrackIdsRef.current,
+              12,
+              recentCoreTitlesRef.current
+            ).slice(1),
             {
               playedTrackIds: playedTrackIdsRef.current,
               playedNormalizedTitles: playedNormalizedTitlesRef.current,
@@ -1344,7 +1368,7 @@ export default function App() {
       }
 
       playedTrackIdsRef.current.add(track.id);
-      pushRecentTrackId(track.id);
+      pushRecentTrackId(track.id, track.title);
       const currentTitleKey = normalizeTitleDedupeKey(track.title, track.artist);
       if (currentTitleKey) {
         playedNormalizedTitlesRef.current.add(currentTitleKey);
@@ -1733,7 +1757,8 @@ export default function App() {
           track,
           rawPool,
           recentTrackIdsRef.current,
-          15
+          15,
+          recentCoreTitlesRef.current
         );
         const smartQueue = engineState.autoDjMixActive
           ? [track, ...sortTracksForAutoDjMix(track, smartQueueRaw.slice(1))]
@@ -1741,15 +1766,15 @@ export default function App() {
         currentQueueIndexRef.current = 0;
         syncQueue(smartQueue);
 
-        const seedGenre = classifyTrackMusicalProfile(track).genre;
-        const matchingGenreCount = smartQueue
+        const seedSubGenre = classifyTrackMusicalProfile(track).subGenre;
+        const matchingSubGenreCount = smartQueue
           .slice(1)
-          .filter((t) => classifyTrackMusicalProfile(t).genre === seedGenre).length;
+          .filter((t) => classifyTrackMusicalProfile(t).subGenre === seedSubGenre).length;
         const hasEnoughRadioQueries =
           getRelatedGenreArtistsAndQueries(track, userTasteRef.current, likedTracksRef.current)
             .length > 0;
 
-        if (smartQueue.length - 1 < 6 || matchingGenreCount < 4 || hasEnoughRadioQueries) {
+        if (smartQueue.length - 1 < 5 || matchingSubGenreCount < 5 || hasEnoughRadioQueries) {
           topUpQueueTailInBackground(track, queueContextIdRef.current);
         }
       }
@@ -2017,7 +2042,8 @@ export default function App() {
         const pickedFromUpcoming = pickSmartNextTrack(
           seedTrack,
           upcomingInQueue,
-          recentTrackIdsRef.current
+          recentTrackIdsRef.current,
+          recentCoreTitlesRef.current
         );
         if (pickedFromUpcoming) {
           const foundIdx = activeQueue.findIndex(
@@ -2030,14 +2056,16 @@ export default function App() {
           const pickedFromPool = pickSmartNextTrack(
             seedTrack,
             fallbackPool,
-            recentTrackIdsRef.current
+            recentTrackIdsRef.current,
+            recentCoreTitlesRef.current
           );
           if (pickedFromPool) {
             const expandedQueue = buildCohesiveSmartQueue(
               pickedFromPool,
               fallbackPool,
               recentTrackIdsRef.current,
-              15
+              15,
+              recentCoreTitlesRef.current
             );
             syncQueue([...activeQueue, ...expandedQueue]);
             chosenTrack = pickedFromPool;
@@ -2177,7 +2205,7 @@ export default function App() {
         playedTrackIdsRef.current.add(cur.id);
       }
       playedTrackIdsRef.current.add(nextTrack.id);
-      pushRecentTrackId(nextTrack.id);
+      pushRecentTrackId(nextTrack.id, nextTrack.title);
       currentQueueIndexRef.current = matchedIndex;
       const newSessionId = ++playSessionIdRef.current;
       const durSec =

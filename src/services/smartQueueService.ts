@@ -12,23 +12,68 @@ export type SmartQueueGenre =
 export type SmartQueueEnergy = 'slow' | 'mid' | 'high';
 export type SmartQueueLanguage = 'id_my' | 'en' | 'kr';
 
+export type SmartLanguageRegion = 'jawa_daerah' | 'indo' | 'western' | 'asian';
+export type SmartQueueSubGenre =
+  | 'jawa_daerah'
+  | 'indo_pop_ballad'
+  | 'indo_upbeat'
+  | 'western_ballad'
+  | 'western_upbeat'
+  | 'asian_pop';
+export type SmartMoodTempo = 'slow' | 'mid' | 'upbeat';
+
 export interface TrackMusicalProfile {
   genre: SmartQueueGenre;
   energy: SmartQueueEnergy;
   language: SmartQueueLanguage;
+  languageRegion: SmartLanguageRegion;
+  subGenre: SmartQueueSubGenre;
+  moodTempo: SmartMoodTempo;
   artistKey: string;
 }
 
-const GENRE_LABELS: Record<SmartQueueGenre, string> = {
-  indo_ballad: 'pop ballad galau',
-  classic_pop: 'nostalgia classic pop',
-  indo_pop: 'indonesian pop',
-  jedag_jedug: 'jedag jedug remix bass',
-  rnb_chill: 'rnb chill',
-  global_pop: 'pop hits',
+const SUBGENRE_QUERIES: Record<SmartQueueSubGenre, string> = {
+  jawa_daerah: 'lagu jawa koplo populer',
+  indo_pop_ballad: 'pop ballad indonesia galau hits',
+  indo_upbeat: 'indonesian pop upbeat hits',
+  western_ballad: 'pop ballad slow rnb hits',
+  western_upbeat: 'top pop upbeat hits',
+  asian_pop: 'kpop jpop hits',
 };
 
-const KPOP_ARTISTS = [
+const JAWA_DAERAH_ARTISTS = [
+  'denny caknan',
+  'happy asmara',
+  'guyon waton',
+  'ndarboy genk',
+  'didi kempot',
+  'didikempot',
+  'aftershine',
+  'gilga sahid',
+  'masdddho',
+  'gildcoustic',
+  'sasya arkhisna',
+  'woro widowati',
+  'lavora',
+  'ndx a.k.a',
+  'ndx aka',
+  'damara de',
+  'om adella',
+  'new pallapa',
+  'vita alvia',
+  'syahiba saufa',
+  'esa risty',
+  'difarina indra',
+  'ngatmombilung',
+  'pendhoza',
+  'caknan',
+  'anggis devaki',
+];
+
+const JAWA_DAERAH_RE =
+  /\b(koplo|jawa|ambyar|tresno|rondo|ati|loro|mendung|satru|nemen|kalih welasku|kartonyono|rungkad|cundamani|kisinan|dumes|pamer bojo|wirang|klebus|sanes|bojo|wes tatas|sigar|lamunan|tanpo tresnamu|sampek tuwek|widodari|lintang ati|pingal|menungso ora toto|madiun ngawi|cidro|sewu kutho|layang kangen|banyu langit|dangdut|campursari|daerah|minang|batak|sunda)\b/i;
+
+const ASIAN_ARTISTS = [
   'blackpink',
   'bts',
   'newjeans',
@@ -51,6 +96,24 @@ const KPOP_ARTISTS = [
   'itzy',
   'enhypen',
   'txt',
+  'red velvet',
+  'mamamoo',
+  'g-dragon',
+  'bigbang',
+  '2ne1',
+  'iu',
+  'bibi',
+  '(g)i-dle',
+  'gidle',
+  'yoasobi',
+  'fujii kaze',
+  'ado',
+  'imase',
+  'kenshi yonezu',
+  'official hige dandism',
+  'radwimps',
+  'king gnu',
+  'jay chou',
 ];
 
 const ID_MY_ARTISTS = [
@@ -119,6 +182,14 @@ const ID_MY_ARTISTS = [
   'geisha',
   'vierratale',
   'letto',
+  'slank',
+  'kotak',
+  'jamrud',
+  'gigi',
+  'maliq & d essentials',
+  'ran',
+  'diskoria',
+  'weird genius',
 ];
 
 const CLASSIC_ARTISTS = [
@@ -186,6 +257,34 @@ const INDO_BALLAD_ARTISTS = [
   'raisa',
 ];
 
+const WESTERN_BALLAD_ARTISTS = [
+  'adele',
+  'sam smith',
+  'lewis capaldi',
+  'john legend',
+  'james arthur',
+  'calum scott',
+  'lana del rey',
+  'billie eilish',
+  'celine dion',
+  'whitney houston',
+  'mariah carey',
+  'air supply',
+  'westlife',
+  'michael learns to rock',
+  'mltr',
+  'brian mcknight',
+  'laufey',
+  'ruth b',
+  'joji',
+  'keshi',
+  'frank ocean',
+  'daniel caesar',
+  'giveon',
+  'lany',
+  'wave to earth',
+];
+
 const RNB_CHILL_ARTISTS = [
   'lany',
   'keshi',
@@ -216,10 +315,10 @@ const CLASSIC_KEYWORD_RE =
   /\b(nostalgia|90s|2000s|classic|lawas|kenangan|gold|padamu|sejati|isabella|cindai|purnama|bukan cinta biasa|mungkin nanti|separuh aku|kangen|dan|sheila)\b/i;
 
 const BALLAD_KEYWORD_RE =
-  /\b(galau|sedih|ballad|melow|mellow|cinta|rindu|luka|sisa rasa|satu bulan|sial|komang|tak ingin|untungnya|kata mereka|penjaga hati|sempurna|hampa|separuh|kekasih|terlalu|menyesal|serana|bertaut|pesen|monolog|hati-hati|interaksi|terima kasih|bohongi|tertawan|pesan terakhir)\b/i;
+  /\b(galau|sedih|ballad|melow|mellow|cinta|rindu|luka|sisa rasa|satu bulan|sial|komang|tak ingin|untungnya|kata mereka|penjaga hati|sempurna|hampa|separuh|kekasih|terlalu|menyesal|serana|bertaut|pesen|monolog|hati-hati|interaksi|terima kasih|bohongi|tertawan|pesan terakhir|die with a smile|when i was your man|someone like you|easy on me|all of me|say you won t let go|you are the reason|birds of a feather|vampire|drivers license)\b/i;
 
 const HIGH_ENERGY_RE =
-  /\b(dance|club|party|phonk|hyper|rock|punk|metal|upbeat|hype|remix|dj|bass|trap|hiphop|hip hop|rap)\b/i;
+  /\b(dance|club|party|phonk|hyper|rock|punk|metal|upbeat|hype|remix|dj|bass|trap|hiphop|hip hop|rap|edm|disco|funk|blinding lights|starboy|levitating|espresso|cruel summer|uptown funk|shake it off|bad guy)\b/i;
 
 const RNB_KEYWORD_RE =
   /\b(r&b|rnb|chill|lofi|lo-fi|soul|jazz|acoustic|akustik|midnight|sunset|lately|glue song|supernatural)\b/i;
@@ -230,19 +329,28 @@ const ID_MY_LEXICON_RE =
 export function normalizeArtistKey(artist: string): string {
   return (artist || '')
     .toLowerCase()
-    .replace(/\b(feat|ft|with|x|&)\b.*$/i, '')
+    .replace(/\b(feat|ft|featuring|with|x|&)\b.*$/i, '')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-export function normalizeTrackIdentityKey(title: string, artist: string): string {
-  const cleanTitle = (title || '')
+export function extractCoreTitle(title: string): string {
+  return (title || '')
     .toLowerCase()
     .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\b(feat|ft|featuring)\.?\s+.*$/i, ' ')
+    .replace(
+      /\s*[-–—|]\s*(live|remix|acoustic|akustik|slowed|reverb|sped up|remaster(?:ed)?|radio edit|version|versi|cover|instrumental|karaoke|official|video|audio|lyric|lyrics|hd|4k).*$/i,
+      ' '
+    )
+    .replace(/[^a-z0-9\uac00-\ud7af\u3040-\u30ff\u4e00-\u9faf\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function normalizeTrackIdentityKey(title: string, artist: string): string {
+  const cleanTitle = extractCoreTitle(title);
   return `${cleanTitle}::${normalizeArtistKey(artist)}`;
 }
 
@@ -256,76 +364,198 @@ export function classifyTrackMusicalProfile(track: Track): TrackMusicalProfile {
   const artistLower = artist.toLowerCase();
   const artistKey = normalizeArtistKey(artist);
 
+  const isJawaDaerah =
+    JAWA_DAERAH_ARTISTS.some((a) => artistLower.includes(a)) ||
+    JAWA_DAERAH_RE.test(combined);
+
+  const isAsian =
+    !isJawaDaerah &&
+    (/[\uac00-\ud7af\u3040-\u30ff\u4e00-\u9faf]/.test(combined) ||
+      ASIAN_ARTISTS.some((a) => artistLower.includes(a)) ||
+      /\b(k-pop|kpop|j-pop|jpop|c-pop|cpop)\b/i.test(combined));
+
+  const isIndo =
+    isJawaDaerah ||
+    (!isAsian &&
+      (ID_MY_ARTISTS.some((a) => artistLower.includes(a)) ||
+        ID_MY_LEXICON_RE.test(`${title} ${album}`) ||
+        /\b(pop indo|indo|galau|malaysia|melayu|jedag)\b/i.test(cat)));
+
   let language: SmartQueueLanguage = 'en';
-  if (/[\uac00-\ud7af]/.test(combined) || KPOP_ARTISTS.some((a) => artistLower.includes(a))) {
-    language = 'kr';
-  } else if (
-    ID_MY_ARTISTS.some((a) => artistLower.includes(a)) ||
-    ID_MY_LEXICON_RE.test(`${title} ${album}`) ||
-    /\b(pop indo|indo|galau|malaysia|melayu|koplo|jedag)\b/i.test(cat)
-  ) {
+  let languageRegion: SmartLanguageRegion = 'western';
+  if (isJawaDaerah) {
     language = 'id_my';
+    languageRegion = 'jawa_daerah';
+  } else if (isAsian) {
+    language = 'kr';
+    languageRegion = 'asian';
+  } else if (isIndo) {
+    language = 'id_my';
+    languageRegion = 'indo';
   }
 
   let genre: SmartQueueGenre = 'global_pop';
   let energy: SmartQueueEnergy = 'mid';
+  let subGenre: SmartQueueSubGenre = 'western_upbeat';
+  let moodTempo: SmartMoodTempo = 'mid';
 
-  if (JEDAG_JEDUG_RE.test(combined) || cat.toLowerCase().includes('dj_remix')) {
-    genre = 'jedag_jedug';
-    energy = 'high';
-  } else if (
-    CLASSIC_ARTISTS.some((a) => artistLower.includes(a)) ||
-    CLASSIC_KEYWORD_RE.test(combined) ||
-    cat.toLowerCase().includes('nostalgia')
-  ) {
-    genre = 'classic_pop';
-    energy = BALLAD_KEYWORD_RE.test(combined) ? 'slow' : 'mid';
-  } else if (
-    RNB_CHILL_ARTISTS.some((a) => artistLower.includes(a)) ||
-    RNB_KEYWORD_RE.test(combined)
-  ) {
-    genre = 'rnb_chill';
-    energy = BALLAD_KEYWORD_RE.test(combined) ? 'slow' : 'mid';
-  } else if (language === 'id_my') {
-    if (
-      INDO_BALLAD_ARTISTS.some((a) => artistLower.includes(a)) ||
-      BALLAD_KEYWORD_RE.test(combined)
-    ) {
+  if (languageRegion === 'jawa_daerah') {
+    const isJawaSlow =
+      BALLAD_KEYWORD_RE.test(combined) ||
+      /\b(sanes|klebus|kalih welasku|cundamani|kisinan|wirang|tanpo tresnamu|layang kangen|cidro|sewu kutho)\b/i.test(
+        combined
+      );
+    const isJawaUpbeat =
+      /\b(koplo|rungkad|pamer bojo|bojo|dj|remix|dangdut|adella|pallapa|goyang)\b/i.test(
+        combined
+      ) || JEDAG_JEDUG_RE.test(combined);
+    subGenre = 'jawa_daerah';
+    if (isJawaUpbeat && !isJawaSlow) {
+      genre = 'jedag_jedug';
+      energy = 'high';
+      moodTempo = 'upbeat';
+    } else if (isJawaSlow) {
       genre = 'indo_ballad';
       energy = 'slow';
+      moodTempo = 'slow';
+    } else {
+      genre = 'indo_pop';
+      energy = 'mid';
+      moodTempo = 'mid';
+    }
+  } else if (languageRegion === 'asian') {
+    subGenre = 'asian_pop';
+    genre = 'global_pop';
+    if (BALLAD_KEYWORD_RE.test(combined) || /\b(ballad|slow|ost)\b/i.test(combined)) {
+      energy = 'slow';
+      moodTempo = 'slow';
+    } else if (HIGH_ENERGY_RE.test(combined) || /\b(k-pop|kpop)\b/i.test(combined)) {
+      energy = 'high';
+      moodTempo = 'upbeat';
+    } else {
+      energy = 'mid';
+      moodTempo = 'mid';
+    }
+  } else if (languageRegion === 'indo') {
+    if (JEDAG_JEDUG_RE.test(combined) || cat.toLowerCase().includes('dj_remix')) {
+      genre = 'jedag_jedug';
+      energy = 'high';
+      subGenre = 'indo_upbeat';
+      moodTempo = 'upbeat';
+    } else if (
+      INDO_BALLAD_ARTISTS.some((a) => artistLower.includes(a)) ||
+      BALLAD_KEYWORD_RE.test(combined) ||
+      /\b(galau|sedih|ballad|slow)\b/i.test(combined)
+    ) {
+      genre = CLASSIC_ARTISTS.some((a) => artistLower.includes(a)) ? 'classic_pop' : 'indo_ballad';
+      energy = 'slow';
+      subGenre = 'indo_pop_ballad';
+      moodTempo = 'slow';
+    } else if (
+      CLASSIC_ARTISTS.some((a) => artistLower.includes(a)) ||
+      CLASSIC_KEYWORD_RE.test(combined) ||
+      cat.toLowerCase().includes('nostalgia')
+    ) {
+      genre = 'classic_pop';
+      energy = HIGH_ENERGY_RE.test(combined) ? 'high' : 'mid';
+      subGenre = energy === 'high' ? 'indo_upbeat' : 'indo_pop_ballad';
+      moodTempo = energy === 'high' ? 'upbeat' : 'mid';
+    } else if (
+      RNB_CHILL_ARTISTS.some((a) => artistLower.includes(a)) ||
+      RNB_KEYWORD_RE.test(combined)
+    ) {
+      genre = 'rnb_chill';
+      energy = 'slow';
+      subGenre = 'indo_pop_ballad';
+      moodTempo = 'slow';
     } else {
       genre = 'indo_pop';
       energy = HIGH_ENERGY_RE.test(combined) ? 'high' : 'mid';
+      subGenre = 'indo_upbeat';
+      moodTempo = energy === 'high' ? 'upbeat' : 'mid';
     }
   } else {
-    genre = 'global_pop';
-    if (HIGH_ENERGY_RE.test(combined) || language === 'kr') {
+    const isWesternSlow =
+      WESTERN_BALLAD_ARTISTS.some((a) => artistLower.includes(a)) ||
+      BALLAD_KEYWORD_RE.test(combined) ||
+      /\b(ballad|slow|sad|acoustic)\b/i.test(combined);
+    const isRnbChill =
+      RNB_CHILL_ARTISTS.some((a) => artistLower.includes(a)) ||
+      RNB_KEYWORD_RE.test(combined);
+    const isClassic =
+      CLASSIC_ARTISTS.some((a) => artistLower.includes(a)) ||
+      CLASSIC_KEYWORD_RE.test(combined);
+
+    if (HIGH_ENERGY_RE.test(combined) || JEDAG_JEDUG_RE.test(combined)) {
+      genre = JEDAG_JEDUG_RE.test(combined) ? 'jedag_jedug' : 'global_pop';
       energy = 'high';
-    } else if (BALLAD_KEYWORD_RE.test(combined) || /\b(ballad|slow)\b/i.test(combined)) {
+      subGenre = 'western_upbeat';
+      moodTempo = 'upbeat';
+    } else if (isWesternSlow) {
+      genre = isRnbChill ? 'rnb_chill' : isClassic ? 'classic_pop' : 'global_pop';
       energy = 'slow';
-    } else {
+      subGenre = 'western_ballad';
+      moodTempo = 'slow';
+    } else if (isRnbChill) {
+      genre = 'rnb_chill';
       energy = 'mid';
+      subGenre = 'western_ballad';
+      moodTempo = 'mid';
+    } else {
+      genre = isClassic ? 'classic_pop' : 'global_pop';
+      energy = 'mid';
+      subGenre = 'western_upbeat';
+      moodTempo = 'mid';
     }
   }
 
-  return { genre, energy, language, artistKey };
+  return {
+    genre,
+    energy,
+    language,
+    languageRegion,
+    subGenre,
+    moodTempo,
+    artistKey,
+  };
 }
 
 function toIdSet(recentTrackIds: ReadonlySet<string> | string[]): ReadonlySet<string> {
   if (Array.isArray(recentTrackIds)) {
-    return new Set(recentTrackIds.slice(-15));
+    return new Set(recentTrackIds.slice(-30));
   }
   return recentTrackIds;
+}
+
+function toCoreTitleSet(recentCoreTitles?: ReadonlySet<string> | string[]): ReadonlySet<string> {
+  if (!recentCoreTitles) return new Set<string>();
+  const items = Array.isArray(recentCoreTitles)
+    ? recentCoreTitles.slice(-30)
+    : Array.from(recentCoreTitles).slice(-30);
+  const out = new Set<string>();
+  for (const raw of items) {
+    const core = extractCoreTitle(raw);
+    if (core) out.add(core);
+  }
+  return out;
 }
 
 export function scoreSmartNextCandidate(
   seed: Track,
   candidate: Track,
   recentTrackIds: ReadonlySet<string> | string[],
-  sameArtistCountInQueue = 0
+  sameArtistCountInQueue = 0,
+  recentCoreTitles?: ReadonlySet<string> | string[]
 ): number {
   if (!candidate || !candidate.id) return -9999;
   if (candidate.id === seed.id) return -9999;
+
+  const seedCore = extractCoreTitle(seed.title);
+  const candCore = extractCoreTitle(candidate.title);
+  if (seedCore && candCore && seedCore === candCore) {
+    return -9999;
+  }
+
   if (
     normalizeTrackIdentityKey(seed.title, seed.artist) ===
     normalizeTrackIdentityKey(candidate.title, candidate.artist)
@@ -333,75 +563,60 @@ export function scoreSmartNextCandidate(
     return -9999;
   }
 
+  const recentCoreSet = toCoreTitleSet(recentCoreTitles);
+  if (candCore && recentCoreSet.has(candCore)) {
+    return -9999;
+  }
+
   const recentSet = toIdSet(recentTrackIds);
   if (recentSet.has(candidate.id)) {
-    return -5000;
+    return -9999;
   }
 
   const seedProf = classifyTrackMusicalProfile(seed);
   const candProf = classifyTrackMusicalProfile(candidate);
+
+  if (seedProf.languageRegion !== candProf.languageRegion) {
+    return -900;
+  }
+
   let score = 0;
 
-  if (
-    seedProf.genre === candProf.genre &&
-    seedProf.energy === candProf.energy &&
-    seedProf.language === candProf.language
-  ) {
-    score += 200;
-  } else if (seedProf.genre === candProf.genre && seedProf.language === candProf.language) {
-    score += 155;
-  } else if (seedProf.genre === candProf.genre) {
-    score += 110;
-  } else if (
-    (seedProf.genre === 'classic_pop' && candProf.genre === 'indo_ballad') ||
-    (seedProf.genre === 'indo_ballad' && candProf.genre === 'classic_pop')
-  ) {
-    score += seedProf.language === candProf.language ? 95 : 25;
-  } else if (
-    (seedProf.genre === 'indo_ballad' && candProf.genre === 'indo_pop') ||
-    (seedProf.genre === 'indo_pop' && candProf.genre === 'indo_ballad')
-  ) {
-    score += 80;
-  }
-
-  if (seedProf.energy === candProf.energy) {
-    score += 45;
-  }
-  if (seedProf.language === candProf.language) {
+  if (seedProf.subGenre === candProf.subGenre && seedProf.moodTempo === candProf.moodTempo) {
+    score += 260;
+  } else if (seedProf.subGenre === candProf.subGenre) {
+    score += 190;
+  } else if (seedProf.genre === candProf.genre && seedProf.energy === candProf.energy) {
+    score += 150;
+  } else {
     score += 45;
   }
 
-  const sameVibe =
-    seedProf.genre === candProf.genre ||
-    (seedProf.language === candProf.language && seedProf.energy === candProf.energy);
-
-  if (sameVibe && seedProf.artistKey && candProf.artistKey && seedProf.artistKey !== candProf.artistKey) {
-    score += 40;
+  if (seedProf.moodTempo === candProf.moodTempo) {
+    score += 65;
+  } else if (
+    (seedProf.moodTempo === 'slow' && candProf.moodTempo === 'upbeat') ||
+    (seedProf.moodTempo === 'upbeat' && candProf.moodTempo === 'slow')
+  ) {
+    score -= 260;
+  } else {
+    score += 15;
   }
 
-  const isSeedSlowBallad =
-    seedProf.genre === 'indo_ballad' ||
-    seedProf.genre === 'rnb_chill' ||
-    (seedProf.genre === 'classic_pop' && seedProf.energy === 'slow');
-  const isCandSlowBallad =
-    candProf.genre === 'indo_ballad' ||
-    candProf.genre === 'rnb_chill' ||
-    (candProf.genre === 'classic_pop' && candProf.energy === 'slow');
-
   if (
-    (seedProf.genre === 'jedag_jedug' && (candProf.energy === 'slow' || isCandSlowBallad)) ||
-    (candProf.genre === 'jedag_jedug' && (seedProf.energy === 'slow' || isSeedSlowBallad)) ||
-    (seedProf.genre === 'classic_pop' && candProf.genre === 'jedag_jedug') ||
-    (seedProf.genre === 'indo_ballad' && candProf.energy === 'high')
+    (seedProf.genre === 'jedag_jedug' && candProf.moodTempo === 'slow') ||
+    (candProf.genre === 'jedag_jedug' && seedProf.moodTempo === 'slow')
   ) {
     score -= 400;
   }
 
   if (
-    (seedProf.language === 'id_my' && candProf.language === 'kr') ||
-    (seedProf.language === 'kr' && candProf.language === 'id_my')
+    seedProf.subGenre === candProf.subGenre &&
+    seedProf.artistKey &&
+    candProf.artistKey &&
+    seedProf.artistKey !== candProf.artistKey
   ) {
-    score -= 220;
+    score += 40;
   }
 
   if (sameArtistCountInQueue > 0) {
@@ -414,17 +629,24 @@ export function scoreSmartNextCandidate(
 export function pickSmartNextTrack(
   seed: Track,
   pool: Track[],
-  recentTrackIds: ReadonlySet<string> | string[]
+  recentTrackIds: ReadonlySet<string> | string[],
+  recentCoreTitles?: ReadonlySet<string> | string[]
 ): Track | null {
   const recentSet = toIdSet(recentTrackIds);
+  const recentCoreSet = toCoreTitleSet(recentCoreTitles);
   const seedKey = normalizeTrackIdentityKey(seed.title, seed.artist);
+  const seedCore = extractCoreTitle(seed.title);
   let best: Track | null = null;
   let bestScore = -Infinity;
 
   for (const cand of pool) {
     if (!cand || !cand.id || cand.id === seed.id) continue;
+    const candCore = extractCoreTitle(cand.title);
+    if (seedCore && candCore && candCore === seedCore) continue;
+    if (candCore && recentCoreSet.has(candCore)) continue;
     if (normalizeTrackIdentityKey(cand.title, cand.artist) === seedKey) continue;
-    const score = scoreSmartNextCandidate(seed, cand, recentSet, 0);
+
+    const score = scoreSmartNextCandidate(seed, cand, recentSet, 0, recentCoreSet);
     if (score > bestScore && score > -150) {
       bestScore = score;
       best = cand;
@@ -437,20 +659,27 @@ export function buildCohesiveSmartQueue(
   seed: Track,
   pool: Track[],
   recentTrackIds: ReadonlySet<string> | string[],
-  maxUpcoming = 15
+  maxUpcoming = 15,
+  recentCoreTitles?: ReadonlySet<string> | string[]
 ): Track[] {
   const recentSet = toIdSet(recentTrackIds);
+  const recentCoreSet = toCoreTitleSet(recentCoreTitles);
   const seedKey = normalizeTrackIdentityKey(seed.title, seed.artist);
+  const seedCore = extractCoreTitle(seed.title);
   const seenKeys = new Set<string>([seedKey]);
+  const seenCores = new Set<string>(seedCore ? [seedCore] : []);
   const seenIds = new Set<string>([seed.id]);
   const uniquePool: Track[] = [];
 
   for (const cand of pool) {
-    if (!cand || !cand.id || seenIds.has(cand.id)) continue;
+    if (!cand || !cand.id || seenIds.has(cand.id) || recentSet.has(cand.id)) continue;
+    const candCore = extractCoreTitle(cand.title);
+    if (candCore && (seenCores.has(candCore) || recentCoreSet.has(candCore))) continue;
     const key = normalizeTrackIdentityKey(cand.title, cand.artist);
     if (seenKeys.has(key)) continue;
     seenIds.add(cand.id);
     seenKeys.add(key);
+    if (candCore) seenCores.add(candCore);
     uniquePool.push(cand);
   }
 
@@ -469,7 +698,13 @@ export function buildCohesiveSmartQueue(
     for (let i = 0; i < remaining.length; i++) {
       const cand = remaining[i];
       const artKey = normalizeArtistKey(cand.artist);
-      let s = scoreSmartNextCandidate(seed, cand, recentSet, artistCounts.get(artKey) || 0);
+      let s = scoreSmartNextCandidate(
+        seed,
+        cand,
+        recentSet,
+        artistCounts.get(artKey) || 0,
+        recentCoreSet
+      );
       if (artKey && artKey === prevArtist) {
         s -= 55;
       }
@@ -480,8 +715,7 @@ export function buildCohesiveSmartQueue(
     }
 
     const picked = remaining.splice(bestIdx, 1)[0];
-    if (!picked) break;
-    if (bestScore <= -150) {
+    if (!picked || bestScore <= -150) {
       break;
     }
     ordered.push(picked);
@@ -542,10 +776,10 @@ async function fetchJsonSmart(
   }
 }
 
-async function queryItunesDynamicTracks(query: string, _genre: SmartQueueGenre): Promise<Track[]> {
+async function queryItunesDynamicTracks(query: string, country = 'ID'): Promise<Track[]> {
   const url = `https://itunes.apple.com/search?term=${encodeURIComponent(
     query
-  )}&country=ID&media=music&entity=song&limit=12`;
+  )}&country=${country}&media=music&entity=song&limit=15`;
   const data = (await fetchJsonSmart(url, 3000)) as {
     results?: Array<{
       trackId?: number;
@@ -580,7 +814,7 @@ async function queryItunesDynamicTracks(query: string, _genre: SmartQueueGenre):
   return tracks;
 }
 
-async function queryYtMusicDynamicTracks(query: string, _genre: SmartQueueGenre): Promise<Track[]> {
+async function queryYtMusicDynamicTracks(query: string): Promise<Track[]> {
   const payload = await fetchJsonSmart('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', 3000, {
     method: 'POST',
     headers: {
@@ -607,7 +841,7 @@ async function queryYtMusicDynamicTracks(query: string, _genre: SmartQueueGenre)
   const seenVid = new Set<string>();
   const compilationRe = /\b(kumpulan|playlist|nonstop|full album|medley|compilation|bersama|top \d+|hits terbaik)\b/i;
   const walk = (node: unknown) => {
-    if (!node || typeof node !== 'object' || results.length >= 12) return;
+    if (!node || typeof node !== 'object' || results.length >= 15) return;
     if (Array.isArray(node)) {
       for (const item of node) walk(item);
       return;
@@ -672,22 +906,21 @@ async function queryYtMusicDynamicTracks(query: string, _genre: SmartQueueGenre)
 
 export async function fetchCohesiveSmartNextCandidates(
   seed: Track,
-  recentTrackIds: ReadonlySet<string> | string[]
+  recentTrackIds: ReadonlySet<string> | string[],
+  recentCoreTitles?: ReadonlySet<string> | string[]
 ): Promise<Track[]> {
   const profile = classifyTrackMusicalProfile(seed);
-  const genreLabel = GENRE_LABELS[profile.genre];
-  const artistQuery = `${seed.artist} ${genreLabel} songs`.trim();
-  const discoveryQuery =
-    profile.language === 'id_my'
-      ? `${genreLabel} indonesia malaysia hits`
-      : profile.language === 'kr'
-      ? `${genreLabel} kpop hits`
-      : `${genreLabel} top hits`;
+  const subGenreLabel = SUBGENRE_QUERIES[profile.subGenre];
+  const cleanArtist = (seed.artist || '').trim();
+  const artistQuery = cleanArtist ? `${cleanArtist} ${subGenreLabel}`.trim() : subGenreLabel;
+  const discoveryQuery = subGenreLabel;
+  const country = profile.languageRegion === 'western' ? 'US' : 'ID';
 
   const settled = await Promise.allSettled([
-    queryItunesDynamicTracks(artistQuery, profile.genre),
-    queryYtMusicDynamicTracks(artistQuery, profile.genre),
-    queryItunesDynamicTracks(discoveryQuery, profile.genre),
+    queryItunesDynamicTracks(artistQuery, country),
+    queryYtMusicDynamicTracks(artistQuery),
+    queryItunesDynamicTracks(discoveryQuery, country),
+    queryYtMusicDynamicTracks(discoveryQuery),
   ]);
 
   const raw: Track[] = [];
@@ -697,5 +930,5 @@ export async function fetchCohesiveSmartNextCandidates(
     }
   }
 
-  return buildCohesiveSmartQueue(seed, raw, recentTrackIds, 12).slice(1);
+  return buildCohesiveSmartQueue(seed, raw, recentTrackIds, 12, recentCoreTitles).slice(1);
 }
