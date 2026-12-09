@@ -33,13 +33,13 @@ export interface ResolveAudioOptions {
   signal?: AbortSignal;
 }
 
-const STEP_B_TIMEOUT_MS = 3500;
-const YOUTUBE_SEARCH_TIMEOUT_MS = 2200;
-const YOUTUBE_PLAYER_TIMEOUT_MS = 2400;
-const PATH_STEP_TIMEOUT_MS = 2400;
+const STEP_B_TIMEOUT_MS = 4500;
+const YOUTUBE_SEARCH_TIMEOUT_MS = 2800;
+const YOUTUBE_PLAYER_TIMEOUT_MS = 3000;
+const PATH_STEP_TIMEOUT_MS = 3200;
 const RANGE_VERIFY_TIMEOUT_MS = 1800;
 const SPONSORBLOCK_TIMEOUT_MS = 350;
-const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_master';
+const STREAM_CACHE_STORAGE_KEY = 'soundway_stream_cache_v466_complete';
 const STREAM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const STREAM_CACHE_MAX_ENTRIES = 80;
 const INVIDIOUS_HEALTH_CACHE_KEY = 'soundway_invidious_health_pool_v1';
@@ -102,6 +102,13 @@ const OFFICIAL_LABEL_KEYWORDS = [
   'yg entertainment',
   'theblacklabel',
   'vevo',
+  'suria records',
+  'suria records sdn bhd',
+  'life records',
+  'universal music malaysia',
+  'warner music malaysia',
+  'sony music malaysia',
+  'sony music indonesia',
 ] as const;
 
 const VIDEO_ONLY_ITAG_RE =
@@ -165,8 +172,17 @@ const WEB_CLIENT = {
   gl: 'ID',
 };
 
+const WEB_REMIX_CLIENT = {
+  clientName: 'WEB_REMIX',
+  clientVersion: '1.20241127.01.00',
+  hl: 'id',
+  gl: 'ID',
+};
+
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+const WEB_REMIX_USER_AGENT = WEB_USER_AGENT;
 
 const SC_CLIENT_ID_STORAGE_KEY = 'soundway_sc_client_id_v1';
 const SC_CLIENT_ID_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1034,6 +1050,18 @@ function normalizeQueryTokens(text: string): string[] {
     .filter((w) => w.length >= 2);
 }
 
+export function extractIntroSkipSec(skipSegments?: SkipSegment[]): number {
+  if (!Array.isArray(skipSegments) || skipSegments.length === 0) return 0;
+  let introEnd = 0;
+  for (const seg of skipSegments) {
+    if (!seg || !Number.isFinite(seg.start) || !Number.isFinite(seg.end)) continue;
+    if (seg.start <= 2.5 && seg.end > 0.5 && seg.end <= 45) {
+      introEnd = Math.max(introEnd, seg.end);
+    }
+  }
+  return introEnd;
+}
+
 function buildResolvedStream(
   urls: string[],
   source: ResolvedAudioSource,
@@ -1401,10 +1429,83 @@ function extractVideoIdsFromInnerTubeSearch(
       return;
     }
 
+    const inspectMusicItemRenderer = (renderer: Record<string, unknown> | undefined) => {
+      if (!renderer) return;
+      const playlistItemData = renderer.playlistItemData as { videoId?: string } | undefined;
+      const flexColumns = Array.isArray(renderer.flexColumns)
+        ? (renderer.flexColumns as Array<{
+            musicResponsiveListItemFlexColumnRenderer?: {
+              text?: {
+                runs?: Array<{
+                  text?: string;
+                  navigationEndpoint?: { watchEndpoint?: { videoId?: string } };
+                }>;
+              };
+            };
+          }>)
+        : [];
+      const firstRunNavVid =
+        flexColumns[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.navigationEndpoint
+          ?.watchEndpoint?.videoId;
+      const vid = (playlistItemData?.videoId || firstRunNavVid || '').trim();
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(vid) || seen.has(vid)) return;
+
+      const candTitle = extractInnerTubeText(
+        flexColumns[0]?.musicResponsiveListItemFlexColumnRenderer?.text
+      );
+      const subText = extractInnerTubeText(
+        flexColumns[1]?.musicResponsiveListItemFlexColumnRenderer?.text
+      );
+      const thirdText = extractInnerTubeText(
+        flexColumns[2]?.musicResponsiveListItemFlexColumnRenderer?.text
+      );
+      const subParts = `${subText} • ${thirdText}`
+        .split('•')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const filteredChannelParts = subParts.filter(
+        (p) =>
+          !/^(song|lagu|video|single|ep|album|artist|artis)$/i.test(p) &&
+          !/^\d{1,2}:\d{2}(?::\d{2})?$/.test(p)
+      );
+      const channelName = filteredChannelParts.slice(0, 2).join(' ') || subParts[0] || subText;
+      const durPart = subParts.find((p) => /^\d{1,2}:\d{2}(?::\d{2})?$/.test(p));
+      const parsedLen = parseClockLengthSeconds(durPart);
+
+      if (
+        !isValidStudioMatch(
+          candTitle,
+          parsedLen,
+          requestedTitle,
+          expectedDurationSec,
+          category,
+          channelName,
+          requestedArtist
+        )
+      ) {
+        return;
+      }
+
+      const score = evaluateOfficialArtistAndCover(
+        candTitle,
+        channelName,
+        requestedTitle,
+        requestedArtist,
+        category
+      );
+      if (score >= 0) {
+        seen.add(vid);
+        candidates.push({ videoId: vid, score: score + 10 });
+      }
+    };
+
     const record = node as Record<string, unknown>;
     inspectRenderer(record.videoRenderer as Record<string, unknown> | undefined);
     inspectRenderer(record.compactVideoRenderer as Record<string, unknown> | undefined);
     inspectRenderer(record.videoWithContextRenderer as Record<string, unknown> | undefined);
+    inspectMusicItemRenderer(
+      record.musicResponsiveListItemRenderer as Record<string, unknown> | undefined
+    );
 
     for (const val of Object.values(record)) {
       if (val && typeof val === 'object') {
@@ -1723,16 +1824,18 @@ async function searchYouTubeInnerTubeVideoIds(
 
   const runSearchClient = async (
     client: Record<string, unknown>,
-    headers: Record<string, string>
+    headers: Record<string, string>,
+    endpoint = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+    useCleanQuery = false
   ): Promise<{ videoIds: string[]; visitorData?: string }> => {
     const payload = await httpPostJson<{
       responseContext?: { visitorData?: string };
       [k: string]: unknown;
     }>(
-      'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+      endpoint,
       {
         context: { client },
-        query: searchQuery,
+        query: useCleanQuery ? query : searchQuery,
       },
       headers,
       YOUTUBE_SEARCH_TIMEOUT_MS,
@@ -1757,6 +1860,19 @@ async function searchYouTubeInnerTubeVideoIds(
 
   try {
     return await Promise.any([
+      runSearchClient(
+        { ...WEB_REMIX_CLIENT },
+        {
+          'User-Agent': WEB_REMIX_USER_AGENT,
+          'X-YouTube-Client-Name': '67',
+          'X-YouTube-Client-Version': WEB_REMIX_CLIENT.clientVersion,
+          'Origin': 'https://music.youtube.com',
+          'Referer': 'https://music.youtube.com/',
+          'Content-Type': 'application/json',
+        },
+        'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+        true
+      ),
       runSearchClient(
         { ...ANDROID_VR_CLIENT },
         {
@@ -2582,10 +2698,16 @@ export async function resolveAudioStreamMultiSource(
       ),
       requireWinner(() => resolveFromJioSaavn(trimmed, raceOpts), 'jiosaavn'),
       requireWinner(() => resolveFromSoundCloud(trimmed, raceOpts), 'soundcloud'),
-      requireWinner(() => resolveFromPipedPool(trimmed, preferredVideoId, raceOpts), 'piped'),
+      requireWinner(() => resolveFromNetEase(trimmed, raceOpts), 'netease'),
       requireWinner(
-        () => resolveFromInvidiousProxiedPool(trimmed, preferredVideoId, raceOpts),
-        'invidious'
+        () => Promise.any([
+          requireWinner(() => resolveFromPipedPool(trimmed, preferredVideoId, raceOpts), 'piped'),
+          requireWinner(
+            () => resolveFromInvidiousProxiedPool(trimmed, preferredVideoId, raceOpts),
+            'invidious'
+          ),
+        ]),
+        'piped_invidious'
       ),
     ]);
 

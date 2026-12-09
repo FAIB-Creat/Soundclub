@@ -4,7 +4,7 @@ import type { Track } from '../types/music';
 import { syncMediaSessionMetadata, syncMediaSessionPosition } from './mediaSessionService';
 
 export interface NativeMediaActionEvent {
-  action: 'play' | 'pause' | 'next' | 'prev' | 'seekTo' | 'stop' | 'ended';
+  action: 'play' | 'pause' | 'next' | 'prev' | 'seekTo' | 'stop' | 'ended' | 'nativeTrackAdvanced';
   positionSec?: number;
   positionMs?: number;
 }
@@ -42,6 +42,7 @@ export interface NativePlaybackSyncPayload {
   nextArtworkUrl?: string;
   nextStreamUrl?: string;
   nextDurationMs?: number;
+  nextHeaders?: Record<string, string>;
 }
 
 export interface NativeTakeoverSnapshot {
@@ -201,6 +202,51 @@ let fallbackAudioEl: HTMLAudioElement | null = null;
 let fallbackHlsInstance: Hls | null = null;
 let htmlAudioUnlocked = false;
 let nativeBridgeListenerAttached = false;
+let lastAuthoritativeNativePosMs = 0;
+let lastAuthoritativeNativePerfMs = 0;
+let lastAuthoritativeNativePlaying = false;
+let lastAuthoritativeNativeSpeed = 1;
+let externalAuthoritativePositionProviderMs: (() => number) | null = null;
+
+function stampAuthoritativeNativeClock(posMs: number, playing: boolean, speed?: number): void {
+  const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  lastAuthoritativeNativePosMs = Math.max(0, Math.round(posMs || 0));
+  lastAuthoritativeNativePerfMs = perfNow;
+  lastAuthoritativeNativePlaying = playing;
+  if (typeof speed === 'number' && Number.isFinite(speed) && speed > 0) {
+    lastAuthoritativeNativeSpeed = speed;
+  }
+}
+
+export function registerAuthoritativePositionProvider(provider: (() => number) | null): void {
+  externalAuthoritativePositionProviderMs = provider;
+}
+
+export function getAuthoritativePositionMs(): number {
+  if (activeEngine === 'html5' && fallbackAudioEl && Number.isFinite(fallbackAudioEl.currentTime)) {
+    return Math.max(0, Math.round(fallbackAudioEl.currentTime * 1000));
+  }
+  if (isNativeAndroidPlatform() && (nativeConfirmedPlaying || lastAuthoritativeNativePosMs > 0)) {
+    if (lastAuthoritativeNativePlaying && lastAuthoritativeNativePerfMs > 0) {
+      const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const elapsed = Math.max(0, perfNow - lastAuthoritativeNativePerfMs);
+      const rate = lastAuthoritativeNativeSpeed || sessionPlaybackSpeed || 1;
+      return Math.max(0, Math.round(lastAuthoritativeNativePosMs + elapsed * rate));
+    }
+    return lastAuthoritativeNativePosMs;
+  }
+  if (externalAuthoritativePositionProviderMs) {
+    try {
+      const externalMs = externalAuthoritativePositionProviderMs();
+      if (typeof externalMs === 'number' && Number.isFinite(externalMs) && externalMs >= 0) {
+        return Math.round(externalMs);
+      }
+    } catch {
+      // ignore provider errors
+    }
+  }
+  return Math.max(0, Math.round((latestBridgeProgress.currentTime || sessionPositionSec || 0) * 1000));
+}
 
 export function syncRemotePlayPauseToFallbackHtml5(playing: boolean): boolean {
   if (activeEngine !== 'html5' || !fallbackAudioEl) {
@@ -589,6 +635,7 @@ function ensureNativeListenerAttached(): void {
         clearFailoverWatchdog();
         stopFallbackHtmlAudio();
       }
+      stampAuthoritativeNativeClock(event.positionMs || 0, nativeConfirmedPlaying, sessionPlaybackSpeed);
       if (!nativeConfirmedPlaying) {
         emitPlaybackStateEvent({
           ...event,
@@ -608,12 +655,14 @@ function ensureNativeListenerAttached(): void {
       if (!nativeConfirmedPlaying && lastUserIntendedPlaying !== false) {
         return;
       }
+      stampAuthoritativeNativeClock(event.positionMs || 0, false, sessionPlaybackSpeed);
       clearFailoverWatchdog();
       emitPlaybackStateEvent(event);
       return;
     }
 
     if (event.state === 'ENDED') {
+      stampAuthoritativeNativeClock(event.positionMs || 0, false, sessionPlaybackSpeed);
       clearFailoverWatchdog();
       emitPlaybackStateEvent(event);
       return;
@@ -1046,13 +1095,96 @@ async function startNativeCandidateAt(seq: number, idx: number): Promise<void> {
   }
 }
 
-let sessionNextMeta = {
+let sessionNextMeta: {
+  title: string;
+  artist: string;
+  artworkUrl: string;
+  streamUrl: string;
+  durationMs: number;
+  headers?: Record<string, string>;
+} = {
   title: '',
   artist: '',
   artworkUrl: '',
   streamUrl: '',
   durationMs: 0,
+  headers: undefined,
 };
+
+export async function setNextTrack(options: {
+  url: string;
+  title: string;
+  artist: string;
+  artworkUrl?: string;
+  headers?: Record<string, string>;
+  durationSec?: number;
+  trackId?: string;
+}): Promise<void> {
+  const cleanUrl = (options.url || '').trim();
+  if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl) || isPreviewStreamUrl(cleanUrl)) return;
+
+  const durationMs =
+    typeof options.durationSec === 'number' && Number.isFinite(options.durationSec) && options.durationSec > 0
+      ? Math.round(options.durationSec * 1000)
+      : 0;
+
+  sessionNextMeta = {
+    title: options.title || '',
+    artist: options.artist || '',
+    artworkUrl: options.artworkUrl || '',
+    streamUrl: cleanUrl,
+    durationMs,
+    headers: options.headers,
+  };
+
+  if (!isNativeAndroidPlatform()) return;
+
+  try {
+    const pluginWithNext = MusicPlayback as unknown as {
+      setNextTrack?: (opts: Record<string, unknown>) => Promise<void>;
+    };
+    if (typeof pluginWithNext.setNextTrack === 'function') {
+      await pluginWithNext.setNextTrack({
+        url: cleanUrl,
+        title: sessionNextMeta.title,
+        artist: sessionNextMeta.artist,
+        artworkUrl: sessionNextMeta.artworkUrl,
+        ...(options.headers ? { headers: options.headers } : {}),
+        durationMs,
+        ...(options.trackId ? { trackId: options.trackId } : {}),
+      });
+    }
+  } catch {
+    // Fallback to syncPlaybackState below
+  }
+
+  if (sessionTrack && candidateUrls[candidateIndex]) {
+    const curPosSec = Math.max(0, getAuthoritativePositionMs() / 1000);
+    syncNativePlaybackState(sessionTrack, {
+      isPlaying: lastAuthoritativeNativePlaying || lastUserIntendedPlaying !== false,
+      streamUrl: candidateUrls[candidateIndex],
+      backupUrls: candidateUrls.slice(candidateIndex + 1),
+      headers: sessionHeadersByUrl[candidateUrls[candidateIndex]] || sessionDefaultHeaders,
+      positionSec: curPosSec,
+      durationSec: sessionDurationSec || sessionTrack.duration || 0,
+      playbackSpeed: sessionPlaybackSpeed,
+      playSessionId: sessionPlaySessionId,
+      nextTrack: {
+        id: options.trackId || `next_${Date.now()}`,
+        title: sessionNextMeta.title,
+        artist: sessionNextMeta.artist,
+        album: 'Soundway',
+        artworkUrl: sessionNextMeta.artworkUrl,
+        streamUrl: cleanUrl,
+        source: sessionTrack?.source || 'itunes',
+        duration: durationMs > 0 ? Math.round(durationMs / 1000) : 180,
+      },
+      nextStreamUrl: cleanUrl,
+      nextHeaders: options.headers,
+      force: true,
+    });
+  }
+}
 
 export async function playNativeStream(options: {
   url: string;
@@ -1106,7 +1238,9 @@ export async function playNativeStream(options: {
     artworkUrl: options.nextTrack?.artworkUrl || '',
     streamUrl: options.nextStreamUrl || '',
     durationMs: options.nextTrack?.duration ? Math.round(options.nextTrack.duration * 1000) : 0,
+    headers: undefined,
   };
+  stampAuthoritativeNativeClock(nativeBaselinePosMs, true, sessionPlaybackSpeed);
 
   const uniqueCandidates: string[] = [];
   for (const u of [options.url, ...(options.backupUrls || [])]) {
@@ -1129,6 +1263,7 @@ export async function playNativeStream(options: {
 export function pauseNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
   markUserToggleAction(false);
+  stampAuthoritativeNativeClock(getAuthoritativePositionMs(), false, sessionPlaybackSpeed);
   clearFailoverWatchdog();
   if (activeEngine === 'html5' && fallbackAudioEl) {
     const audio = fallbackAudioEl;
@@ -1157,6 +1292,7 @@ export function pauseNativeStream(): void {
 export function resumeNativeStream(): void {
   if (!isNativeAndroidPlatform()) return;
   markUserToggleAction(true);
+  stampAuthoritativeNativeClock(getAuthoritativePositionMs(), true, sessionPlaybackSpeed);
   if (activeEngine === 'html5' && fallbackAudioEl) {
     const audio = fallbackAudioEl;
     cancelHtmlVolumeRamp();
@@ -1186,6 +1322,7 @@ export function resumeNativeStream(): void {
 export function seekNativeStream(positionSec: number): void {
   if (!isNativeAndroidPlatform()) return;
   const clamped = Math.max(0, positionSec);
+  stampAuthoritativeNativeClock(Math.round(clamped * 1000), lastAuthoritativeNativePlaying, sessionPlaybackSpeed);
   if (activeEngine === 'html5' && fallbackAudioEl) {
     try {
       fallbackAudioEl.currentTime = clamped;
@@ -1227,6 +1364,7 @@ export function setNativeVolume(volume: number): void {
 export function setNativePlaybackSpeed(speed: number): void {
   if (!isNativeAndroidPlatform()) return;
   sessionPlaybackSpeed = speed > 0 ? speed : 1;
+  stampAuthoritativeNativeClock(getAuthoritativePositionMs(), lastAuthoritativeNativePlaying, sessionPlaybackSpeed);
   if (activeEngine === 'html5' && fallbackAudioEl) {
     try {
       fallbackAudioEl.playbackRate = sessionPlaybackSpeed;
@@ -1401,6 +1539,7 @@ export function syncNativePlaybackState(
     playSessionId?: number;
     nextTrack?: Track | null;
     nextStreamUrl?: string;
+    nextHeaders?: Record<string, string>;
     force?: boolean;
   }
 ): void {
@@ -1416,6 +1555,15 @@ export function syncNativePlaybackState(
   }
 
   hasSyncedTrackInSession = true;
+  const resolvedNextTitle = options.nextTrack?.title || sessionNextMeta.title || '';
+  const resolvedNextArtist = options.nextTrack?.artist || sessionNextMeta.artist || '';
+  const resolvedNextArtwork = options.nextTrack?.artworkUrl || sessionNextMeta.artworkUrl || '';
+  const resolvedNextStreamUrl = options.nextStreamUrl || sessionNextMeta.streamUrl || '';
+  const resolvedNextDurMs = options.nextTrack?.duration
+    ? Math.round(options.nextTrack.duration * 1000)
+    : sessionNextMeta.durationMs || 0;
+  const resolvedNextHeaders = options.nextHeaders || sessionNextMeta.headers;
+
   const now = Date.now();
   const posMs = Math.max(0, Math.round((options.positionSec || 0) * 1000));
   const durMs = Math.max(0, Math.round((options.durationSec || track.duration || 0) * 1000));
@@ -1435,7 +1583,7 @@ export function syncNativePlaybackState(
     options.lyricLine || ''
   }|${options.nextLyricLine || ''}|${options.lyricWord || ''}|${options.deviceLabel || ''}|${
     options.nextTrack?.id || ''
-  }|${options.nextStreamUrl || ''}`;
+  }|${resolvedNextStreamUrl}`;
 
   if (!options.force && coreSig === lastSyncSig && now - lastPosSyncAt < 900) {
     return;
@@ -1461,13 +1609,12 @@ export function syncNativePlaybackState(
     ...(options.deviceLabel !== undefined ? { deviceLabel: options.deviceLabel } : {}),
     engineMode,
     playSessionId: resolvedSessionId,
-    nextTitle: options.nextTrack?.title || '',
-    nextArtist: options.nextTrack?.artist || '',
-    nextArtworkUrl: options.nextTrack?.artworkUrl || '',
-    nextStreamUrl: options.nextStreamUrl || '',
-    nextDurationMs: options.nextTrack?.duration
-      ? Math.round(options.nextTrack.duration * 1000)
-      : 0,
+    nextTitle: resolvedNextTitle,
+    nextArtist: resolvedNextArtist,
+    nextArtworkUrl: resolvedNextArtwork,
+    nextStreamUrl: resolvedNextStreamUrl,
+    nextDurationMs: resolvedNextDurMs,
+    ...(resolvedNextHeaders ? { nextHeaders: resolvedNextHeaders } : {}),
   };
 
   void MusicPlayback.syncPlaybackState(payload).catch(() => {
@@ -1537,6 +1684,7 @@ export function registerNativeMediaActionHandlers(handlers: {
   onSeekTo: (timeSec: number) => void;
   onStop?: () => void;
   onEnded?: () => void;
+  onNativeTrackAdvanced?: () => void;
 }): () => void {
   if (!isNativeAndroidPlatform()) {
     return () => {};
@@ -1591,6 +1739,9 @@ export function registerNativeMediaActionHandlers(handlers: {
         break;
       case 'ended':
         handlers.onEnded?.();
+        break;
+      case 'nativeTrackAdvanced':
+        handlers.onNativeTrackAdvanced?.();
         break;
     }
   };

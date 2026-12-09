@@ -964,6 +964,34 @@ async function decodeKrcBase64Client(base64Str: string): Promise<string> {
   return '';
 }
 
+const LYRIC_FORBIDDEN_VARIANTS = [
+  'live',
+  'remix',
+  'karaoke',
+  'instrumental',
+  'acoustic',
+  'akustik',
+  'slowed',
+  'reverb',
+  'sped up',
+  'nightcore',
+  'koplo',
+  'cover',
+] as const;
+
+function hasUnrequestedLyricVariant(queryText: string, candidateText: string): boolean {
+  const qLower = (queryText || '').toLowerCase();
+  const cLower = (candidateText || '').toLowerCase();
+  for (const kw of LYRIC_FORBIDDEN_VARIANTS) {
+    const escaped = kw.replace(/\s+/g, '\\s+');
+    const re = new RegExp(`\\b${escaped}\\b`, 'i');
+    if (re.test(cLower) && !re.test(qLower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function scoreClientLyricCandidate(
   queryTitle: string,
   queryArtist: string,
@@ -975,6 +1003,9 @@ function scoreClientLyricCandidate(
   const qTitle = normalizeLyricPlain(queryTitle);
   const rTitle = normalizeLyricPlain(candTitle);
   if (!qTitle || !rTitle) return { ok: false, score: -1, durDiff: 999 };
+  if (hasUnrequestedLyricVariant(`${queryTitle} ${queryArtist}`, `${candTitle} ${candArtist}`)) {
+    return { ok: false, score: -1, durDiff: 999 };
+  }
 
   const titleKeywords = normalizeLyricMatchTokens(queryTitle);
   const exactTitle = rTitle === qTitle;
@@ -1006,13 +1037,13 @@ function scoreClientLyricCandidate(
   let durDiff = 0;
   if (hasExpected && candDurationSec > 20) {
     durDiff = Math.abs(candDurationSec - (expectedDuration as number));
-    if (durDiff > 4) {
+    if (durDiff > 2.5) {
       return { ok: false, score: -1, durDiff };
     }
   }
 
   const titleScore = exactTitle ? 50 : 28;
-  const durBonus = hasExpected && candDurationSec > 20 ? Math.max(0, 45 - durDiff * 7) : 10;
+  const durBonus = hasExpected && candDurationSec > 20 ? Math.max(0, 45 - durDiff * 10) : 10;
   return { ok: true, score: titleScore + artistScore + durBonus, durDiff };
 }
 
@@ -1394,6 +1425,14 @@ export function isStrictLyricRecordMatch(
 ): boolean {
   if (!record) return false;
   if (!record.syncedLyrics && !record.plainLyrics && !record.instrumental) return false;
+  if (
+    hasUnrequestedLyricVariant(
+      `${cleanTitle} ${cleanArtist}`,
+      `${record.trackName || ''} ${record.artistName || ''}`
+    )
+  ) {
+    return false;
+  }
 
   const rTitle = normalizeLyricPlain(record.trackName || '');
   const qTitle = normalizeLyricPlain(cleanTitle || '');
@@ -1423,7 +1462,7 @@ export function isStrictLyricRecordMatch(
   const hasExpectedDuration =
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
   if (hasExpectedDuration && typeof record.duration === 'number' && record.duration > 0) {
-    if (Math.abs(record.duration - (expectedDuration as number)) > 4) {
+    if (Math.abs(record.duration - (expectedDuration as number)) > 2.5) {
       return false;
     }
   }
@@ -1501,11 +1540,59 @@ export function pickBestSearchMatch(
 
 const inFlightLyricsRequests = new Map<string, Promise<LyricsResult>>();
 
+export function shiftLyricsByIntroSkip(
+  result: LyricsResult,
+  skipIntroSec?: number
+): LyricsResult {
+  const offset =
+    typeof skipIntroSec === 'number' && Number.isFinite(skipIntroSec) && skipIntroSec > 0.25 && skipIntroSec <= 45
+      ? skipIntroSec
+      : 0;
+  if (offset <= 0 || !result) return result;
+  return {
+    ...result,
+    syncedLines: Array.isArray(result.syncedLines)
+      ? result.syncedLines.map((line) => ({
+          ...line,
+          time: Number((line.time + offset).toFixed(3)),
+          ...(Array.isArray(line.words)
+            ? {
+                words: line.words.map((w) => ({
+                  ...w,
+                  startTime: Number((w.startTime + offset).toFixed(3)),
+                  endTime: Number((w.endTime + offset).toFixed(3)),
+                  ...(Array.isArray(w.syllables)
+                    ? {
+                        syllables: w.syllables.map((s) => ({
+                          ...s,
+                          startTime: Number((s.startTime + offset).toFixed(3)),
+                          endTime: Number((s.endTime + offset).toFixed(3)),
+                        })),
+                      }
+                    : {}),
+                })),
+              }
+            : {}),
+        }))
+      : [],
+    ...(Array.isArray(result.wordTimeline)
+      ? {
+          wordTimeline: result.wordTimeline.map((entry) => ({
+            ...entry,
+            start: Number((entry.start + offset).toFixed(3)),
+            end: Number((entry.end + offset).toFixed(3)),
+          })),
+        }
+      : {}),
+  };
+}
+
 export async function fetchTrackLyrics(
   title: string,
   artist: string,
   signal?: AbortSignal,
-  expectedDuration?: number
+  expectedDuration?: number,
+  skipIntroSec?: number
 ): Promise<LyricsResult> {
   const cleanTitle = stripBracketsAndFeat(title) || title.trim();
   const cleanArtist = extractPrimaryArtist(artist) || artist.trim();
@@ -1513,14 +1600,17 @@ export async function fetchTrackLyrics(
   const hasExpectedDuration =
     typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 20;
 
+  const applyOffset = (res: LyricsResult): LyricsResult =>
+    skipIntroSec && skipIntroSec > 0.25 ? shiftLyricsByIntroSkip(res, skipIntroSec) : res;
+
   const cached = lyricsCache.get(cacheKey);
   if (
     cached &&
     (!hasExpectedDuration ||
       !cached.matchedDuration ||
-      Math.abs(cached.matchedDuration - (expectedDuration as number)) <= 4)
+      Math.abs(cached.matchedDuration - (expectedDuration as number)) <= 2.5)
   ) {
-    return sanitizeLyricsResultForLanguage(cached, title, artist);
+    return applyOffset(sanitizeLyricsResultForLanguage(cached, title, artist));
   }
 
   if (signal?.aborted) {
@@ -1545,10 +1635,10 @@ export async function fetchTrackLyrics(
   }
 
   if (!signal) {
-    return inFlight;
+    return applyOffset(await inFlight);
   }
 
-  return await new Promise<LyricsResult>((resolve) => {
+  const rawResult = await new Promise<LyricsResult>((resolve) => {
     let settled = false;
     const onAbort = () => {
       if (settled) return;
@@ -1571,6 +1661,7 @@ export async function fetchTrackLyrics(
       }
     );
   });
+  return applyOffset(rawResult);
 }
 
 function hasWordLevelTimestamps(res: LyricsResult | null | undefined): boolean {

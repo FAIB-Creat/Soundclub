@@ -7,7 +7,6 @@ import { soundclubEngine, type EngineSnapshot } from './audio/soundclubEngine';
 import { useAudioOutputDevice } from './hooks/useAudioOutputDevice';
 import {
   appendRecommendationsToQueueTail,
-  buildPersonalizedRadioQueue,
   deduplicateTracksByTitle,
   fetchExploreEraOrGenre,
   fetchPersonalizedRecommendations,
@@ -29,16 +28,22 @@ import {
   type HomeEraId,
 } from './services/musicCatalog';
 import {
+  buildCohesiveSmartQueue,
+  classifyTrackMusicalProfile,
+  fetchCohesiveSmartNextCandidates,
+  pickSmartNextTrack,
+} from './services/smartQueueService';
+import {
   evaluateLyricsTimeline,
   extractLyricBoundaryTimes,
   fetchTrackLyrics,
   getCachedLyrics,
+  shiftLyricsByIntroSkip,
   type SyncedLyricLine,
 } from './services/lyricsService';
 import {
   getRelatedGenreArtistsAndQueries,
   getTopPreferencesSummary,
-  inferTrackSubVibe,
   readUserTasteProfile,
   recordTrackCompletionOrLike,
   recordTrackQuickSkip,
@@ -54,12 +59,15 @@ import {
 import {
   canDrawOverlayPermission,
   getNativeIslandCapability,
+  getNativeTakeoverSnapshot,
   isNativeAndroidPlatform,
   markUserToggleAction,
   moveNativeAppToBackground,
   pauseNativeStream,
+  registerAuthoritativePositionProvider,
   registerNativeMediaActionHandlers,
   requestOverlayPermission,
+  setNextTrack,
   stopNativePlaybackImmediateForSwitch,
   stopNativePlaybackService,
   syncNativeCapsuleMode,
@@ -68,8 +76,12 @@ import {
   syncNativePlaybackState,
   updateNativeMetadata,
   type NativeIslandCapability,
+  type NativeTakeoverSnapshot,
 } from './services/nativePlaybackBridge';
-import { purgeLegacyAudioResolverCaches } from './services/audioResolver';
+import {
+  extractIntroSkipSec,
+  purgeLegacyAudioResolverCaches,
+} from './services/audioResolver';
 import type {
   ActiveTab,
   CapsuleCornerPosition,
@@ -331,6 +343,14 @@ export default function App() {
   const historyStackRef = useRef<Track[]>([]);
   const playedTrackIdsRef = useRef<Set<string>>(new Set());
   const playedNormalizedTitlesRef = useRef<Set<string>>(new Set());
+  const recentTrackIdsRef = useRef<string[]>([]);
+  const pushRecentTrackId = useCallback((trackId: string) => {
+    if (!trackId) return;
+    recentTrackIdsRef.current = [
+      ...recentTrackIdsRef.current.filter((id) => id !== trackId),
+      trackId,
+    ].slice(-15);
+  }, []);
   const playSessionRef = useRef<{
     trackId: string;
     maxSec: number;
@@ -381,7 +401,7 @@ export default function App() {
         'soundway_overlay_prompt_dismissed_v1',
         VIRAL_DATA_VERSION_STORAGE_KEY,
         LATIN_CATALOG_VERSION_KEY,
-        'soundway_stream_cache_v466_master',
+        'soundway_stream_cache_v466_complete',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -390,7 +410,7 @@ export default function App() {
           key &&
           (key.startsWith('soundclub_') ||
             (key.startsWith('soundway_stream_cache') &&
-              key !== 'soundway_stream_cache_v466_master') ||
+              key !== 'soundway_stream_cache_v466_complete') ||
             key.startsWith('soundway_home_tracks_cache') ||
             key.startsWith('soundway_home_mood_cache') ||
             key.startsWith('soundway_multi_charts') ||
@@ -1005,6 +1025,11 @@ export default function App() {
   const lastUserActionAtRef = useRef<number>(0);
   const userActionIntentRef = useRef<boolean | null>(null);
 
+  useEffect(() => {
+    registerAuthoritativePositionProvider(() => soundclubEngine.getLiveLyricsClock().time * 1000);
+    return () => registerAuthoritativePositionProvider(null);
+  }, []);
+
   // Subscribe to Web Audio Engine, Backup Stream Reconnect & TWS auto-disable notifications
   useEffect(() => {
     soundclubEngine.setBackupStreamResolver(resolveFreshBackupStreams);
@@ -1222,34 +1247,50 @@ export default function App() {
       if (queueIsCustomPlaylistRef.current || queueTopUpInFlightRef.current) return;
       queueTopUpInFlightRef.current = true;
 
-      void fetchSmartAutoDjExpansion(seedTrack, userTasteRef.current, queueRef.current, {
-        playedTrackIds: playedTrackIdsRef.current,
-        playedNormalizedTitles: playedNormalizedTitlesRef.current,
-        likedTracks: likedTracksRef.current,
-      })
-        .then((expanded) => {
-          if (contextId !== queueContextIdRef.current || expanded.length <= 1) return;
-          const seedSubVibe = inferTrackSubVibe(seedTrack);
+      void Promise.allSettled([
+        fetchCohesiveSmartNextCandidates(seedTrack, recentTrackIdsRef.current),
+        fetchSmartAutoDjExpansion(seedTrack, userTasteRef.current, queueRef.current, {
+          playedTrackIds: playedTrackIdsRef.current,
+          playedNormalizedTitles: playedNormalizedTitlesRef.current,
+          likedTracks: likedTracksRef.current,
+        }),
+      ])
+        .then(([smartRes, djRes]) => {
+          if (contextId !== queueContextIdRef.current) return;
+          const smartCandidates = smartRes.status === 'fulfilled' ? smartRes.value : [];
+          const djExpanded = djRes.status === 'fulfilled' ? djRes.value.slice(1) : [];
+          const mergedPool = deduplicateTracks([...smartCandidates, ...djExpanded]);
+          if (mergedPool.length === 0) return;
+
+          const seedGenre = classifyTrackMusicalProfile(seedTrack).genre;
           const curUpcoming = queueRef.current.slice(1);
-          const matchingSubVibeCount = curUpcoming.filter(
-            (t) => inferTrackSubVibe(t) === seedSubVibe
+          const matchingGenreCount = curUpcoming.filter(
+            (t) => classifyTrackMusicalProfile(t).genre === seedGenre
           ).length;
+
+          const cohesiveOrdered = buildCohesiveSmartQueue(
+            seedTrack,
+            [...curUpcoming, ...mergedPool],
+            recentTrackIdsRef.current,
+            15
+          ).slice(1);
 
           if (
             currentTrackRef.current?.id === seedTrack.id &&
             currentQueueIndexRef.current === 0 &&
-            matchingSubVibeCount < 4
+            matchingGenreCount < 4 &&
+            cohesiveOrdered.length > 0
           ) {
             const upcomingList = engineState.autoDjMixActive
-              ? sortTracksForAutoDjMix(seedTrack, expanded.slice(1))
-              : expanded.slice(1);
+              ? sortTracksForAutoDjMix(seedTrack, cohesiveOrdered)
+              : cohesiveOrdered;
             syncQueue([seedTrack, ...upcomingList]);
             return;
           }
 
           const appendedQueue = appendRecommendationsToQueueTail(
             queueRef.current,
-            expanded.slice(1),
+            buildCohesiveSmartQueue(seedTrack, mergedPool, recentTrackIdsRef.current, 12).slice(1),
             {
               playedTrackIds: playedTrackIdsRef.current,
               playedNormalizedTitles: playedNormalizedTitlesRef.current,
@@ -1303,16 +1344,12 @@ export default function App() {
       }
 
       playedTrackIdsRef.current.add(track.id);
+      pushRecentTrackId(track.id);
       const currentTitleKey = normalizeTitleDedupeKey(track.title, track.artist);
       if (currentTitleKey) {
         playedNormalizedTitlesRef.current.add(currentTitleKey);
       }
 
-      // 1. Atomic Playback Session Lock & Cancellation:
-      //    - Clear pending skip debounce timer
-      //    - Advance global playSessionIdRef
-      //    - Abort all previous stream fetch requests
-      //    - Apply smooth audio transition (2.5s auto crossfade vs 180ms linear fade-out + 250ms fade-in)
       if (skipDebounceTimerRef.current !== null) {
         window.clearTimeout(skipDebounceTimerRef.current);
         skipDebounceTimerRef.current = null;
@@ -1333,8 +1370,8 @@ export default function App() {
       };
 
       const optimisticDur = track.officialDuration || track.duration || 0;
+      const initialIntroSkipSec = extractIntroSkipSec(track.skipSegments);
 
-      // Update UI, MediaSession, and Dynamic Island atomically & synchronously in <1ms on every tap
       lastUserActionAtRef.current = Date.now();
       userActionIntentRef.current = true;
       markUserToggleAction(true);
@@ -1351,8 +1388,13 @@ export default function App() {
         isLoading: true,
         isPlaying: false,
       }));
-      const immediateCachedLyrics = getCachedLyrics(track.title, track.artist);
+      const rawImmediateLyrics = getCachedLyrics(track.title, track.artist);
+      const immediateCachedLyrics =
+        rawImmediateLyrics && initialIntroSkipSec > 0.25
+          ? shiftLyricsByIntroSkip(rawImmediateLyrics, initialIntroSkipSec)
+          : rawImmediateLyrics;
       const immediateLines = immediateCachedLyrics?.syncedLines || [];
+      let appliedIntroShift = rawImmediateLyrics ? initialIntroSkipSec : 0;
       activeTrackLyricsRef.current = immediateLines;
       activeMatchedLyricDurationRef.current = immediateCachedLyrics?.matchedDuration;
       setActiveTrackLyrics(immediateLines);
@@ -1391,14 +1433,19 @@ export default function App() {
       const executeResolveAndPlay = async () => {
         if (controller.signal.aborted || sessionId !== playSessionIdRef.current) return;
 
-        // Forward cached or live-fetched word-level lyrics boundary times & lock stream duration to lyricTrackDuration
-        const cachedLyrics = immediateCachedLyrics || getCachedLyrics(track.title, track.artist);
+        const rawCachedLyrics = getCachedLyrics(track.title, track.artist);
+        const cachedLyrics =
+          immediateCachedLyrics ||
+          (rawCachedLyrics && initialIntroSkipSec > 0.25
+            ? shiftLyricsByIntroSkip(rawCachedLyrics, initialIntroSkipSec)
+            : rawCachedLyrics);
         let lockedLyricDuration =
           cachedLyrics?.matchedDuration && cachedLyrics.matchedDuration > 45
             ? cachedLyrics.matchedDuration
             : 0;
         let lyricsReadyPromise: Promise<number> | null = null;
         if (cachedLyrics && cachedLyrics.syncedLines.length > 0) {
+          appliedIntroShift = initialIntroSkipSec;
           soundclubEngine.setTrackLyricBounds(
             track.id,
             extractLyricBoundaryTimes(cachedLyrics),
@@ -1411,34 +1458,71 @@ export default function App() {
             track.title,
             track.artist,
             controller.signal,
-            track.officialDuration || track.duration
+            track.officialDuration || track.duration,
+            initialIntroSkipSec
           )
             .then((res) => {
               if (!controller.signal.aborted && sessionId === playSessionIdRef.current) {
-                setActiveTrackLyrics(res.syncedLines || []);
-                setActiveMatchedLyricDuration(res.matchedDuration);
+                const postResolveShift = extractIntroSkipSec(currentTrackRef.current?.skipSegments);
+                const finalRes =
+                  postResolveShift > 0.25 && initialIntroSkipSec <= 0.25
+                    ? shiftLyricsByIntroSkip(res, postResolveShift)
+                    : res;
+                appliedIntroShift = Math.max(initialIntroSkipSec, postResolveShift);
+                activeTrackLyricsRef.current = finalRes.syncedLines || [];
+                setActiveTrackLyrics(finalRes.syncedLines || []);
+                setActiveMatchedLyricDuration(finalRes.matchedDuration);
                 const resolvedOfficialDur =
                   track.officialDuration && track.officialDuration > 45
                     ? track.officialDuration
-                    : res.matchedDuration && res.matchedDuration > 45
-                    ? res.matchedDuration
+                    : finalRes.matchedDuration && finalRes.matchedDuration > 45
+                    ? finalRes.matchedDuration
                     : undefined;
                 soundclubEngine.setTrackLyricBounds(
                   track.id,
-                  extractLyricBoundaryTimes(res),
+                  extractLyricBoundaryTimes(finalRes),
                   sessionId,
-                  res.syncedLines,
+                  finalRes.syncedLines,
                   resolvedOfficialDur
                 );
-                if (res.matchedDuration && res.matchedDuration > 45) {
-                  lockedLyricDuration = res.matchedDuration;
-                  return res.matchedDuration;
+                if (finalRes.matchedDuration && finalRes.matchedDuration > 45) {
+                  lockedLyricDuration = finalRes.matchedDuration;
+                  return finalRes.matchedDuration;
                 }
               }
               return 0;
             })
             .catch(() => 0);
         }
+
+        const applyPostStreamIntroShiftIfNeeded = (resolvedTrack: Track) => {
+          const resolvedShift = extractIntroSkipSec(resolvedTrack.skipSegments);
+          if (
+            resolvedShift > 0.25 &&
+            appliedIntroShift <= 0.25 &&
+            activeTrackLyricsRef.current.length > 0 &&
+            sessionId === playSessionIdRef.current
+          ) {
+            appliedIntroShift = resolvedShift;
+            const shifted = shiftLyricsByIntroSkip(
+              {
+                syncedLines: activeTrackLyricsRef.current,
+                plainLyrics: '',
+                matchedDuration: activeMatchedLyricDurationRef.current,
+              },
+              resolvedShift
+            );
+            activeTrackLyricsRef.current = shifted.syncedLines;
+            setActiveTrackLyrics(shifted.syncedLines);
+            soundclubEngine.setTrackLyricBounds(
+              resolvedTrack.id,
+              extractLyricBoundaryTimes(shifted),
+              sessionId,
+              shifted.syncedLines,
+              resolvedTrack.officialDuration || lockedLyricDuration || undefined
+            );
+          }
+        };
 
         try {
           const effectiveOfficialInitial =
@@ -1462,6 +1546,7 @@ export default function App() {
               : cachedReady;
             currentTrackRef.current = cappedReady;
             setCurrentTrack(cappedReady);
+            applyPostStreamIntroShiftIfNeeded(cappedReady);
             if (cappedReady.officialDuration && cappedReady.officialDuration > 45) {
               soundclubEngine.setTrackOfficialDuration(
                 cappedReady.id,
@@ -1474,7 +1559,6 @@ export default function App() {
             return;
           }
 
-          // Start stream resolution immediately without waiting for LRCLIB lyrics
           const effectiveOfficialDur =
             track.officialDuration && track.officialDuration > 45
               ? track.officialDuration
@@ -1506,6 +1590,7 @@ export default function App() {
             : resolved;
           currentTrackRef.current = finalTrack;
           setCurrentTrack(finalTrack);
+          applyPostStreamIntroShiftIfNeeded(finalTrack);
           if (finalOfficialDur && finalOfficialDur > 45) {
             soundclubEngine.setTrackOfficialDuration(finalTrack.id, finalOfficialDur, sessionId);
           }
@@ -1644,28 +1729,27 @@ export default function App() {
           ...homeTracksRef.current,
           ...likedTracksRef.current,
         ];
-        const smartQueueRaw = buildPersonalizedRadioQueue(track, rawPool, userTasteRef.current, {
-          isCustomPlaylist: false,
-          playedTrackIds: playedTrackIdsRef.current,
-          playedNormalizedTitles: playedNormalizedTitlesRef.current,
-          likedTracks: likedTracksRef.current,
-          maxUpcoming: 15,
-        });
+        const smartQueueRaw = buildCohesiveSmartQueue(
+          track,
+          rawPool,
+          recentTrackIdsRef.current,
+          15
+        );
         const smartQueue = engineState.autoDjMixActive
           ? [track, ...sortTracksForAutoDjMix(track, smartQueueRaw.slice(1))]
           : smartQueueRaw;
         currentQueueIndexRef.current = 0;
         syncQueue(smartQueue);
 
-        const seedSubVibe = inferTrackSubVibe(track);
-        const matchingSubVibeCount = smartQueue
+        const seedGenre = classifyTrackMusicalProfile(track).genre;
+        const matchingGenreCount = smartQueue
           .slice(1)
-          .filter((t) => inferTrackSubVibe(t) === seedSubVibe).length;
+          .filter((t) => classifyTrackMusicalProfile(t).genre === seedGenre).length;
         const hasEnoughRadioQueries =
           getRelatedGenreArtistsAndQueries(track, userTasteRef.current, likedTracksRef.current)
             .length > 0;
 
-        if (smartQueue.length - 1 < 6 || (hasEnoughRadioQueries && matchingSubVibeCount < 4)) {
+        if (smartQueue.length - 1 < 6 || matchingGenreCount < 4 || hasEnoughRadioQueries) {
           topUpQueueTailInBackground(track, queueContextIdRef.current);
         }
       }
@@ -1689,7 +1773,7 @@ export default function App() {
     ]
   );
 
-  // Zero-Wait Next-Track + Home Top-3 JSON URL Pre-Resolve (Battery-Safe, concurrency=2)
+  // Pre-resolve next track at 1200ms and push stream URL + headers natively so screen-off transitions never stop
   useEffect(() => {
     if (!currentTrack || !engineState.isPlaying) return;
 
@@ -1721,15 +1805,45 @@ export default function App() {
       if (controller.signal.aborted) return;
       const runPrewarm = () => {
         if (controller.signal.aborted) return;
-        void prewarmTracksConcurrency(targets, 2, controller.signal);
-        if (nextTrack && !getCachedLyrics(nextTrack.title, nextTrack.artist)) {
-          void fetchTrackLyrics(
-            nextTrack.title,
-            nextTrack.artist,
-            controller.signal,
-            nextTrack.officialDuration || nextTrack.duration
-          ).catch(() => {});
+        if (nextTrack) {
+          const cachedNext = getCachedPlayableTrack(nextTrack);
+          if (cachedNext?.streamUrl) {
+            void setNextTrack({
+              url: cachedNext.streamUrl,
+              title: cachedNext.title,
+              artist: cachedNext.artist,
+              artworkUrl: cachedNext.artworkUrl,
+              headers: cachedNext.streamHeaders,
+              durationSec: cachedNext.officialDuration || cachedNext.duration,
+              trackId: cachedNext.id,
+            });
+          } else {
+            void resolveTrackPlayable(nextTrack, controller.signal)
+              .then((resolvedNext) => {
+                if (controller.signal.aborted || !resolvedNext.streamUrl) return;
+                void setNextTrack({
+                  url: resolvedNext.streamUrl,
+                  title: resolvedNext.title,
+                  artist: resolvedNext.artist,
+                  artworkUrl: resolvedNext.artworkUrl,
+                  headers: resolvedNext.streamHeaders,
+                  durationSec: resolvedNext.officialDuration || resolvedNext.duration,
+                  trackId: resolvedNext.id,
+                });
+              })
+              .catch(() => {});
+          }
+          if (!getCachedLyrics(nextTrack.title, nextTrack.artist)) {
+            void fetchTrackLyrics(
+              nextTrack.title,
+              nextTrack.artist,
+              controller.signal,
+              nextTrack.officialDuration || nextTrack.duration,
+              extractIntroSkipSec(nextTrack.skipSegments)
+            ).catch(() => {});
+          }
         }
+        void prewarmTracksConcurrency(homeTracksRef.current.slice(0, 3), 2, controller.signal);
       };
 
       const win = window as Window & {
@@ -1741,7 +1855,7 @@ export default function App() {
       } else {
         fallbackTimer = window.setTimeout(runPrewarm, 0);
       }
-    }, 1000);
+    }, 1200);
 
     return () => {
       controller.abort();
@@ -1862,57 +1976,91 @@ export default function App() {
       }
 
       const activeQueue = queueRef.current;
-      if (activeQueue.length === 0) return;
+      const seedTrack = currentTrackRef.current;
+      const fallbackPool = [
+        ...personalizedTracksRef.current,
+        ...viralTracksRef.current,
+        ...homeTracksRef.current,
+        ...likedTracksRef.current,
+      ];
 
-      if (
-        fromAutoEnded &&
-        repeatModeRef.current === 'off' &&
-        queueIsCustomPlaylistRef.current &&
-        currentQueueIndexRef.current >= activeQueue.length - 1
-      ) {
-        userIntentPlayRef.current = false;
-        shouldAutoPlayRef.current = false;
-        soundclubEngine.setUserIntentPlay(false);
-        soundclubEngine.pausePlayback();
-        return;
-      }
+      let chosenTrack: Track | null = null;
+      let nextIndex = 0;
+      let shouldTopUpTail = false;
 
-      const step = resolveNextQueueStep({
-        queue: activeQueue,
-        currentTrack: currentTrackRef.current,
-        currentIndex: currentQueueIndexRef.current,
-        isCustomPlaylist: queueIsCustomPlaylistRef.current,
-        fallbackPool: [
-          ...personalizedTracksRef.current,
-          ...viralTracksRef.current,
-          ...homeTracksRef.current,
-          ...likedTracksRef.current,
-        ],
-        playedTrackIds: playedTrackIdsRef.current,
-        playedNormalizedTitles: playedNormalizedTitlesRef.current,
-      });
-      if (!step) return;
-
-      if (step.appendedFallbackTracks && step.appendedFallbackTracks.length > 0) {
-        syncQueue([...activeQueue, ...step.appendedFallbackTracks]);
-      }
-
-      if (step.didWrapReset && currentTrackRef.current) {
-        playedTrackIdsRef.current = new Set([currentTrackRef.current.id]);
-        const curKey = normalizeTitleDedupeKey(
-          currentTrackRef.current.title,
-          currentTrackRef.current.artist
+      if (queueIsCustomPlaylistRef.current || !seedTrack) {
+        if (activeQueue.length === 0) return;
+        const step = resolveNextQueueStep({
+          queue: activeQueue,
+          currentTrack: seedTrack,
+          currentIndex: currentQueueIndexRef.current,
+          isCustomPlaylist: queueIsCustomPlaylistRef.current,
+          fallbackPool,
+          playedTrackIds: playedTrackIdsRef.current,
+          playedNormalizedTitles: playedNormalizedTitlesRef.current,
+        });
+        if (!step) return;
+        if (step.appendedFallbackTracks && step.appendedFallbackTracks.length > 0) {
+          syncQueue([...activeQueue, ...step.appendedFallbackTracks]);
+        }
+        if (step.didWrapReset && seedTrack) {
+          playedTrackIdsRef.current = new Set([seedTrack.id]);
+          const curKey = normalizeTitleDedupeKey(seedTrack.title, seedTrack.artist);
+          playedNormalizedTitlesRef.current = curKey ? new Set([curKey]) : new Set();
+        }
+        chosenTrack = step.nextTrack;
+        nextIndex = step.nextIndex;
+        shouldTopUpTail = step.shouldTopUpTail;
+      } else {
+        const curIdx = currentQueueIndexRef.current;
+        const upcomingInQueue = activeQueue.slice(Math.max(0, curIdx + 1));
+        const pickedFromUpcoming = pickSmartNextTrack(
+          seedTrack,
+          upcomingInQueue,
+          recentTrackIdsRef.current
         );
-        playedNormalizedTitlesRef.current = curKey ? new Set([curKey]) : new Set();
+        if (pickedFromUpcoming) {
+          const foundIdx = activeQueue.findIndex(
+            (t, i) => i > curIdx && t.id === pickedFromUpcoming.id
+          );
+          chosenTrack = pickedFromUpcoming;
+          nextIndex = foundIdx >= 0 ? foundIdx : curIdx + 1;
+          shouldTopUpTail = activeQueue.length - 1 - nextIndex <= 4;
+        } else {
+          const pickedFromPool = pickSmartNextTrack(
+            seedTrack,
+            fallbackPool,
+            recentTrackIdsRef.current
+          );
+          if (pickedFromPool) {
+            const expandedQueue = buildCohesiveSmartQueue(
+              pickedFromPool,
+              fallbackPool,
+              recentTrackIdsRef.current,
+              15
+            );
+            syncQueue([...activeQueue, ...expandedQueue]);
+            chosenTrack = pickedFromPool;
+            nextIndex = activeQueue.length;
+            shouldTopUpTail = true;
+          } else if (activeQueue.length > 0) {
+            const wrapIdx = (curIdx + 1) % activeQueue.length;
+            chosenTrack = activeQueue[wrapIdx] || activeQueue[0];
+            nextIndex = wrapIdx;
+            shouldTopUpTail = true;
+          }
+        }
       }
+
+      if (!chosenTrack) return;
 
       const now = Date.now();
       const isRapidSkip = !fromAutoEnded && now - lastTrackDispatchAtRef.current < 150;
-      currentQueueIndexRef.current = step.nextIndex;
+      currentQueueIndexRef.current = nextIndex;
       lastTrackDispatchAtRef.current = now;
       startLockedTrackPlayback(
-        step.nextTrack,
-        step.nextTrack.preferredEffect,
+        chosenTrack,
+        chosenTrack.preferredEffect,
         isRapidSkip ? 120 : 0,
         {
           transitionMode: fromAutoEnded ? 'auto_crossfade' : 'manual',
@@ -1920,8 +2068,8 @@ export default function App() {
         }
       );
 
-      if (step.shouldTopUpTail) {
-        topUpQueueTailInBackground(step.nextTrack, queueContextIdRef.current);
+      if (shouldTopUpTail) {
+        topUpQueueTailInBackground(chosenTrack, queueContextIdRef.current);
       }
     },
     [showAudioToast, startLockedTrackPlayback, syncQueue, topUpQueueTailInBackground]
@@ -2002,6 +2150,109 @@ export default function App() {
     return () => soundclubEngine.setOnEnded(null);
   }, [handleNextTrack]);
 
+  const reconcileNativeAdvancedTrack = useCallback(
+    async (explicitSnapshot?: NativeTakeoverSnapshot | null) => {
+      if (!isNativeAndroidPlatform()) return;
+      const snapshot = explicitSnapshot ?? (await getNativeTakeoverSnapshot());
+      if (!snapshot || !snapshot.takeoverActive) return;
+
+      const cur = currentTrackRef.current;
+      const snapTitle = (snapshot.title || '').trim().toLowerCase();
+      if (!snapTitle || (cur && snapTitle === cur.title.trim().toLowerCase())) {
+        return;
+      }
+
+      const activeQueue = queueRef.current;
+      let matchedIndex = activeQueue.findIndex(
+        (t) => t.title.trim().toLowerCase() === snapTitle
+      );
+      if (matchedIndex < 0 && activeQueue.length > 0) {
+        matchedIndex = Math.min(activeQueue.length - 1, currentQueueIndexRef.current + 1);
+      }
+      const nextTrack = matchedIndex >= 0 ? activeQueue[matchedIndex] : null;
+      if (!nextTrack || (cur && nextTrack.id === cur.id)) return;
+
+      if (cur) {
+        historyStackRef.current = [...historyStackRef.current.slice(-19), cur];
+        playedTrackIdsRef.current.add(cur.id);
+      }
+      playedTrackIdsRef.current.add(nextTrack.id);
+      pushRecentTrackId(nextTrack.id);
+      currentQueueIndexRef.current = matchedIndex;
+      const newSessionId = ++playSessionIdRef.current;
+      const durSec =
+        snapshot.durationMs > 1000
+          ? Math.round(snapshot.durationMs / 1000)
+          : nextTrack.officialDuration || nextTrack.duration || 0;
+      const hydratedTrack: Track = durSec > 45
+        ? { ...nextTrack, duration: durSec, officialDuration: durSec }
+        : nextTrack;
+
+      currentTrackRef.current = hydratedTrack;
+      setCurrentTrack(hydratedTrack);
+      engineDurationRef.current = durSec;
+      engineIsLoadingRef.current = false;
+      engineIsPlayingRef.current = Boolean(snapshot.isPlaying);
+      setEngineState((prev) => ({
+        ...prev,
+        isLoading: false,
+        isPlaying: Boolean(snapshot.isPlaying),
+        currentTime: Math.max(0, (snapshot.positionMs || 0) / 1000),
+        duration: durSec || prev.duration,
+      }));
+      syncMediaSessionMetadata(hydratedTrack, Boolean(snapshot.isPlaying));
+
+      const cachedLyric = getCachedLyrics(hydratedTrack.title, hydratedTrack.artist);
+      if (cachedLyric) {
+        const shifted = shiftLyricsByIntroSkip(
+          cachedLyric,
+          extractIntroSkipSec(hydratedTrack.skipSegments)
+        );
+        activeTrackLyricsRef.current = shifted.syncedLines;
+        activeMatchedLyricDurationRef.current = shifted.matchedDuration;
+        setActiveTrackLyrics(shifted.syncedLines);
+        setActiveMatchedLyricDuration(shifted.matchedDuration);
+        soundclubEngine.setTrackLyricBounds(
+          hydratedTrack.id,
+          extractLyricBoundaryTimes(shifted),
+          newSessionId,
+          shifted.syncedLines,
+          durSec > 45 ? durSec : undefined
+        );
+      } else {
+        activeTrackLyricsRef.current = [];
+        setActiveTrackLyrics([]);
+        void fetchTrackLyrics(
+          hydratedTrack.title,
+          hydratedTrack.artist,
+          undefined,
+          durSec > 20 ? durSec : undefined,
+          extractIntroSkipSec(hydratedTrack.skipSegments)
+        )
+          .then((res) => {
+            if (currentTrackRef.current?.id === hydratedTrack.id) {
+              activeTrackLyricsRef.current = res.syncedLines || [];
+              setActiveTrackLyrics(res.syncedLines || []);
+              setActiveMatchedLyricDuration(res.matchedDuration);
+              soundclubEngine.setTrackLyricBounds(
+                hydratedTrack.id,
+                extractLyricBoundaryTimes(res),
+                newSessionId,
+                res.syncedLines,
+                durSec > 45 ? durSec : res.matchedDuration
+              );
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (activeQueue.length - 1 - matchedIndex <= 4 && !queueIsCustomPlaylistRef.current) {
+        topUpQueueTailInBackground(hydratedTrack, queueContextIdRef.current);
+      }
+    },
+    [pushRecentTrackId, topUpQueueTailInBackground]
+  );
+
   // Native MediaSession + Android Foreground MusicPlaybackService integration for Lock Screen, Notification & Background Survival
   useEffect(() => {
     const handlers = {
@@ -2045,6 +2296,9 @@ export default function App() {
         soundclubEngine.pausePlayback();
         stopNativePlaybackService();
       },
+      onNativeTrackAdvanced: () => {
+        void reconcileNativeAdvancedTrack().then(() => soundclubEngine.syncFromNativeSnapshot());
+      },
     };
     const unsubWebMedia = registerMediaSessionHandlers(handlers);
     const unsubNativeMedia = registerNativeMediaActionHandlers(handlers);
@@ -2052,7 +2306,7 @@ export default function App() {
       unsubWebMedia();
       unsubNativeMedia();
     };
-  }, [handleTogglePlay, handleNextTrack, handlePrevTrack]);
+  }, [handleTogglePlay, handleNextTrack, handlePrevTrack, reconcileNativeAdvancedTrack]);
 
   useEffect(() => {
     syncMediaSessionMetadata(currentTrack, engineState.isPlaying);
@@ -2075,6 +2329,7 @@ export default function App() {
       playSessionId: playSessionIdRef.current,
       nextTrack,
       nextStreamUrl: nextCached?.streamUrl || '',
+      nextHeaders: nextCached?.streamHeaders,
       force: true,
     });
   }, [
@@ -2092,6 +2347,13 @@ export default function App() {
       if (!track) return;
       const clock = soundclubEngine.getLiveLyricsClock();
       const dur = engineState.duration > 0 ? engineState.duration : track.duration || 0;
+      const idx = queueRef.current.findIndex((t) => t.id === track.id);
+      const nextItem =
+        idx >= 0 && queueRef.current[idx + 1]
+          ? queueRef.current[idx + 1]
+          : null;
+      const nextTrack = nextItem && nextItem.id !== track.id ? nextItem : null;
+      const nextCached = nextTrack ? getCachedPlayableTrack(nextTrack) : null;
       if (clock.isPlaying) {
         syncMediaSessionMetadata(track, true);
         syncMediaSessionPosition(dur, clock.time, clock.playbackRate);
@@ -2104,15 +2366,18 @@ export default function App() {
           playbackSpeed: clock.playbackRate,
           deviceLabel: engineDeviceLabelRef.current,
           playSessionId: playSessionIdRef.current,
+          nextTrack,
+          nextStreamUrl: nextCached?.streamUrl || '',
+          nextHeaders: nextCached?.streamHeaders,
           force: true,
         });
       }
       if (document.visibilityState === 'visible') {
-        void soundclubEngine.syncFromNativeSnapshot();
+        void reconcileNativeAdvancedTrack().then(() => soundclubEngine.syncFromNativeSnapshot());
       }
     };
     const handleNativeResume = () => {
-      void soundclubEngine.syncFromNativeSnapshot();
+      void reconcileNativeAdvancedTrack().then(() => soundclubEngine.syncFromNativeSnapshot());
     };
     document.addEventListener('visibilitychange', syncBackgroundMediaSession);
     window.addEventListener('blur', syncBackgroundMediaSession);
@@ -2122,7 +2387,7 @@ export default function App() {
       window.removeEventListener('blur', syncBackgroundMediaSession);
       window.removeEventListener('soundway:resume', handleNativeResume);
     };
-  }, [engineState.duration]);
+  }, [engineState.duration, reconcileNativeAdvancedTrack]);
 
   const renderPipWindowContent = useCallback(
     (pipWin: Window) => {

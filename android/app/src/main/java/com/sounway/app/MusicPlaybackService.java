@@ -57,13 +57,16 @@ import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.view.animation.AccelerateDecelerateInterpolator;
-import android.view.animation.OvershootInterpolator;
+import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -111,6 +114,7 @@ public class MusicPlaybackService extends Service {
     public static final String ACTION_APP_FOREGROUNDED = "com.sounway.app.action.APP_FOREGROUNDED";
     public static final String ACTION_APP_BACKGROUNDED = "com.sounway.app.action.APP_BACKGROUNDED";
     public static final String ACTION_REFRESH_OVERLAY = "com.sounway.app.action.REFRESH_OVERLAY";
+    public static final String ACTION_SET_NEXT_TRACK = "com.sounway.app.action.SET_NEXT_TRACK";
     public static final String ACTION_STOP = "com.sounway.app.action.STOP";
 
     public static final String EXTRA_TITLE = "title";
@@ -144,6 +148,7 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_NEXT_ARTWORK_URL = "nextArtworkUrl";
     public static final String EXTRA_NEXT_STREAM_URL = "nextStreamUrl";
     public static final String EXTRA_NEXT_DURATION_MS = "nextDurationMs";
+    public static final String EXTRA_NEXT_HEADERS = "nextHeaders";
 
     private static final int DEFAULT_ISLAND_OFFSET_DP = 0;
     private static final int MIN_ISLAND_OFFSET_DP = -12;
@@ -318,23 +323,27 @@ public class MusicPlaybackService extends Service {
     private String nextArtworkUrl = "";
     private String nextStreamUrl = "";
     private long nextDurationMs = 0L;
+    private final Map<String, String> nextStreamHeaders = new HashMap<>();
 
     private String loadedArtworkUrl = "";
     private Bitmap cachedArtworkBitmap = null;
     private Bitmap defaultLauncherBitmap = null;
     private boolean foregroundStarted = false;
 
-    // Compact outside-app Dynamic Island pill
-    private View overlayPillView;
+    // Unified single-window hardware-layer Dynamic Island container hosting compact pill & expanded card
+    private FrameLayout islandRootContainer;
+    private WindowManager.LayoutParams islandRootLp;
+    private boolean overlayAttached = false;
+    private boolean isIslandExpanded = false;
+
+    // Compact pill child views
+    private LinearLayout overlayPillView;
     private ImageView overlayArtView;
     private TextView overlayLineView;
     private BarEqualizerView overlayEqView;
-    private WindowManager.LayoutParams overlayPillLp;
-    private boolean overlayAttached = false;
 
-    // Expanded outside-app Dynamic Island card + full-screen outside-tap backdrop
-    private View expandedBackdropView;
-    private View expandedCardView;
+    // Expanded card child views
+    private LinearLayout expandedCardView;
     private ImageView expandedArtView;
     private TextView expandedTitleView;
     private TextView expandedArtistView;
@@ -344,13 +353,23 @@ public class MusicPlaybackService extends Service {
     private ImageButton expandedNextBtn;
     private TextView expandedCurrentLyricView;
     private TextView expandedNextLyricView;
-    private WindowManager.LayoutParams expandedCardLp;
     @Nullable
     private GradientDrawable expandedCardBg;
     @Nullable
     private ValueAnimator islandAnim;
     private boolean isCollapsingIsland = false;
     private boolean expandedAttached = false;
+
+    private static final long ISLAND_AUTO_COLLAPSE_IDLE_MS = 4000L;
+    private final Handler autoCollapseHandler = new Handler(Looper.getMainLooper());
+    private final Runnable autoCollapseRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isIslandExpanded && !isCollapsingIsland) {
+                collapseOutsideAppOverlay();
+            }
+        }
+    };
 
     private static final long GAME_WATCHDOG_INTERVAL_MS = 1000L;
     private boolean gameWatchdogRunning = false;
@@ -662,6 +681,8 @@ public class MusicPlaybackService extends Service {
             updateOutsideAppOverlay();
         } else if (ACTION_REFRESH_OVERLAY.equals(action)) {
             updateOutsideAppOverlay();
+        } else if (ACTION_SET_NEXT_TRACK.equals(action)) {
+            applySetNextTrackIntent(intent);
         } else if (ACTION_STOP.equals(action)) {
             ensureForegroundStarted();
             handleUserStopAction();
@@ -685,6 +706,53 @@ public class MusicPlaybackService extends Service {
                 }
             }
         } catch (Exception ignored) {}
+    }
+
+    private void applyNextStreamHeadersJson(@Nullable String headersJson) {
+        nextStreamHeaders.clear();
+        if (headersJson == null || headersJson.trim().isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject(headersJson);
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = obj.optString(k, "");
+                if (k != null && !k.trim().isEmpty() && v != null && !v.trim().isEmpty()) {
+                    nextStreamHeaders.put(k.trim(), v.trim());
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void applySetNextTrackIntent(Intent intent) {
+        String nStream = intent.getStringExtra(EXTRA_NEXT_STREAM_URL);
+        if (!isValidStreamUrl(nStream)) {
+            nStream = intent.getStringExtra(EXTRA_STREAM_URL);
+        }
+        if (!isValidStreamUrl(nStream)) return;
+
+        String nTitle = intent.getStringExtra(EXTRA_NEXT_TITLE);
+        if (nTitle == null || nTitle.isEmpty()) nTitle = intent.getStringExtra(EXTRA_TITLE);
+        String nArtist = intent.getStringExtra(EXTRA_NEXT_ARTIST);
+        if (nArtist == null || nArtist.isEmpty()) nArtist = intent.getStringExtra(EXTRA_ARTIST);
+        String nArtwork = intent.getStringExtra(EXTRA_NEXT_ARTWORK_URL);
+        if (nArtwork == null || nArtwork.isEmpty()) nArtwork = intent.getStringExtra(EXTRA_ARTWORK_URL);
+        long nDur = Math.max(
+            0L,
+            intent.getLongExtra(EXTRA_NEXT_DURATION_MS, intent.getLongExtra(EXTRA_DURATION_MS, 0L))
+        );
+        String nHeaders = intent.getStringExtra(EXTRA_NEXT_HEADERS);
+        if (nHeaders == null || nHeaders.trim().isEmpty()) {
+            nHeaders = intent.getStringExtra(EXTRA_HEADERS);
+        }
+
+        nextTitle = nTitle != null ? nTitle : "";
+        nextArtist = nArtist != null ? nArtist : "";
+        nextArtworkUrl = nArtwork != null ? nArtwork : "";
+        nextStreamUrl = nStream.trim();
+        nextDurationMs = nDur;
+        applyNextStreamHeadersJson(nHeaders);
+        persistCurrentTrackState();
     }
 
     private void applyPlayNativeIntent(Intent intent) {
@@ -735,6 +803,7 @@ public class MusicPlaybackService extends Service {
         nextArtworkUrl = nArtwork != null ? nArtwork : "";
         nextStreamUrl = nStream != null ? nStream : "";
         nextDurationMs = nDur;
+        applyNextStreamHeadersJson(intent.getStringExtra(EXTRA_NEXT_HEADERS));
 
         streamCandidates.clear();
         if (isValidStreamUrl(streamUrl)) {
@@ -929,18 +998,29 @@ public class MusicPlaybackService extends Service {
             }
             currentSpeed = speed;
         }
-        nextTitle = nTitle != null ? nTitle : "";
-        nextArtist = nArtist != null ? nArtist : "";
-        nextArtworkUrl = nArtwork != null ? nArtwork : "";
-        nextStreamUrl = nStream != null ? nStream : "";
-        nextDurationMs = nDur;
+        if (isValidStreamUrl(nStream)) {
+            nextTitle = nTitle != null ? nTitle : "";
+            nextArtist = nArtist != null ? nArtist : "";
+            nextArtworkUrl = nArtwork != null ? nArtwork : "";
+            nextStreamUrl = nStream.trim();
+            nextDurationMs = nDur;
+            String nHeaders = intent.getStringExtra(EXTRA_NEXT_HEADERS);
+            if (nHeaders != null && !nHeaders.trim().isEmpty()) {
+                applyNextStreamHeadersJson(nHeaders);
+            }
+        } else if (nTitle != null && !nTitle.isEmpty() && !isValidStreamUrl(nextStreamUrl)) {
+            nextTitle = nTitle;
+            nextArtist = nArtist != null ? nArtist : "";
+            nextArtworkUrl = nArtwork != null ? nArtwork : "";
+            nextDurationMs = nDur;
+        }
 
         persistCurrentTrackState();
 
         if (!takeoverActive && isPlaying) {
             acquireLocks();
             requestAudioFocus();
-        } else if (!isPlaying) {
+        } else if (!takeoverActive && !isPlaying && !isLoading && !playbackWanted) {
             releaseLocks();
         }
 
@@ -1027,7 +1107,6 @@ public class MusicPlaybackService extends Service {
                     playbackBaselinePosMs = safeGetNativePosition();
                     isPlaying = false;
                     isLoading = true;
-                    releaseLocks();
                     startPositionTicker();
                     scheduleAdvanceTimeout(nativePlayerSeq, nativePlayer, playbackBaselinePosMs);
                     updateMediaSessionAndNotification();
@@ -1472,9 +1551,9 @@ public class MusicPlaybackService extends Service {
             }
             cancelPrepareTimeout();
             stopPositionTicker();
-            releaseLocks();
             releaseNativePlayerOnly();
             if (!tryNextBackupStream(expectedStartMs)) {
+                releaseLocks();
                 isPlaying = false;
                 isLoading = false;
                 updateMediaSessionAndNotification();
@@ -1603,9 +1682,9 @@ public class MusicPlaybackService extends Service {
                 int dur = player.getDuration();
                 if (dur > 0 && dur < 70_000) {
                     nativePlayerPrepared = false;
-                    releaseLocks();
                     releaseNativePlayerOnly();
                     if (!tryNextBackupStream(startPositionMs)) {
+                        releaseLocks();
                         isPlaying = false;
                         isLoading = false;
                         updateMediaSessionAndNotification();
@@ -1672,15 +1751,19 @@ public class MusicPlaybackService extends Service {
                 if (seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) return;
                 cancelAdvanceTimeout();
                 stopPositionTicker();
+                if (isValidStreamUrl(nextStreamUrl)) {
+                    acquireLocks();
+                    advanceToNextTrackNatively();
+                    return;
+                }
                 isPlaying = false;
                 isLoading = false;
-                releaseLocks();
                 emitStateToBridge("ENDED", null);
                 if (hasActiveActionListeners()) {
+                    acquireLocks();
                     dispatchMediaAction("ended", 0L);
-                } else if (isValidStreamUrl(nextStreamUrl)) {
-                    advanceToNextTrackNatively();
                 } else {
+                    releaseLocks();
                     playbackWanted = false;
                     lastPositionMs = 0L;
                     updateMediaSessionAndNotification();
@@ -1694,10 +1777,10 @@ public class MusicPlaybackService extends Service {
                 cancelAdvanceTimeout();
                 nativePlayerPrepared = false;
                 stopPositionTicker();
-                releaseLocks();
                 if (tryNextBackupStream(startPositionMs)) {
                     return true;
                 }
+                releaseLocks();
                 isPlaying = false;
                 isLoading = false;
                 updateMediaSessionAndNotification();
@@ -1716,9 +1799,9 @@ public class MusicPlaybackService extends Service {
                     return;
                 }
                 stopPositionTicker();
-                releaseLocks();
                 releaseNativePlayerOnly();
                 if (!tryNextBackupStream(expectedStartMs)) {
+                    releaseLocks();
                     isPlaying = false;
                     isLoading = false;
                     updateMediaSessionAndNotification();
@@ -1731,8 +1814,8 @@ public class MusicPlaybackService extends Service {
             cancelPrepareTimeout();
             cancelAdvanceTimeout();
             nativePlayerPrepared = false;
-            releaseLocks();
             if (!tryNextBackupStream(startPositionMs)) {
+                releaseLocks();
                 isPlaying = false;
                 isLoading = false;
                 updateMediaSessionAndNotification();
@@ -1756,13 +1839,20 @@ public class MusicPlaybackService extends Service {
 
     private void advanceToNextTrackNatively() {
         if (!isValidStreamUrl(nextStreamUrl)) return;
+        acquireLocks();
         currentTitle = !nextTitle.isEmpty() ? nextTitle : "Soundway";
         currentArtist = !nextArtist.isEmpty() ? nextArtist : "Pemutar Musik";
         currentArtworkUrl = nextArtworkUrl;
         currentStreamUrl = nextStreamUrl;
         currentDurationMs = nextDurationMs;
+        currentStreamHeaders.clear();
+        if (!nextStreamHeaders.isEmpty()) {
+            currentStreamHeaders.putAll(nextStreamHeaders);
+        }
+        nextStreamHeaders.clear();
         currentLyricLine = "";
         nextLyricLine = "";
+        currentLyricWord = "";
         lastPositionMs = 0L;
         lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
         nextTitle = "";
@@ -1778,6 +1868,7 @@ public class MusicPlaybackService extends Service {
         updateMediaSessionAndNotification();
         loadArtworkAsyncIfNeeded(currentArtworkUrl);
         updateOutsideAppOverlay();
+        dispatchMediaAction("nativeTrackAdvanced", 0L);
     }
 
     private void pauseNativeTakeoverPlayback() {
@@ -2246,14 +2337,27 @@ public class MusicPlaybackService extends Service {
             if (shouldHideOverlayForGameOrFullscreen()) {
                 if (!overlayHiddenForGame) {
                     overlayHiddenForGame = true;
+                    autoCollapseHandler.removeCallbacks(autoCollapseRunnable);
                     if (overlayEqView != null) {
                         overlayEqView.setPlaying(false);
                     }
-                    if (overlayPillView != null) {
-                        overlayPillView.setVisibility(View.GONE);
+                    if (expandedEqView != null) {
+                        expandedEqView.setPlaying(false);
                     }
-                    if (expandedAttached) {
-                        removeExpandedCardOnly();
+                    if (islandRootContainer != null) {
+                        islandRootContainer.setVisibility(View.GONE);
+                    }
+                    if (isIslandExpanded || expandedAttached) {
+                        isIslandExpanded = false;
+                        expandedAttached = false;
+                        if (expandedCardView != null) {
+                            expandedCardView.setVisibility(View.GONE);
+                            expandedCardView.setAlpha(0f);
+                        }
+                        if (overlayPillView != null) {
+                            overlayPillView.setVisibility(View.VISIBLE);
+                            overlayPillView.setAlpha(1f);
+                        }
                     }
                 }
                 return;
@@ -2261,20 +2365,19 @@ public class MusicPlaybackService extends Service {
 
             if (overlayHiddenForGame) {
                 overlayHiddenForGame = false;
-                if (overlayPillView != null) {
-                    overlayPillView.setVisibility(View.VISIBLE);
+                if (islandRootContainer != null) {
+                    islandRootContainer.setVisibility(View.VISIBLE);
                 }
-            }
-
-            if (expandedAttached) {
-                syncExpandedCardViews();
-                return;
             }
 
             if (!overlayAttached) {
                 attachOutsideAppOverlay();
             }
-            syncCompactPillViews();
+            if (isIslandExpanded || expandedAttached) {
+                syncExpandedCardViews();
+            } else {
+                syncCompactPillViews();
+            }
         };
 
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -2417,14 +2520,52 @@ public class MusicPlaybackService extends Service {
         }
     }
 
+    private Interpolator createIslandSpringInterpolator() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            return new PathInterpolator(0.22f, 1f, 0.36f, 1f);
+        }
+        return new FastOutSlowInInterpolator();
+    }
+
+    private void cancelAutoCollapseTimer() {
+        autoCollapseHandler.removeCallbacks(autoCollapseRunnable);
+    }
+
+    private void resetAutoCollapseTimer() {
+        autoCollapseHandler.removeCallbacks(autoCollapseRunnable);
+        if (isIslandExpanded && !isCollapsingIsland) {
+            autoCollapseHandler.postDelayed(autoCollapseRunnable, ISLAND_AUTO_COLLAPSE_IDLE_MS);
+        }
+    }
+
+    private int resolveExpandedCardWidthPx() {
+        int screenWidth = getResources().getDisplayMetrics().widthPixels;
+        return Math.max(dp(280), screenWidth - dp(28));
+    }
+
     private void attachOutsideAppOverlay() {
-        if (overlayAttached || expandedAttached || windowManager == null) return;
+        if (overlayAttached || windowManager == null) return;
         try {
+            FrameLayout root = new FrameLayout(this);
+            root.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            root.setClipChildren(false);
+            root.setClipToPadding(false);
+
+            final int pillWidthPx = resolveOverlayWidthPx();
+            final int pillHeightPx = resolveOverlayHeightPx();
+            final int cardWidthPx = resolveExpandedCardWidthPx();
+
             LinearLayout pill = new LinearLayout(this);
             pill.setOrientation(LinearLayout.HORIZONTAL);
             pill.setGravity(Gravity.CENTER_VERTICAL);
             pill.setPadding(dp(8), 0, dp(8), 0);
             pill.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            FrameLayout.LayoutParams pillFrameLp = new FrameLayout.LayoutParams(
+                pillWidthPx,
+                pillHeightPx,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL
+            );
+            pill.setLayoutParams(pillFrameLp);
 
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(Color.parseColor("#0B0B0E"));
@@ -2474,17 +2615,242 @@ public class MusicPlaybackService extends Service {
             pill.addView(art);
             pill.addView(lineTv);
             pill.addView(miniEq);
-
-            // Tapping compact pill outside app MUST NOT launch MainActivity; toggle expanded card instead
             pill.setOnClickListener(v -> expandOutsideAppOverlay());
+
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(14), dp(14), dp(14), dp(14));
+            card.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            card.setClickable(true);
+            card.setVisibility(View.GONE);
+            card.setAlpha(0f);
+            FrameLayout.LayoutParams cardFrameLp = new FrameLayout.LayoutParams(
+                cardWidthPx,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL
+            );
+            card.setLayoutParams(cardFrameLp);
+            card.setOnClickListener(v -> resetAutoCollapseTimer());
+
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setColor(Color.parseColor("#141417"));
+            cardBg.setCornerRadius(dp(28));
+            cardBg.setStroke(dp(1), Color.parseColor("#2A2A30"));
+            card.setBackground(cardBg);
+
+            LinearLayout headerRow = new LinearLayout(this);
+            headerRow.setOrientation(LinearLayout.HORIZONTAL);
+            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+            headerRow.setClickable(true);
+            headerRow.setOnClickListener(v -> openMainActivityFromIsland());
+            headerRow.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ));
+
+            ImageView expArt = new ImageView(this);
+            LinearLayout.LayoutParams expArtLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+            expArt.setLayoutParams(expArtLp);
+            expArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            expArt.setClickable(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                expArt.setClipToOutline(true);
+                expArt.setOutlineProvider(new ViewOutlineProvider() {
+                    @Override
+                    public void getOutline(View view, Outline outline) {
+                        outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
+                    }
+                });
+            }
+            if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
+                expArt.setImageBitmap(cachedArtworkBitmap);
+            }
+            expArt.setOnClickListener(v -> openMainActivityFromIsland());
+
+            LinearLayout metaCol = new LinearLayout(this);
+            metaCol.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            );
+            metaLp.setMarginStart(dp(12));
+            metaLp.setMarginEnd(dp(10));
+            metaCol.setLayoutParams(metaLp);
+            metaCol.setClickable(true);
+            metaCol.setOnClickListener(v -> openMainActivityFromIsland());
+
+            TextView titleTv = new TextView(this);
+            titleTv.setTextColor(Color.parseColor("#FFFFFF"));
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+            titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+            titleTv.setSingleLine(true);
+            titleTv.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+            titleTv.setMarqueeRepeatLimit(-1);
+            titleTv.setHorizontallyScrolling(true);
+            titleTv.setSelected(true);
+
+            TextView artistTv = new TextView(this);
+            LinearLayout.LayoutParams artistLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            artistLp.topMargin = dp(2);
+            artistTv.setLayoutParams(artistLp);
+            artistTv.setTextColor(Color.parseColor("#A0A0A8"));
+            artistTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            artistTv.setSingleLine(true);
+            artistTv.setEllipsize(TextUtils.TruncateAt.END);
+
+            metaCol.addView(titleTv);
+            metaCol.addView(artistTv);
+
+            BarEqualizerView eqView = new BarEqualizerView(this, 5);
+            LinearLayout.LayoutParams expEqLp = new LinearLayout.LayoutParams(dp(24), dp(18));
+            eqView.setLayoutParams(expEqLp);
+
+            headerRow.addView(expArt);
+            headerRow.addView(metaCol);
+            headerRow.addView(eqView);
+
+            LinearLayout controlPill = new LinearLayout(this);
+            controlPill.setOrientation(LinearLayout.HORIZONTAL);
+            controlPill.setGravity(Gravity.CENTER_VERTICAL);
+            controlPill.setPadding(dp(12), dp(10), dp(10), dp(10));
+            controlPill.setClickable(true);
+            controlPill.setOnClickListener(v -> resetAutoCollapseTimer());
+            LinearLayout.LayoutParams controlLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            controlLp.topMargin = dp(12);
+            controlPill.setLayoutParams(controlLp);
+
+            GradientDrawable controlBg = new GradientDrawable();
+            controlBg.setColor(Color.parseColor("#1E1E23"));
+            controlBg.setCornerRadius(dp(20));
+            controlPill.setBackground(controlBg);
+
+            ImageView hpIcon = new ImageView(this);
+            hpIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(16), dp(16)));
+            hpIcon.setImageDrawable(createHeadphoneDrawable(Color.parseColor("#E4E4E7"), dp(16)));
+
+            TextView deviceTv = new TextView(this);
+            LinearLayout.LayoutParams devLp = new LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            );
+            devLp.setMarginStart(dp(8));
+            devLp.setMarginEnd(dp(8));
+            deviceTv.setLayoutParams(devLp);
+            deviceTv.setTextColor(Color.parseColor("#E4E4E7"));
+            deviceTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            deviceTv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            deviceTv.setSingleLine(true);
+            deviceTv.setEllipsize(TextUtils.TruncateAt.END);
+
+            ImageButton playBtn = new ImageButton(this);
+            LinearLayout.LayoutParams playBtnLp = new LinearLayout.LayoutParams(dp(42), dp(42));
+            playBtn.setLayoutParams(playBtnLp);
+            GradientDrawable whiteCircle = new GradientDrawable();
+            whiteCircle.setShape(GradientDrawable.OVAL);
+            whiteCircle.setColor(Color.parseColor("#FFFFFF"));
+            playBtn.setBackground(whiteCircle);
+            playBtn.setPadding(0, 0, 0, 0);
+            playBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            playBtn.setClickable(true);
+            playBtn.setFocusable(true);
+            playBtn.setOnClickListener(v -> {
+                resetAutoCollapseTimer();
+                togglePlayPause();
+            });
+
+            ImageButton nextBtn = new ImageButton(this);
+            LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+            nextLp.setMarginStart(dp(8));
+            nextBtn.setLayoutParams(nextLp);
+            GradientDrawable darkCircle = new GradientDrawable();
+            darkCircle.setShape(GradientDrawable.OVAL);
+            darkCircle.setColor(Color.parseColor("#2C2C33"));
+            nextBtn.setBackground(darkCircle);
+            nextBtn.setPadding(0, 0, 0, 0);
+            nextBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            nextBtn.setImageDrawable(createNextDrawable(Color.WHITE, dp(14)));
+            nextBtn.setContentDescription("Lagu berikutnya");
+            nextBtn.setClickable(true);
+            nextBtn.setFocusable(true);
+            nextBtn.setOnClickListener(v -> {
+                resetAutoCollapseTimer();
+                skipNext();
+            });
+
+            controlPill.addView(hpIcon);
+            controlPill.addView(deviceTv);
+            controlPill.addView(playBtn);
+            controlPill.addView(nextBtn);
+
+            LinearLayout lyricsBox = new LinearLayout(this);
+            lyricsBox.setOrientation(LinearLayout.VERTICAL);
+            lyricsBox.setPadding(dp(14), dp(12), dp(14), dp(12));
+            lyricsBox.setClickable(true);
+            lyricsBox.setOnClickListener(v -> resetAutoCollapseTimer());
+            LinearLayout.LayoutParams lyricsBoxLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            lyricsBoxLp.topMargin = dp(10);
+            lyricsBox.setLayoutParams(lyricsBoxLp);
+
+            GradientDrawable lyricsBg = new GradientDrawable();
+            lyricsBg.setColor(Color.parseColor("#1E1E23"));
+            lyricsBg.setCornerRadius(dp(20));
+            lyricsBox.setBackground(lyricsBg);
+
+            TextView curLyricTv = new TextView(this);
+            curLyricTv.setTextColor(Color.parseColor("#FFFFFF"));
+            curLyricTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            curLyricTv.setTypeface(Typeface.DEFAULT_BOLD);
+            curLyricTv.setMaxLines(2);
+            curLyricTv.setEllipsize(TextUtils.TruncateAt.END);
+
+            TextView nextLyricTv = new TextView(this);
+            LinearLayout.LayoutParams nextLyricLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            nextLyricLp.topMargin = dp(4);
+            nextLyricTv.setLayoutParams(nextLyricLp);
+            nextLyricTv.setTextColor(Color.parseColor("#8E8E98"));
+            nextLyricTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            nextLyricTv.setMaxLines(2);
+            nextLyricTv.setEllipsize(TextUtils.TruncateAt.END);
+
+            lyricsBox.addView(curLyricTv);
+            lyricsBox.addView(nextLyricTv);
+
+            card.addView(headerRow);
+            card.addView(controlPill);
+            card.addView(lyricsBox);
+
+            root.addView(card);
+            root.addView(pill);
+
+            root.setOnTouchListener((v, ev) -> {
+                if (isIslandExpanded && ev != null && ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+                    collapseOutsideAppOverlay();
+                    return true;
+                }
+                return false;
+            });
 
             int windowType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 : WindowManager.LayoutParams.TYPE_PHONE;
 
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                resolveOverlayWidthPx(),
-                resolveOverlayHeightPx(),
+                pillWidthPx,
+                pillHeightPx,
                 windowType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -2499,341 +2865,147 @@ public class MusicPlaybackService extends Service {
             lp.y = resolveOverlayTopPx();
 
             pill.setAlpha(0f);
-            windowManager.addView(pill, lp);
+            windowManager.addView(root, lp);
+
+            islandRootContainer = root;
+            islandRootLp = lp;
             overlayPillView = pill;
             overlayArtView = art;
             overlayLineView = lineTv;
             overlayEqView = miniEq;
-            overlayPillLp = lp;
+
+            expandedCardView = card;
+            expandedArtView = expArt;
+            expandedTitleView = titleTv;
+            expandedArtistView = artistTv;
+            expandedEqView = eqView;
+            expandedDeviceView = deviceTv;
+            expandedPlayBtn = playBtn;
+            expandedNextBtn = nextBtn;
+            expandedCurrentLyricView = curLyricTv;
+            expandedNextLyricView = nextLyricTv;
+            expandedCardBg = cardBg;
+
             overlayAttached = true;
+            isIslandExpanded = false;
+            expandedAttached = false;
             syncCompactPillViews();
-            pill.animate().alpha(1f).setDuration(140L).start();
+            pill.animate().alpha(1f).setDuration(160L).start();
         } catch (Exception ignored) {
             overlayAttached = false;
+            isIslandExpanded = false;
+            expandedAttached = false;
         }
     }
 
     private void expandOutsideAppOverlay() {
         Runnable doExpand = () -> {
-            if (windowManager == null || expandedAttached || appInForeground || isScreenOff) return;
+            if (windowManager == null || appInForeground || isScreenOff) return;
+            if (!overlayAttached || islandRootContainer == null || islandRootLp == null || expandedCardView == null) {
+                attachOutsideAppOverlay();
+                if (!overlayAttached || islandRootContainer == null || islandRootLp == null || expandedCardView == null) {
+                    return;
+                }
+            }
+            if (isIslandExpanded && !isCollapsingIsland) {
+                resetAutoCollapseTimer();
+                return;
+            }
             if (islandAnim != null) {
                 islandAnim.cancel();
                 islandAnim = null;
             }
             isCollapsingIsland = false;
-            removeCompactPillOnly();
+            isIslandExpanded = true;
+            expandedAttached = true;
+
+            final LinearLayout card = expandedCardView;
+            final LinearLayout pill = overlayPillView;
+            final GradientDrawable cardBg = expandedCardBg;
+            final int cardWidth = resolveExpandedCardWidthPx();
+            final float pillWidth = (float) resolveOverlayWidthPx();
+            final float pillHeight = (float) resolveOverlayHeightPx();
+            final float startScaleX = Math.max(0.35f, Math.min(0.95f, pillWidth / Math.max(1f, cardWidth)));
+
+            islandRootLp.width = cardWidth;
+            islandRootLp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            islandRootLp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+            islandRootLp.y = resolveOverlayTopPx();
             try {
-                int windowType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    : WindowManager.LayoutParams.TYPE_PHONE;
+                windowManager.updateViewLayout(islandRootContainer, islandRootLp);
+            } catch (Exception ignored) {}
 
-                View backdrop = new View(this);
-                backdrop.setBackgroundColor(Color.TRANSPARENT);
-                backdrop.setOnClickListener(v -> collapseOutsideAppOverlay());
-                WindowManager.LayoutParams backdropLp = new WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    windowType,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT
-                );
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    backdropLp.layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                }
-                backdropLp.gravity = Gravity.TOP | Gravity.START;
-                windowManager.addView(backdrop, backdropLp);
+            syncExpandedCardViews();
 
-                LinearLayout card = new LinearLayout(this);
-                card.setOrientation(LinearLayout.VERTICAL);
-                card.setPadding(dp(14), dp(14), dp(14), dp(14));
-                card.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-                card.setClickable(true);
-                card.setOnClickListener(v -> {});
+            card.setVisibility(View.VISIBLE);
+            card.setPivotX(cardWidth * 0.5f);
+            card.setPivotY(0f);
+            card.setScaleX(startScaleX);
+            card.setScaleY(0.24f);
+            card.setTranslationY(-dp(4));
+            card.setAlpha(0f);
 
-                GradientDrawable cardBg = new GradientDrawable();
-                cardBg.setColor(Color.parseColor("#141417"));
-                cardBg.setCornerRadius(dp(17));
-                cardBg.setStroke(dp(1), Color.parseColor("#2A2A30"));
-                card.setBackground(cardBg);
+            if (pill != null) {
+                pill.setVisibility(View.VISIBLE);
+                pill.setAlpha(1f);
+                pill.setScaleX(1f);
+                pill.setScaleY(1f);
+            }
 
-                LinearLayout headerRow = new LinearLayout(this);
-                headerRow.setOrientation(LinearLayout.HORIZONTAL);
-                headerRow.setGravity(Gravity.CENTER_VERTICAL);
-                headerRow.setClickable(true);
-                headerRow.setOnClickListener(v -> openMainActivityFromIsland());
-                headerRow.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ));
-
-                ImageView art = new ImageView(this);
-                LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-                art.setLayoutParams(artLp);
-                art.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                art.setClickable(true);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    art.setClipToOutline(true);
-                    art.setOutlineProvider(new ViewOutlineProvider() {
-                        @Override
-                        public void getOutline(View view, Outline outline) {
-                            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
-                        }
-                    });
-                }
-                if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
-                    art.setImageBitmap(cachedArtworkBitmap);
-                }
-                art.setOnClickListener(v -> openMainActivityFromIsland());
-
-                LinearLayout metaCol = new LinearLayout(this);
-                metaCol.setOrientation(LinearLayout.VERTICAL);
-                LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                );
-                metaLp.setMarginStart(dp(12));
-                metaLp.setMarginEnd(dp(10));
-                metaCol.setLayoutParams(metaLp);
-                metaCol.setClickable(true);
-                metaCol.setOnClickListener(v -> openMainActivityFromIsland());
-
-                TextView titleTv = new TextView(this);
-                titleTv.setTextColor(Color.parseColor("#FFFFFF"));
-                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-                titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-                titleTv.setSingleLine(true);
-                titleTv.setEllipsize(TextUtils.TruncateAt.MARQUEE);
-                titleTv.setMarqueeRepeatLimit(-1);
-                titleTv.setHorizontallyScrolling(true);
-                titleTv.setSelected(true);
-
-                TextView artistTv = new TextView(this);
-                LinearLayout.LayoutParams artistLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                artistLp.topMargin = dp(2);
-                artistTv.setLayoutParams(artistLp);
-                artistTv.setTextColor(Color.parseColor("#A0A0A8"));
-                artistTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-                artistTv.setSingleLine(true);
-                artistTv.setEllipsize(TextUtils.TruncateAt.END);
-
-                metaCol.addView(titleTv);
-                metaCol.addView(artistTv);
-
-                BarEqualizerView eqView = new BarEqualizerView(this, 5);
-                LinearLayout.LayoutParams eqLp = new LinearLayout.LayoutParams(dp(24), dp(18));
-                eqView.setLayoutParams(eqLp);
-
-                headerRow.addView(art);
-                headerRow.addView(metaCol);
-                headerRow.addView(eqView);
-
-                LinearLayout controlPill = new LinearLayout(this);
-                controlPill.setOrientation(LinearLayout.HORIZONTAL);
-                controlPill.setGravity(Gravity.CENTER_VERTICAL);
-                controlPill.setPadding(dp(12), dp(10), dp(10), dp(10));
-                controlPill.setClickable(true);
-                controlPill.setOnClickListener(v -> {});
-                LinearLayout.LayoutParams controlLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                controlLp.topMargin = dp(12);
-                controlPill.setLayoutParams(controlLp);
-
-                GradientDrawable controlBg = new GradientDrawable();
-                controlBg.setColor(Color.parseColor("#1E1E23"));
-                controlBg.setCornerRadius(dp(20));
-                controlPill.setBackground(controlBg);
-
-                ImageView hpIcon = new ImageView(this);
-                hpIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(16), dp(16)));
-                hpIcon.setImageDrawable(createHeadphoneDrawable(Color.parseColor("#E4E4E7"), dp(16)));
-
-                TextView deviceTv = new TextView(this);
-                LinearLayout.LayoutParams devLp = new LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                );
-                devLp.setMarginStart(dp(8));
-                devLp.setMarginEnd(dp(8));
-                deviceTv.setLayoutParams(devLp);
-                deviceTv.setTextColor(Color.parseColor("#E4E4E7"));
-                deviceTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-                deviceTv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-                deviceTv.setSingleLine(true);
-                deviceTv.setEllipsize(TextUtils.TruncateAt.END);
-
-                ImageButton playBtn = new ImageButton(this);
-                LinearLayout.LayoutParams playBtnLp = new LinearLayout.LayoutParams(dp(42), dp(42));
-                playBtn.setLayoutParams(playBtnLp);
-                GradientDrawable whiteCircle = new GradientDrawable();
-                whiteCircle.setShape(GradientDrawable.OVAL);
-                whiteCircle.setColor(Color.parseColor("#FFFFFF"));
-                playBtn.setBackground(whiteCircle);
-                playBtn.setPadding(0, 0, 0, 0);
-                playBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                playBtn.setClickable(true);
-                playBtn.setFocusable(true);
-                playBtn.setOnClickListener(v -> togglePlayPause());
-
-                ImageButton nextBtn = new ImageButton(this);
-                LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(dp(38), dp(38));
-                nextLp.setMarginStart(dp(8));
-                nextBtn.setLayoutParams(nextLp);
-                GradientDrawable darkCircle = new GradientDrawable();
-                darkCircle.setShape(GradientDrawable.OVAL);
-                darkCircle.setColor(Color.parseColor("#2C2C33"));
-                nextBtn.setBackground(darkCircle);
-                nextBtn.setPadding(0, 0, 0, 0);
-                nextBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                nextBtn.setImageDrawable(createNextDrawable(Color.WHITE, dp(14)));
-                nextBtn.setContentDescription("Lagu berikutnya");
-                nextBtn.setClickable(true);
-                nextBtn.setFocusable(true);
-                nextBtn.setOnClickListener(v -> skipNext());
-
-                controlPill.addView(hpIcon);
-                controlPill.addView(deviceTv);
-                controlPill.addView(playBtn);
-                controlPill.addView(nextBtn);
-
-                LinearLayout lyricsBox = new LinearLayout(this);
-                lyricsBox.setOrientation(LinearLayout.VERTICAL);
-                lyricsBox.setPadding(dp(14), dp(12), dp(14), dp(12));
-                lyricsBox.setClickable(true);
-                lyricsBox.setOnClickListener(v -> {});
-                LinearLayout.LayoutParams lyricsBoxLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                lyricsBoxLp.topMargin = dp(10);
-                lyricsBox.setLayoutParams(lyricsBoxLp);
-
-                GradientDrawable lyricsBg = new GradientDrawable();
-                lyricsBg.setColor(Color.parseColor("#1E1E23"));
-                lyricsBg.setCornerRadius(dp(20));
-                lyricsBox.setBackground(lyricsBg);
-
-                TextView curLyricTv = new TextView(this);
-                curLyricTv.setTextColor(Color.parseColor("#FFFFFF"));
-                curLyricTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-                curLyricTv.setTypeface(Typeface.DEFAULT_BOLD);
-                curLyricTv.setMaxLines(2);
-                curLyricTv.setEllipsize(TextUtils.TruncateAt.END);
-
-                TextView nextLyricTv = new TextView(this);
-                LinearLayout.LayoutParams nextLyricLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                nextLyricLp.topMargin = dp(4);
-                nextLyricTv.setLayoutParams(nextLyricLp);
-                nextLyricTv.setTextColor(Color.parseColor("#8E8E98"));
-                nextLyricTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-                nextLyricTv.setMaxLines(2);
-                nextLyricTv.setEllipsize(TextUtils.TruncateAt.END);
-
-                lyricsBox.addView(curLyricTv);
-                lyricsBox.addView(nextLyricTv);
-
-                card.addView(headerRow);
-                card.addView(controlPill);
-                card.addView(lyricsBox);
-
-                int screenWidth = getResources().getDisplayMetrics().widthPixels;
-                final int cardWidth = Math.max(dp(280), screenWidth - dp(28));
-                final float pillWidth = (float) resolveOverlayWidthPx();
-                final float pillHeight = (float) resolveOverlayHeightPx();
-                final float startScaleX = Math.max(0.35f, Math.min(0.95f, pillWidth / Math.max(1f, cardWidth)));
-                final float startScaleY = 0.22f;
-
+            final float startCorner = dp(17);
+            final float endCorner = dp(28);
+            ValueAnimator expandAnim = ValueAnimator.ofFloat(0f, 1f);
+            expandAnim.setDuration(280L);
+            expandAnim.setInterpolator(createIslandSpringInterpolator());
+            expandAnim.addUpdateListener(anim -> {
+                if (!isIslandExpanded || isCollapsingIsland || expandedCardView != card) return;
+                float t = (float) anim.getAnimatedValue();
+                float curH = card.getHeight() > 0 ? card.getHeight() : dp(212);
+                float startScaleY = Math.max(0.16f, Math.min(0.85f, pillHeight / Math.max(1f, curH)));
                 card.setPivotX(cardWidth * 0.5f);
                 card.setPivotY(0f);
-                card.setScaleX(startScaleX);
-                card.setScaleY(startScaleY);
-                card.setAlpha(0f);
-
-                WindowManager.LayoutParams cardLp = new WindowManager.LayoutParams(
-                    cardWidth,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    windowType,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT
-                );
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    cardLp.layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                card.setScaleX(startScaleX + (1f - startScaleX) * t);
+                card.setScaleY(startScaleY + (1f - startScaleY) * t);
+                card.setTranslationY(-dp(4) * (1f - t));
+                card.setAlpha(Math.min(1f, t * 1.35f));
+                if (cardBg != null) {
+                    cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * t);
                 }
-                cardLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-                cardLp.y = resolveOverlayTopPx();
-
-                windowManager.addView(card, cardLp);
-
-                expandedBackdropView = backdrop;
-                expandedCardView = card;
-                expandedArtView = art;
-                expandedTitleView = titleTv;
-                expandedArtistView = artistTv;
-                expandedEqView = eqView;
-                expandedDeviceView = deviceTv;
-                expandedPlayBtn = playBtn;
-                expandedNextBtn = nextBtn;
-                expandedCurrentLyricView = curLyricTv;
-                expandedNextLyricView = nextLyricTv;
-                expandedCardLp = cardLp;
-                expandedCardBg = cardBg;
-                expandedAttached = true;
-
-                syncExpandedCardViews();
-
-                final float startCorner = dp(17);
-                final float endCorner = dp(28);
-                ValueAnimator expandAnim = ValueAnimator.ofFloat(0f, 1f);
-                expandAnim.setDuration(280L);
-                expandAnim.setInterpolator(new OvershootInterpolator(0.8f));
-                expandAnim.addUpdateListener(anim -> {
-                    if (expandedCardView != card || isCollapsingIsland) return;
-                    float t = (float) anim.getAnimatedValue();
-                    float clampedT = Math.max(0f, Math.min(1f, t));
-                    float curH = card.getHeight() > 0 ? card.getHeight() : dp(208);
-                    float dynamicStartY = Math.max(0.16f, Math.min(0.85f, pillHeight / Math.max(1f, curH)));
-                    card.setPivotX(cardWidth * 0.5f);
-                    card.setPivotY(0f);
-                    card.setScaleX(startScaleX + (1f - startScaleX) * t);
-                    card.setScaleY(dynamicStartY + (1f - dynamicStartY) * t);
-                    card.setAlpha(Math.min(1f, clampedT * 1.45f));
-                    cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * clampedT);
-                });
-                expandAnim.addListener(new AnimatorListenerAdapter() {
-                    @Override
-                    public void onAnimationEnd(Animator animation) {
-                        if (islandAnim == animation) {
-                            islandAnim = null;
-                        }
-                        if (expandedCardView == card && !isCollapsingIsland) {
-                            card.setScaleX(1f);
-                            card.setScaleY(1f);
-                            card.setAlpha(1f);
+                if (pill != null) {
+                    pill.setAlpha(Math.max(0f, 1f - t * 2.2f));
+                    pill.setScaleX(1f + 0.18f * t);
+                    pill.setScaleY(1f + 0.12f * t);
+                }
+            });
+            expandAnim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (islandAnim == animation) {
+                        islandAnim = null;
+                    }
+                    if (isIslandExpanded && !isCollapsingIsland && expandedCardView == card) {
+                        card.setScaleX(1f);
+                        card.setScaleY(1f);
+                        card.setTranslationY(0f);
+                        card.setAlpha(1f);
+                        if (cardBg != null) {
                             cardBg.setCornerRadius(endCorner);
                         }
+                        if (pill != null) {
+                            pill.setAlpha(0f);
+                            pill.setScaleX(1f);
+                            pill.setScaleY(1f);
+                            pill.setVisibility(View.GONE);
+                        }
                     }
-                });
-                islandAnim = expandAnim;
-                expandAnim.start();
-            } catch (Exception ignored) {
-                removeExpandedCardOnly();
-                attachOutsideAppOverlay();
-            }
+                }
+            });
+            islandAnim = expandAnim;
+            expandAnim.start();
+            resetAutoCollapseTimer();
         };
 
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -2845,11 +3017,14 @@ public class MusicPlaybackService extends Service {
 
     private void collapseOutsideAppOverlay() {
         Runnable doCollapse = () -> {
-            if (!expandedAttached || expandedCardView == null || isCollapsingIsland) {
-                removeExpandedCardOnly();
-                if (!appInForeground && !"Soundway".equals(currentTitle)) {
-                    updateOutsideAppOverlay();
-                }
+            cancelAutoCollapseTimer();
+            if (!overlayAttached || islandRootContainer == null || islandRootLp == null || expandedCardView == null) {
+                isIslandExpanded = false;
+                expandedAttached = false;
+                isCollapsingIsland = false;
+                return;
+            }
+            if (!isIslandExpanded || isCollapsingIsland) {
                 return;
             }
             if (islandAnim != null) {
@@ -2857,18 +3032,32 @@ public class MusicPlaybackService extends Service {
                 islandAnim = null;
             }
             isCollapsingIsland = true;
-            final View card = expandedCardView;
+            isIslandExpanded = false;
+            expandedAttached = false;
+
+            final LinearLayout card = expandedCardView;
+            final LinearLayout pill = overlayPillView;
             final GradientDrawable cardBg = expandedCardBg;
-            final float curW = card.getWidth() > 0 ? card.getWidth() : Math.max(dp(280), getResources().getDisplayMetrics().widthPixels - dp(28));
-            final float curH = card.getHeight() > 0 ? card.getHeight() : dp(208);
-            final float targetScaleX = Math.max(0.35f, Math.min(0.95f, resolveOverlayWidthPx() / Math.max(1f, curW)));
-            final float targetScaleY = Math.max(0.16f, Math.min(0.85f, resolveOverlayHeightPx() / Math.max(1f, curH)));
+            final int pillW = resolveOverlayWidthPx();
+            final int pillH = resolveOverlayHeightPx();
+            final float curW = card.getWidth() > 0 ? card.getWidth() : resolveExpandedCardWidthPx();
+            final float curH = card.getHeight() > 0 ? card.getHeight() : dp(212);
+            final float targetScaleX = Math.max(0.35f, Math.min(0.95f, pillW / Math.max(1f, curW)));
+            final float targetScaleY = Math.max(0.16f, Math.min(0.85f, pillH / Math.max(1f, curH)));
             final float startCorner = dp(28);
             final float endCorner = dp(17);
 
+            syncCompactPillViews();
+            if (pill != null) {
+                pill.setVisibility(View.VISIBLE);
+                pill.setScaleX(1f);
+                pill.setScaleY(1f);
+                pill.setAlpha(0f);
+            }
+
             ValueAnimator collapseAnim = ValueAnimator.ofFloat(0f, 1f);
-            collapseAnim.setDuration(220L);
-            collapseAnim.setInterpolator(new FastOutSlowInInterpolator());
+            collapseAnim.setDuration(240L);
+            collapseAnim.setInterpolator(createIslandSpringInterpolator());
             collapseAnim.addUpdateListener(anim -> {
                 if (expandedCardView != card || !isCollapsingIsland) return;
                 float t = (float) anim.getAnimatedValue();
@@ -2876,9 +3065,13 @@ public class MusicPlaybackService extends Service {
                 card.setPivotY(0f);
                 card.setScaleX(1f + (targetScaleX - 1f) * t);
                 card.setScaleY(1f + (targetScaleY - 1f) * t);
-                card.setAlpha(Math.max(0f, 1f - t * 1.15f));
+                card.setTranslationY(-dp(4) * t);
+                card.setAlpha(Math.max(0f, 1f - t * 1.25f));
                 if (cardBg != null) {
                     cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * t);
+                }
+                if (pill != null) {
+                    pill.setAlpha(Math.min(1f, Math.max(0f, (t - 0.18f) * 1.4f)));
                 }
             });
             collapseAnim.addListener(new AnimatorListenerAdapter() {
@@ -2895,10 +3088,27 @@ public class MusicPlaybackService extends Service {
                         islandAnim = null;
                     }
                     isCollapsingIsland = false;
-                    if (!cancelled) {
-                        removeExpandedCardOnly();
-                        if (!appInForeground && !"Soundway".equals(currentTitle)) {
-                            updateOutsideAppOverlay();
+                    if (!cancelled && overlayAttached) {
+                        card.setVisibility(View.GONE);
+                        card.setScaleX(1f);
+                        card.setScaleY(1f);
+                        card.setTranslationY(0f);
+                        card.setAlpha(0f);
+                        if (pill != null) {
+                            pill.setVisibility(View.VISIBLE);
+                            pill.setScaleX(1f);
+                            pill.setScaleY(1f);
+                            pill.setAlpha(1f);
+                        }
+                        if (windowManager != null && islandRootContainer != null && islandRootLp != null) {
+                            islandRootLp.width = resolveOverlayWidthPx();
+                            islandRootLp.height = resolveOverlayHeightPx();
+                            islandRootLp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                            try {
+                                windowManager.updateViewLayout(islandRootContainer, islandRootLp);
+                            } catch (Exception ignored) {}
                         }
                     }
                 }
@@ -2925,69 +3135,45 @@ public class MusicPlaybackService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void removeCompactPillOnly() {
-        if (overlayEqView != null) {
-            overlayEqView.setPlaying(false);
-        }
-        if (!overlayAttached || overlayPillView == null || windowManager == null) {
-            overlayAttached = false;
-            overlayPillView = null;
-            overlayEqView = null;
-            overlayPillLp = null;
-            return;
-        }
-        try {
-            windowManager.removeView(overlayPillView);
-        } catch (Exception ignored) {}
-        overlayPillView = null;
-        overlayArtView = null;
-        overlayLineView = null;
-        overlayEqView = null;
-        overlayPillLp = null;
-        overlayAttached = false;
-    }
-
-    private void removeExpandedCardOnly() {
-        if (islandAnim != null) {
-            islandAnim.cancel();
-            islandAnim = null;
-        }
-        isCollapsingIsland = false;
-        if (expandedEqView != null) {
-            expandedEqView.setPlaying(false);
-        }
-        if (windowManager != null) {
-            if (expandedCardView != null) {
-                try {
-                    windowManager.removeView(expandedCardView);
-                } catch (Exception ignored) {}
-            }
-            if (expandedBackdropView != null) {
-                try {
-                    windowManager.removeView(expandedBackdropView);
-                } catch (Exception ignored) {}
-            }
-        }
-        expandedBackdropView = null;
-        expandedCardView = null;
-        expandedArtView = null;
-        expandedTitleView = null;
-        expandedArtistView = null;
-        expandedEqView = null;
-        expandedDeviceView = null;
-        expandedPlayBtn = null;
-        expandedNextBtn = null;
-        expandedCurrentLyricView = null;
-        expandedNextLyricView = null;
-        expandedCardLp = null;
-        expandedCardBg = null;
-        expandedAttached = false;
-    }
-
     private void removeOutsideAppOverlay() {
         Runnable doRemove = () -> {
-            removeExpandedCardOnly();
-            removeCompactPillOnly();
+            cancelAutoCollapseTimer();
+            if (islandAnim != null) {
+                islandAnim.cancel();
+                islandAnim = null;
+            }
+            isCollapsingIsland = false;
+            isIslandExpanded = false;
+            expandedAttached = false;
+            overlayAttached = false;
+            if (overlayEqView != null) {
+                overlayEqView.setPlaying(false);
+            }
+            if (expandedEqView != null) {
+                expandedEqView.setPlaying(false);
+            }
+            if (windowManager != null && islandRootContainer != null) {
+                try {
+                    windowManager.removeView(islandRootContainer);
+                } catch (Exception ignored) {}
+            }
+            islandRootContainer = null;
+            islandRootLp = null;
+            overlayPillView = null;
+            overlayArtView = null;
+            overlayLineView = null;
+            overlayEqView = null;
+            expandedCardView = null;
+            expandedArtView = null;
+            expandedTitleView = null;
+            expandedArtistView = null;
+            expandedEqView = null;
+            expandedDeviceView = null;
+            expandedPlayBtn = null;
+            expandedNextBtn = null;
+            expandedCurrentLyricView = null;
+            expandedNextLyricView = null;
+            expandedCardBg = null;
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
             doRemove.run();
