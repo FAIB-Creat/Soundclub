@@ -15,22 +15,32 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SoundwayUpdaterPlugin.class);
         registerPlugin(SoundwayBackgroundPlugin.class);
         super.onCreate(savedInstanceState);
-        configureWebViewAudioPlayback();
+        try {
+            configureWebViewAudioPlayback();
+        } catch (Throwable ignored) {}
 
-        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
-            @Override
-            public void handleOnBackPressed() {
-                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-                if (webView != null) {
-                    webView.evaluateJavascript(
-                        "window.dispatchEvent(new CustomEvent('soundway:back'));",
-                        null
-                    );
-                } else {
-                    moveTaskToBack(true);
+        try {
+            getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                @Override
+                public void handleOnBackPressed() {
+                    try {
+                        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                        if (webView != null) {
+                            webView.evaluateJavascript(
+                                "window.dispatchEvent(new CustomEvent('soundway:back'));",
+                                null
+                            );
+                        } else {
+                            moveTaskToBack(true);
+                        }
+                    } catch (Throwable ignored) {
+                        try {
+                            moveTaskToBack(true);
+                        } catch (Throwable ignored2) {}
+                    }
                 }
-            }
-        });
+            });
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -44,13 +54,15 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         notifyServiceForegroundState(true);
-        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-        if (webView != null) {
-            webView.evaluateJavascript(
-                "window.dispatchEvent(new CustomEvent('soundway:resume'));",
-                null
-            );
-        }
+        try {
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('soundway:resume'));",
+                    null
+                );
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -61,9 +73,11 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onStop() {
-        if (!isChangingConfigurations()) {
-            notifyServiceForegroundState(false);
-        }
+        try {
+            if (!isChangingConfigurations()) {
+                notifyServiceForegroundState(false);
+            }
+        } catch (Throwable ignored) {}
         super.onStop();
     }
 
@@ -77,18 +91,18 @@ public class MainActivity extends BridgeActivity {
             );
             intent.putExtra(MusicPlaybackService.EXTRA_APP_FOREGROUND, inForeground);
             startService(intent);
-        } catch (Exception ignored) {
-            // Safe when service isn't running yet
-        }
+        } catch (Throwable ignored) {}
     }
 
     private void configureWebViewAudioPlayback() {
-        if (getBridge() == null) return;
-        WebView webView = getBridge().getWebView();
-        if (webView == null) return;
-        WebSettings settings = webView.getSettings();
-        if (settings != null) {
-            settings.setMediaPlaybackRequiresUserGesture(false);
-        }
+        try {
+            if (getBridge() == null) return;
+            WebView webView = getBridge().getWebView();
+            if (webView == null) return;
+            WebSettings settings = webView.getSettings();
+            if (settings != null) {
+                settings.setMediaPlaybackRequiresUserGesture(false);
+            }
+        } catch (Throwable ignored) {}
     }
 }

@@ -30,6 +30,13 @@ public class SoundwayUpdaterPlugin extends Plugin {
     public void getInstalledVersion(PluginCall call) {
         try {
             Context context = getContext();
+            if (context == null) {
+                JSObject fallback = new JSObject();
+                fallback.put("versionName", "4.6.6");
+                fallback.put("versionCode", 466);
+                call.resolve(fallback);
+                return;
+            }
             PackageInfo pkgInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
             JSObject result = new JSObject();
             result.put("versionName", pkgInfo.versionName != null ? pkgInfo.versionName : "4.6.6");
@@ -38,7 +45,7 @@ public class SoundwayUpdaterPlugin extends Plugin {
                 : pkgInfo.versionCode;
             result.put("versionCode", verCode);
             call.resolve(result);
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
             JSObject fallback = new JSObject();
             fallback.put("versionName", "4.6.6");
             fallback.put("versionCode", 466);
@@ -156,11 +163,11 @@ public class SoundwayUpdaterPlugin extends Plugin {
                     } else {
                         call.reject("Activity tidak tersedia untuk memasang APK.");
                     }
-                } catch (Exception ex) {
+                } catch (Throwable ex) {
                     call.reject("Unduhan APK gagal: " + (ex.getMessage() != null ? ex.getMessage() : "Kesalahan jaringan"));
                 }
             });
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -178,7 +185,7 @@ public class SoundwayUpdaterPlugin extends Plugin {
                     startInstallerIntent(apk);
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -186,7 +193,7 @@ public class SoundwayUpdaterPlugin extends Plugin {
         activeDownloadId = -1L;
         try {
             executor.shutdownNow();
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         super.handleOnDestroy();
     }
 
@@ -217,7 +224,7 @@ public class SoundwayUpdaterPlugin extends Plugin {
             result.put("status", "installer_launched");
             result.put("filePath", apkFile.getAbsolutePath());
             call.resolve(result);
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
             call.reject("Tidak dapat membuka pemasang APK: " + (ex.getMessage() != null ? ex.getMessage() : "Unknown error"));
         }
     }
@@ -238,7 +245,7 @@ public class SoundwayUpdaterPlugin extends Plugin {
             JSObject payload = new JSObject();
             payload.put("percent", percent);
             notifyListeners("downloadProgress", payload);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private static String sanitizeApkFileName(String rawName) {

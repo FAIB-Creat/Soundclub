@@ -48,7 +48,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 }
                 notifyListeners("playbackStateChanged", payload);
                 notifyListeners("playbackState", payload);
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         };
 
     private final MusicPlaybackService.ActionListener remoteActionListener = (action, seekPositionMs) -> {
@@ -60,20 +60,24 @@ public class MusicPlaybackPlugin extends Plugin {
                 payload.put("positionSec", seekPositionMs / 1000.0d);
             }
             notifyListeners("remoteControlAction", payload);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     };
 
     @Override
     public void load() {
         super.load();
-        MusicPlaybackService.setStateListener(serviceStateListener);
-        MusicPlaybackService.addActionListener(remoteActionListener);
+        try {
+            MusicPlaybackService.setStateListener(serviceStateListener);
+            MusicPlaybackService.addActionListener(remoteActionListener);
+        } catch (Throwable ignored) {}
     }
 
     @Override
     protected void handleOnDestroy() {
-        MusicPlaybackService.setStateListener(null);
-        MusicPlaybackService.removeActionListener(remoteActionListener);
+        try {
+            MusicPlaybackService.setStateListener(null);
+            MusicPlaybackService.removeActionListener(remoteActionListener);
+        } catch (Throwable ignored) {}
         super.handleOnDestroy();
     }
 
@@ -134,7 +138,7 @@ public class MusicPlaybackPlugin extends Plugin {
 
             startServiceSafely(context, intent);
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -158,7 +162,7 @@ public class MusicPlaybackPlugin extends Plugin {
             intent.putExtra(MusicPlaybackService.EXTRA_SESSION_ID, getLongArg(call, "playSessionId", 0L));
             startServiceSafely(context, intent);
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -224,7 +228,7 @@ public class MusicPlaybackPlugin extends Plugin {
 
             startServiceSafely(context, intent);
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -239,7 +243,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 startServiceSafely(context, intent);
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -255,7 +259,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 startServiceSafely(context, intent);
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -271,7 +275,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 startServiceSafely(context, intent);
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -286,7 +290,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 } catch (Exception ignored) {}
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -303,7 +307,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 startServiceSafely(context, intent);
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -320,7 +324,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 startServiceSafely(context, intent);
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -343,7 +347,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 } catch (Exception ignored) {}
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -371,7 +375,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 } catch (Exception ignored) {}
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -428,9 +432,9 @@ public class MusicPlaybackPlugin extends Plugin {
                     intent.putExtra(MusicPlaybackService.EXTRA_ISLAND_HEIGHT_PX, heightPx);
                     try {
                         ctx.startService(intent);
-                    } catch (Exception ignored) {}
+                    } catch (Throwable ignored) {}
                     call.resolve();
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
                 }
             };
@@ -440,7 +444,7 @@ public class MusicPlaybackPlugin extends Plugin {
             } else {
                 dispatchBounds.run();
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -459,7 +463,7 @@ public class MusicPlaybackPlugin extends Plugin {
             res.put("artist", snap.artist);
             res.put("lyricLine", snap.lyricLine);
             call.resolve(res);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -473,7 +477,7 @@ public class MusicPlaybackPlugin extends Plugin {
             ret.put("hasDisplayCutout", DeviceIslandDetector.hasDisplayCutout(ctx));
             ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(ctx));
             call.resolve(ret);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -482,12 +486,11 @@ public class MusicPlaybackPlugin extends Plugin {
     public void checkOverlayPermission(PluginCall call) {
         try {
             Context ctx = getActivity() != null ? getActivity() : getContext();
-            boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
-                || (ctx != null && Settings.canDrawOverlays(ctx));
+            boolean granted = DeviceIslandDetector.canDrawOverlay(ctx);
             JSObject ret = new JSObject();
             ret.put("granted", granted);
             call.resolve(ret);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -496,7 +499,7 @@ public class MusicPlaybackPlugin extends Plugin {
     public void canDrawOverlays(PluginCall call) {
         try {
             checkOverlayPermission(call);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -511,8 +514,7 @@ public class MusicPlaybackPlugin extends Plugin {
                 call.resolve(ret);
                 return;
             }
-            boolean alreadyGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
-                || Settings.canDrawOverlays(ctx);
+            boolean alreadyGranted = DeviceIslandDetector.canDrawOverlay(ctx);
             if (!alreadyGranted) {
                 try {
                     Intent intent = new Intent(
@@ -525,12 +527,12 @@ public class MusicPlaybackPlugin extends Plugin {
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         ctx.startActivity(intent);
                     }
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
             JSObject ret = new JSObject();
             ret.put("granted", alreadyGranted);
             call.resolve(ret);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -554,10 +556,10 @@ public class MusicPlaybackPlugin extends Plugin {
                 intent.setAction(MusicPlaybackService.ACTION_REFRESH_OVERLAY);
                 try {
                     ctx.startService(intent);
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -571,11 +573,11 @@ public class MusicPlaybackPlugin extends Plugin {
                         if (getActivity() != null) {
                             getActivity().moveTaskToBack(true);
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Throwable ignored) {}
                 });
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -583,38 +585,42 @@ public class MusicPlaybackPlugin extends Plugin {
     private static void startServiceSafely(Context context, Intent intent) {
         try {
             ContextCompat.startForegroundService(context, intent);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             try {
                 context.startService(intent);
-            } catch (Exception ignored2) {}
+            } catch (Throwable ignored2) {}
         }
     }
 
     private void maybeRequestPostNotificationPermission(Context context) {
         if (requestedNotificationPermission) return;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED) {
-            requestedNotificationPermission = true;
-            return;
-        }
-        if (getActivity() != null) {
-            requestedNotificationPermission = true;
-            try {
+        try {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                requestedNotificationPermission = true;
+                return;
+            }
+            if (getActivity() != null) {
+                requestedNotificationPermission = true;
                 ActivityCompat.requestPermissions(
                     getActivity(),
                     new String[] { Manifest.permission.POST_NOTIFICATIONS },
                     REQUEST_POST_NOTIFICATIONS_CODE
                 );
-            } catch (Exception ignored) {}
-        }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static long getLongArg(PluginCall call, String key, long fallback) {
-        Double val = call.getDouble(key);
-        if (val == null || Double.isNaN(val) || Double.isInfinite(val)) {
+        try {
+            Double val = call.getDouble(key);
+            if (val == null || Double.isNaN(val) || Double.isInfinite(val)) {
+                return fallback;
+            }
+            return Math.max(0L, Math.round(val));
+        } catch (Throwable ignored) {
             return fallback;
         }
-        return Math.max(0L, Math.round(val));
     }
 }

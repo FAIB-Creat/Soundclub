@@ -75,7 +75,7 @@ public final class DeviceIslandDetector {
                     return cutout != null && !cutout.getBoundingRects().isEmpty();
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             // Safe fallback
         }
         return false;
@@ -87,9 +87,10 @@ public final class DeviceIslandDetector {
      */
     public static int getOverlayTopOffsetPx(Context context) {
         if (context == null) return 18;
-        float density = context.getResources().getDisplayMetrics().density;
-        int defaultOffset = Math.round(8f * density);
+        int defaultOffset = 18;
         try {
+            float density = context.getResources().getDisplayMetrics().density;
+            defaultOffset = Math.round(8f * density);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
                 if (wm != null) {
@@ -107,7 +108,7 @@ public final class DeviceIslandDetector {
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             // Fall through to default cutout-friendly offset
         }
         return defaultOffset;
@@ -115,9 +116,13 @@ public final class DeviceIslandDetector {
 
     public static boolean canDrawOverlay(Context context) {
         if (context == null) return false;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            return Settings.canDrawOverlays(context);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                return Settings.canDrawOverlays(context);
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
-        return true;
     }
 }

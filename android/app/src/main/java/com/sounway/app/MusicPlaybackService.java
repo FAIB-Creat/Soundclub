@@ -237,7 +237,7 @@ public class MusicPlaybackService extends Service {
         for (ActionListener listener : actionListeners) {
             try {
                 listener.onMediaAction(action, seekPositionMs);
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -441,76 +441,84 @@ public class MusicPlaybackService extends Service {
     };
 
     private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
-        if (!takeoverActive || nativePlayer == null) {
-            return;
-        }
-        // Keep music playing continuously during games / transient app audio without pausing
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
-                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            try {
-                float vol = currentVolume > 0.01f ? currentVolume : 1.0f;
-                nativePlayer.setVolume(vol, vol);
-                if (playbackWanted && nativePlayerPrepared && !nativePlayer.isPlaying()) {
-                    nativePlayer.start();
-                    startPositionTicker();
-                    if (nativeAdvanceConfirmed) {
-                        isPlaying = true;
-                        acquireLocks();
-                        updateMediaSessionAndNotification();
-                        updateOutsideAppOverlay();
-                        emitStateToBridge("PLAYING", null);
-                    }
-                }
-            } catch (Exception ignored) {}
-        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-            try {
-                float vol = currentVolume > 0.01f ? currentVolume : 1.0f;
-                nativePlayer.setVolume(vol, vol);
-                if (playbackWanted && nativePlayerPrepared && !nativePlayer.isPlaying()) {
-                    nativePlayer.start();
-                    acquireLocks();
-                    startPositionTicker();
-                    if (nativeAdvanceConfirmed) {
-                        isPlaying = true;
-                        isLoading = false;
-                        updateMediaSessionAndNotification();
-                        updateOutsideAppOverlay();
-                        emitStateToBridge("PLAYING", null);
-                    }
-                }
-            } catch (Exception ignored) {}
-        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-            if (playbackWanted && nativePlayerPrepared) {
-                mainHandler.postDelayed(() -> {
-                    try {
-                        if (playbackWanted && takeoverActive && nativePlayer != null && nativePlayerPrepared) {
-                            requestAudioFocus();
-                            if (!nativePlayer.isPlaying()) {
-                                nativePlayer.start();
-                            }
+        try {
+            if (!takeoverActive || nativePlayer == null) {
+                return;
+            }
+            // Keep music playing continuously during games / transient app audio without pausing
+            if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                    || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                try {
+                    float vol = currentVolume > 0.01f ? currentVolume : 1.0f;
+                    nativePlayer.setVolume(vol, vol);
+                    if (playbackWanted && nativePlayerPrepared && !nativePlayer.isPlaying()) {
+                        nativePlayer.start();
+                        startPositionTicker();
+                        if (nativeAdvanceConfirmed) {
                             isPlaying = true;
                             acquireLocks();
-                            startPositionTicker();
                             updateMediaSessionAndNotification();
                             updateOutsideAppOverlay();
+                            emitStateToBridge("PLAYING", null);
                         }
-                    } catch (Throwable ignored) {}
-                }, 120L);
+                    }
+                } catch (Throwable ignored) {}
+            } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                try {
+                    float vol = currentVolume > 0.01f ? currentVolume : 1.0f;
+                    nativePlayer.setVolume(vol, vol);
+                    if (playbackWanted && nativePlayerPrepared && !nativePlayer.isPlaying()) {
+                        nativePlayer.start();
+                        acquireLocks();
+                        startPositionTicker();
+                        if (nativeAdvanceConfirmed) {
+                            isPlaying = true;
+                            isLoading = false;
+                            updateMediaSessionAndNotification();
+                            updateOutsideAppOverlay();
+                            emitStateToBridge("PLAYING", null);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                if (playbackWanted && nativePlayerPrepared) {
+                    mainHandler.postDelayed(() -> {
+                        try {
+                            if (playbackWanted && takeoverActive && nativePlayer != null && nativePlayerPrepared) {
+                                requestAudioFocus();
+                                if (!nativePlayer.isPlaying()) {
+                                    nativePlayer.start();
+                                }
+                                isPlaying = true;
+                                acquireLocks();
+                                startPositionTicker();
+                                updateMediaSessionAndNotification();
+                                updateOutsideAppOverlay();
+                            }
+                        } catch (Throwable ignored) {}
+                    }, 120L);
+                }
             }
-        }
+        } catch (Throwable ignored) {}
     };
 
     @Override
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
-        notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        audioManager = (AudioManager) getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
-        windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        try {
+            notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        } catch (Throwable ignored) {}
+        try {
+            audioManager = (AudioManager) getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
+        } catch (Throwable ignored) {}
+        try {
+            windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        } catch (Throwable ignored) {}
         createNotificationChannel();
         try {
             defaultLauncherBitmap = BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher);
-        } catch (Exception | OutOfMemoryError ignored) {
+        } catch (Throwable ignored) {
             defaultLauncherBitmap = null;
         }
         cachedArtworkBitmap = defaultLauncherBitmap;
@@ -527,7 +535,7 @@ public class MusicPlaybackService extends Service {
             islandSyncedTopPx = Math.max(0, prefs.getInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_TOP_PX, 0));
             islandSyncedWidthPx = Math.max(0, prefs.getInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_WIDTH_PX, 0));
             islandSyncedHeightPx = Math.max(0, prefs.getInt(SoundwayBootReceiver.KEY_ISLAND_SYNCED_HEIGHT_PX, 0));
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         initPowerLocks();
         initMediaSession();
         registerScreenStateReceiver();
@@ -538,15 +546,17 @@ public class MusicPlaybackService extends Service {
         screenStateReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                if (intent == null || intent.getAction() == null) return;
-                String act = intent.getAction();
-                if (Intent.ACTION_SCREEN_OFF.equals(act)) {
-                    isScreenOff = true;
-                    removeOutsideAppOverlay();
-                } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
-                    isScreenOff = false;
-                    updateOutsideAppOverlay();
-                }
+                try {
+                    if (intent == null || intent.getAction() == null) return;
+                    String act = intent.getAction();
+                    if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                        isScreenOff = true;
+                        removeOutsideAppOverlay();
+                    } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
+                        isScreenOff = false;
+                        updateOutsideAppOverlay();
+                    }
+                } catch (Throwable ignored) {}
             }
         };
         try {
@@ -558,14 +568,14 @@ public class MusicPlaybackService extends Service {
             } else {
                 registerReceiver(screenStateReceiver, filter);
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void unregisterScreenStateReceiver() {
         if (screenStateReceiver != null) {
             try {
                 unregisterReceiver(screenStateReceiver);
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             screenStateReceiver = null;
         }
     }
@@ -577,7 +587,7 @@ public class MusicPlaybackService extends Service {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Soundway::PlaybackWakeLock");
                 wakeLock.setReferenceCounted(false);
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
 
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -588,7 +598,7 @@ public class MusicPlaybackService extends Service {
                 wifiLock = wm.createWifiLock(wifiMode, "Soundway::PlaybackWifiLock");
                 wifiLock.setReferenceCounted(false);
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void initMediaSession() {
@@ -601,36 +611,48 @@ public class MusicPlaybackService extends Service {
             mediaSession.setCallback(new MediaSessionCompat.Callback() {
                 @Override
                 public void onPlay() {
-                    handleUserPlayAction();
+                    try {
+                        handleUserPlayAction();
+                    } catch (Throwable ignored) {}
                 }
 
                 @Override
                 public void onPause() {
-                    handleUserPauseAction();
+                    try {
+                        handleUserPauseAction();
+                    } catch (Throwable ignored) {}
                 }
 
                 @Override
                 public void onSkipToNext() {
-                    handleUserNextAction();
+                    try {
+                        handleUserNextAction();
+                    } catch (Throwable ignored) {}
                 }
 
                 @Override
                 public void onSkipToPrevious() {
-                    handleUserPrevAction();
+                    try {
+                        handleUserPrevAction();
+                    } catch (Throwable ignored) {}
                 }
 
                 @Override
                 public void onSeekTo(long pos) {
-                    handleUserSeekAction(Math.max(0L, pos));
+                    try {
+                        handleUserSeekAction(Math.max(0L, pos));
+                    } catch (Throwable ignored) {}
                 }
 
                 @Override
                 public void onStop() {
-                    handleUserStopAction();
+                    try {
+                        handleUserStopAction();
+                    } catch (Throwable ignored) {}
                 }
             });
             mediaSession.setActive(true);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -713,7 +735,7 @@ public class MusicPlaybackService extends Service {
             } else {
                 ensureForegroundStarted();
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         return START_NOT_STICKY;
     }
 
@@ -1079,8 +1101,11 @@ public class MusicPlaybackService extends Service {
         updateMediaSession(shouldRebuildNotification);
         if (shouldRebuildNotification && foregroundStarted && notificationManager != null) {
             try {
-                notificationManager.notify(NOTIFICATION_ID, buildNotification());
-            } catch (Exception ignored) {}
+                Notification notif = buildNotification();
+                if (notif != null) {
+                    notificationManager.notify(NOTIFICATION_ID, notif);
+                }
+            } catch (Throwable ignored) {}
         }
         loadArtworkAsyncIfNeeded(currentArtworkUrl);
         updateOutsideAppOverlay();
@@ -1089,35 +1114,36 @@ public class MusicPlaybackService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        // User swiped/closed Soundway from Recent Apps -> immediately stop audio & destroy Dynamic Island
-        playbackWanted = false;
-        takeoverActive = false;
-        isPlaying = false;
-        isLoading = false;
-        currentTitle = "Soundway";
-        currentLyricLine = "";
-        nextLyricLine = "";
-        stopPositionTicker();
-        stopGameWatchdog();
-        stopNativeTakeoverPlayer();
-        removeOutsideAppOverlay();
-        releaseLocks();
-        abandonAudioFocus();
-        if (mediaSession != null) {
-            try {
-                mediaSession.setActive(false);
-            } catch (Exception ignored) {}
-        }
-        if (notificationManager != null) {
-            try {
-                notificationManager.cancel(NOTIFICATION_ID);
-            } catch (Exception ignored) {}
-        }
         try {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
-        } catch (Exception ignored) {}
-        foregroundStarted = false;
-        stopSelf();
+            playbackWanted = false;
+            takeoverActive = false;
+            isPlaying = false;
+            isLoading = false;
+            currentTitle = "Soundway";
+            currentLyricLine = "";
+            nextLyricLine = "";
+            stopPositionTicker();
+            stopGameWatchdog();
+            stopNativeTakeoverPlayer();
+            removeOutsideAppOverlay();
+            releaseLocks();
+            abandonAudioFocus();
+            if (mediaSession != null) {
+                try {
+                    mediaSession.setActive(false);
+                } catch (Throwable ignored) {}
+            }
+            if (notificationManager != null) {
+                try {
+                    notificationManager.cancel(NOTIFICATION_ID);
+                } catch (Throwable ignored) {}
+            }
+            try {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+            } catch (Throwable ignored) {}
+            foregroundStarted = false;
+            stopSelf();
+        } catch (Throwable ignored) {}
     }
 
     private void togglePlayPause() {
@@ -1161,13 +1187,11 @@ public class MusicPlaybackService extends Service {
                     updateMediaSessionAndNotification();
                     updateOutsideAppOverlay();
                 }
-            } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             dispatchMediaAction("play", 0L);
             return;
         }
 
-        // Strict single-engine lock: if HTML5 engine is active or JS bridge listeners control playback,
-        // update system state immediately and forward play to JS without spawning a colliding MediaPlayer.
         boolean html5Controlled = !takeoverActive
             && ("html5".equals(currentEngineMode) || hasActiveActionListeners());
         if (html5Controlled) {
@@ -1237,7 +1261,7 @@ public class MusicPlaybackService extends Service {
                 updateMediaSessionAndNotification();
                 emitStateToBridge(isPlaying ? "PLAYING" : "PAUSED", null);
                 return;
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
         if (hasActiveActionListeners()) {
             dispatchMediaAction("prev", 0L);
@@ -1253,7 +1277,7 @@ public class MusicPlaybackService extends Service {
                 lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
                 updateMediaSessionAndNotification();
                 emitStateToBridge(isPlaying ? "PLAYING" : "PAUSED", null);
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             return;
         }
         lastPositionMs = Math.max(0L, positionMs);
@@ -1263,11 +1287,13 @@ public class MusicPlaybackService extends Service {
     }
 
     private void handleUserStopAction() {
-        playbackWanted = false;
-        dispatchMediaAction("stop", 0L);
-        stopNativeTakeoverPlayer();
-        removeOutsideAppOverlay();
-        stopForegroundAndSelf();
+        try {
+            playbackWanted = false;
+            dispatchMediaAction("stop", 0L);
+            stopNativeTakeoverPlayer();
+            removeOutsideAppOverlay();
+            stopForegroundAndSelf();
+        } catch (Throwable ignored) {}
     }
 
     private void cancelVolumeRamp() {
@@ -1321,11 +1347,11 @@ public class MusicPlaybackService extends Service {
                     });
                 }
                 anim.addUpdateListener(a -> {
-                    float factor = (float) a.getAnimatedValue();
-                    float v = Math.max(0f, Math.min(1f, factor * currentVolume));
                     try {
+                        float factor = (float) a.getAnimatedValue();
+                        float v = Math.max(0f, Math.min(1f, factor * currentVolume));
                         targetMp.setVolume(v, v);
-                    } catch (Exception ignored) {}
+                    } catch (Throwable ignored) {}
                 });
                 anim.addListener(new AnimatorListenerAdapter() {
                     private boolean wasCancelled = false;
@@ -1337,14 +1363,14 @@ public class MusicPlaybackService extends Service {
 
                     @Override
                     public void onAnimationEnd(Animator animation) {
-                        if (volumeRampAnimator == animation) {
-                            volumeRampAnimator = null;
-                        }
-                        if (!wasCancelled && onComplete != null) {
-                            try {
+                        try {
+                            if (volumeRampAnimator == animation) {
+                                volumeRampAnimator = null;
+                            }
+                            if (!wasCancelled && onComplete != null) {
                                 onComplete.run();
-                            } catch (Throwable ignored) {}
-                        }
+                            }
+                        } catch (Throwable ignored) {}
                     }
                 });
                 volumeRampAnimator = anim;
@@ -1365,31 +1391,31 @@ public class MusicPlaybackService extends Service {
                 ValueAnimator fade = ValueAnimator.ofFloat(1.0f, 0.0f);
                 fade.setDuration(OUTGOING_FADE_MS);
                 fade.addUpdateListener(a -> {
-                    float factor = (float) a.getAnimatedValue();
-                    float v = Math.max(0f, Math.min(1f, factor * currentVolume));
                     try {
+                        float factor = (float) a.getAnimatedValue();
+                        float v = Math.max(0f, Math.min(1f, factor * currentVolume));
                         outgoingMp.setVolume(v, v);
-                    } catch (Exception ignored) {}
+                    } catch (Throwable ignored) {}
                 });
                 fade.addListener(new AnimatorListenerAdapter() {
                     @Override
                     public void onAnimationEnd(Animator animation) {
                         try {
                             if (outgoingMp.isPlaying()) outgoingMp.stop();
-                        } catch (Exception ignored) {}
+                        } catch (Throwable ignored) {}
                         try {
                             outgoingMp.reset();
-                        } catch (Exception ignored) {}
+                        } catch (Throwable ignored) {}
                         try {
                             outgoingMp.release();
-                        } catch (Exception ignored) {}
+                        } catch (Throwable ignored) {}
                     }
                 });
                 fade.start();
             } catch (Throwable ignored) {
                 try {
                     outgoingMp.release();
-                } catch (Exception ignored2) {}
+                } catch (Throwable ignored2) {}
             }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -1405,7 +1431,7 @@ public class MusicPlaybackService extends Service {
         if (nativePlayer != null) {
             try {
                 nativePlayer.setVolume(currentVolume, currentVolume);
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -1426,7 +1452,7 @@ public class MusicPlaybackService extends Service {
                 if (!wasPlaying && !playbackWanted && nativePlayer.isPlaying()) {
                     nativePlayer.pause();
                 }
-            } catch (IllegalStateException | IllegalArgumentException ignored) {}
+            } catch (Throwable ignored) {}
         }
         updateMediaSession(false);
     }
@@ -1445,8 +1471,11 @@ public class MusicPlaybackService extends Service {
             updateMediaSession(true);
             if (foregroundStarted && notificationManager != null) {
                 try {
-                    notificationManager.notify(NOTIFICATION_ID, buildNotification());
-                } catch (Exception ignored) {}
+                    Notification notif = buildNotification();
+                    if (notif != null) {
+                        notificationManager.notify(NOTIFICATION_ID, notif);
+                    }
+                } catch (Throwable ignored) {}
             }
         }
         updateOutsideAppOverlay();
@@ -1803,151 +1832,159 @@ public class MusicPlaybackService extends Service {
             }
 
             mp.setOnPreparedListener(player -> {
-                if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
-                    return;
-                }
-                cancelPrepareTimeout();
-                int dur = 0;
                 try {
-                    dur = player.getDuration();
-                } catch (Exception ignored) {}
-                if (dur > 0 && dur < 70_000) {
-                    nativePlayerPrepared = false;
-                    releaseNativePlayerOnly();
-                    if (!tryNextBackupStream(startPositionMs)) {
-                        releaseLocks();
-                        isPlaying = false;
-                        isLoading = false;
-                        updateMediaSessionAndNotification();
-                        updateOutsideAppOverlay();
-                        emitStateToBridge("ERROR", "Rejected short preview stream (" + Math.round(dur / 1000f) + "s)");
+                    if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
+                        return;
                     }
-                    return;
-                }
-                nativePlayerPrepared = true;
-                if (dur > 0) {
-                    currentDurationMs = dur;
-                }
-                requestAudioFocus();
-                try {
-                    float startVol = Math.max(0f, Math.min(1f, currentVolume * INCOMING_RAMP_START_FACTOR));
-                    player.setVolume(startVol, startVol);
-                } catch (Exception ignored) {}
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                        && nativePlayerPrepared
-                        && Math.abs(currentSpeed - 1.0f) > 0.01f) {
+                    cancelPrepareTimeout();
+                    int dur = 0;
                     try {
-                        PlaybackParams params = player.getPlaybackParams();
-                        if (params != null) {
-                            params.setSpeed(currentSpeed);
-                            player.setPlaybackParams(params);
-                        }
-                    } catch (IllegalStateException | IllegalArgumentException ignored) {}
-                }
-
-                if (startPositionMs > 500 && (dur <= 0 || startPositionMs < dur - 1000)) {
-                    try {
-                        player.seekTo((int) startPositionMs);
-                        lastPositionMs = startPositionMs;
-                    } catch (Exception ignored) {}
-                } else {
-                    lastPositionMs = 0L;
-                }
-                playbackBaselinePosMs = Math.max(0L, safeGetNativePosition());
-                lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
-
-                if (playbackWanted) {
-                    try {
-                        player.start();
-                        rampNativeVolume(player, INCOMING_RAMP_START_FACTOR, 1.0f, INCOMING_RAMP_MS, true, null);
-                        nativeAdvanceConfirmed = false;
-                        isLoading = true;
-                        isPlaying = false;
-                        startPositionTicker();
-                        scheduleAdvanceTimeout(seq, sessionGuard, player, playbackBaselinePosMs);
-                    } catch (Exception startEx) {
+                        dur = player.getDuration();
+                    } catch (Throwable ignored) {}
+                    if (dur > 0 && dur < 70_000) {
                         nativePlayerPrepared = false;
                         releaseNativePlayerOnly();
                         if (!tryNextBackupStream(startPositionMs)) {
                             releaseLocks();
                             isPlaying = false;
                             isLoading = false;
-                            emitStateToBridge("ERROR", "MediaPlayer start failed");
+                            updateMediaSessionAndNotification();
+                            updateOutsideAppOverlay();
+                            emitStateToBridge("ERROR", "Rejected short preview stream (" + Math.round(dur / 1000f) + "s)");
                         }
+                        return;
                     }
-                } else {
-                    isLoading = false;
-                    isPlaying = false;
-                    releaseLocks();
-                    emitStateToBridge("PAUSED", null);
-                }
-                updateMediaSessionAndNotification();
-                updateOutsideAppOverlay();
+                    nativePlayerPrepared = true;
+                    if (dur > 0) {
+                        currentDurationMs = dur;
+                    }
+                    requestAudioFocus();
+                    try {
+                        float startVol = Math.max(0f, Math.min(1f, currentVolume * INCOMING_RAMP_START_FACTOR));
+                        player.setVolume(startVol, startVol);
+                    } catch (Throwable ignored) {}
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                            && nativePlayerPrepared
+                            && Math.abs(currentSpeed - 1.0f) > 0.01f) {
+                        try {
+                            PlaybackParams params = player.getPlaybackParams();
+                            if (params != null) {
+                                params.setSpeed(currentSpeed);
+                                player.setPlaybackParams(params);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
+                    if (startPositionMs > 500 && (dur <= 0 || startPositionMs < dur - 1000)) {
+                        try {
+                            player.seekTo((int) startPositionMs);
+                            lastPositionMs = startPositionMs;
+                        } catch (Throwable ignored) {}
+                    } else {
+                        lastPositionMs = 0L;
+                    }
+                    playbackBaselinePosMs = Math.max(0L, safeGetNativePosition());
+                    lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+
+                    if (playbackWanted) {
+                        try {
+                            player.start();
+                            rampNativeVolume(player, INCOMING_RAMP_START_FACTOR, 1.0f, INCOMING_RAMP_MS, true, null);
+                            nativeAdvanceConfirmed = false;
+                            isLoading = true;
+                            isPlaying = false;
+                            startPositionTicker();
+                            scheduleAdvanceTimeout(seq, sessionGuard, player, playbackBaselinePosMs);
+                        } catch (Throwable startEx) {
+                            nativePlayerPrepared = false;
+                            releaseNativePlayerOnly();
+                            if (!tryNextBackupStream(startPositionMs)) {
+                                releaseLocks();
+                                isPlaying = false;
+                                isLoading = false;
+                                emitStateToBridge("ERROR", "MediaPlayer start failed");
+                            }
+                        }
+                    } else {
+                        isLoading = false;
+                        isPlaying = false;
+                        releaseLocks();
+                        emitStateToBridge("PAUSED", null);
+                    }
+                    updateMediaSessionAndNotification();
+                    updateOutsideAppOverlay();
+                } catch (Throwable ignored) {}
             });
 
             mp.setOnInfoListener((player, what, extra) -> {
-                if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
-                    return true;
-                }
-                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
-                    if (isPlaying) {
-                        isLoading = true;
-                        emitStateToBridge("LOADING", null);
+                try {
+                    if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
+                        return true;
                     }
-                } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
-                    if (nativeAdvanceConfirmed && playbackWanted && isPlaying) {
-                        isLoading = false;
-                        lastPositionMs = safeGetNativePosition();
-                        lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
-                        emitStateToBridge("PLAYING", null);
+                    if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                        if (isPlaying) {
+                            isLoading = true;
+                            emitStateToBridge("LOADING", null);
+                        }
+                    } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+                        if (nativeAdvanceConfirmed && playbackWanted && isPlaying) {
+                            isLoading = false;
+                            lastPositionMs = safeGetNativePosition();
+                            lastPositionSyncedAtElapsed = SystemClock.elapsedRealtime();
+                            emitStateToBridge("PLAYING", null);
+                        }
                     }
-                }
+                } catch (Throwable ignored) {}
                 return false;
             });
 
             mp.setOnCompletionListener(player -> {
-                if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
-                    return;
-                }
-                cancelAdvanceTimeout();
-                stopPositionTicker();
-                if (isValidStreamUrl(nextStreamUrl)) {
-                    acquireLocks();
-                    advanceToNextTrackNatively();
-                    return;
-                }
-                isPlaying = false;
-                isLoading = false;
-                emitStateToBridge("ENDED", null);
-                if (hasActiveActionListeners()) {
-                    acquireLocks();
-                    dispatchMediaAction("ended", 0L);
-                } else {
-                    releaseLocks();
-                    playbackWanted = false;
-                    lastPositionMs = 0L;
-                    updateMediaSessionAndNotification();
-                    updateOutsideAppOverlay();
-                }
+                try {
+                    if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
+                        return;
+                    }
+                    cancelAdvanceTimeout();
+                    stopPositionTicker();
+                    if (isValidStreamUrl(nextStreamUrl)) {
+                        acquireLocks();
+                        advanceToNextTrackNatively();
+                        return;
+                    }
+                    isPlaying = false;
+                    isLoading = false;
+                    emitStateToBridge("ENDED", null);
+                    if (hasActiveActionListeners()) {
+                        acquireLocks();
+                        dispatchMediaAction("ended", 0L);
+                    } else {
+                        releaseLocks();
+                        playbackWanted = false;
+                        lastPositionMs = 0L;
+                        updateMediaSessionAndNotification();
+                        updateOutsideAppOverlay();
+                    }
+                } catch (Throwable ignored) {}
             });
 
             mp.setOnErrorListener((player, what, extra) -> {
-                if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
-                    return true;
-                }
-                cancelPrepareTimeout();
-                cancelAdvanceTimeout();
-                nativePlayerPrepared = false;
-                stopPositionTicker();
-                if (tryNextBackupStream(startPositionMs)) {
-                    return true;
-                }
-                releaseLocks();
-                isPlaying = false;
-                isLoading = false;
-                updateMediaSessionAndNotification();
-                updateOutsideAppOverlay();
-                emitStateToBridge("ERROR", "MediaPlayer error (" + what + "/" + extra + ")");
+                try {
+                    if (sessionGuard != activeNativeSessionId || seq != nativePlayerSeq || player != nativePlayer || !takeoverActive) {
+                        return true;
+                    }
+                    cancelPrepareTimeout();
+                    cancelAdvanceTimeout();
+                    nativePlayerPrepared = false;
+                    stopPositionTicker();
+                    if (tryNextBackupStream(startPositionMs)) {
+                        return true;
+                    }
+                    releaseLocks();
+                    isPlaying = false;
+                    isLoading = false;
+                    updateMediaSessionAndNotification();
+                    updateOutsideAppOverlay();
+                    emitStateToBridge("ERROR", "MediaPlayer error (" + what + "/" + extra + ")");
+                } catch (Throwable ignored) {}
                 return true;
             });
 
@@ -1978,7 +2015,7 @@ public class MusicPlaybackService extends Service {
                 } catch (Throwable ignored) {}
             };
             mainHandler.postDelayed(prepareTimeoutRunnable, PREPARE_TIMEOUT_MS);
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
             cancelPrepareTimeout();
             cancelAdvanceTimeout();
             nativePlayerPrepared = false;
@@ -2095,13 +2132,13 @@ public class MusicPlaybackService extends Service {
                 if (nativePlayer.isPlaying()) {
                     nativePlayer.stop();
                 }
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             try {
                 nativePlayer.reset();
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             try {
                 nativePlayer.release();
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             nativePlayer = null;
         }
     }
@@ -2119,7 +2156,7 @@ public class MusicPlaybackService extends Service {
         if (nativePlayer != null && nativePlayerPrepared) {
             try {
                 return Math.max(0L, nativePlayer.getCurrentPosition());
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
         return lastPositionMs;
     }
@@ -2162,14 +2199,16 @@ public class MusicPlaybackService extends Service {
     private void emitStateToBridge(String stateName, @Nullable String errorMsg) {
         StateListener listener = stateListener;
         if (listener == null) return;
-        listener.onPlaybackStateChanged(
-            stateName,
-            isPlaying,
-            estimatedPositionMs(),
-            currentDurationMs,
-            currentStreamUrl,
-            errorMsg
-        );
+        try {
+            listener.onPlaybackStateChanged(
+                stateName,
+                isPlaying,
+                estimatedPositionMs(),
+                currentDurationMs,
+                currentStreamUrl,
+                errorMsg
+            );
+        } catch (Throwable ignored) {}
     }
 
     private void persistCurrentTrackState() {
@@ -2187,12 +2226,24 @@ public class MusicPlaybackService extends Service {
                 .putLong(SoundwayBootReceiver.KEY_LAST_DURATION_MS, currentDurationMs)
                 .putBoolean(SoundwayBootReceiver.KEY_ISLAND_ENABLED, true)
                 .apply();
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    private int resolveSafeSmallIcon() {
+        try {
+            ApplicationInfo appInfo = getApplicationInfo();
+            if (appInfo != null && appInfo.icon != 0) {
+                return appInfo.icon;
+            }
+        } catch (Throwable ignored) {}
+        return android.R.drawable.ic_media_play;
     }
 
     private void ensureForegroundStarted() {
         try {
+            createNotificationChannel();
             Notification notification = buildNotification();
+            if (notification == null) return;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
                     startForeground(
@@ -2215,8 +2266,11 @@ public class MusicPlaybackService extends Service {
         updateMediaSession(true);
         if (foregroundStarted && notificationManager != null) {
             try {
-                notificationManager.notify(NOTIFICATION_ID, buildNotification());
-            } catch (Exception ignored) {}
+                Notification notif = buildNotification();
+                if (notif != null) {
+                    notificationManager.notify(NOTIFICATION_ID, notif);
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -2229,14 +2283,17 @@ public class MusicPlaybackService extends Service {
         try {
             if (includeMetadata) {
                 boolean showLyricsNow = shouldShowLyricsInUi();
+                String safeTitle = currentTitle != null && !currentTitle.isEmpty() ? currentTitle : "Soundway";
+                String safeArtist = currentArtist != null && !currentArtist.isEmpty() ? currentArtist : "Pemutar Musik";
+                String safeAlbum = currentAlbum != null && !currentAlbum.isEmpty() ? currentAlbum : "Soundway";
                 String displaySubtitle = isLoading
                     ? "Menyiapkan audio..."
-                    : (showLyricsNow && !currentLyricLine.isEmpty() ? currentLyricLine : currentArtist);
+                    : (showLyricsNow && currentLyricLine != null && !currentLyricLine.isEmpty() ? currentLyricLine : safeArtist);
                 MediaMetadataCompat.Builder metaBuilder = new MediaMetadataCompat.Builder()
-                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, currentAlbum)
-                    .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, currentTitle)
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, safeTitle)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, safeArtist)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, safeAlbum)
+                    .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, safeTitle)
                     .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, displaySubtitle)
                     .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs);
                 if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
@@ -2263,77 +2320,99 @@ public class MusicPlaybackService extends Service {
                 .build();
             mediaSession.setPlaybackState(playbackState);
             mediaSession.setActive(true);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
+    @Nullable
     private Notification buildNotification() {
-        Intent openIntent = new Intent(this, MainActivity.class);
-        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent contentIntent = PendingIntent.getActivity(
-            this,
-            104,
-            openIntent,
-            immutablePendingFlags()
-        );
-
-        PendingIntent prevIntent = servicePendingIntent(ACTION_PREV, 101);
-        PendingIntent toggleIntent = servicePendingIntent(isPlaying ? ACTION_PAUSE : ACTION_PLAY, 102);
-        PendingIntent nextIntent = servicePendingIntent(ACTION_NEXT, 103);
-        PendingIntent stopIntent = servicePendingIntent(ACTION_STOP, 105);
-
-        boolean hasNativeIsland = DeviceIslandDetector.hasNativeSystemIsland(this);
-        boolean showLyricsNow = shouldShowLyricsInUi();
-        String subtitleText = isLoading
-            ? "Menyiapkan audio..."
-            : (showLyricsNow && !currentLyricLine.isEmpty() ? currentLyricLine : currentArtist);
-        String subHeader = hasNativeIsland && showLyricsNow && !currentLyricLine.isEmpty()
-            ? currentArtist
-            : currentAlbum;
-
-        Bitmap largeIcon = (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled())
-            ? cachedArtworkBitmap
-            : ((defaultLauncherBitmap != null && !defaultLauncherBitmap.isRecycled()) ? defaultLauncherBitmap : null);
-
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(currentTitle)
-            .setContentText(subtitleText)
-            .setSubText(subHeader)
-            .setLargeIcon(largeIcon)
-            .setContentIntent(contentIntent)
-            .setDeleteIntent(stopIntent)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .setOnlyAlertOnce(true)
-            .setOngoing(isPlaying)
-            .setShowWhen(false)
-            .addAction(
-                android.R.drawable.ic_media_previous,
-                "Sebelumnya",
-                prevIntent
-            )
-            .addAction(
-                isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-                isPlaying ? "Jeda" : "Putar",
-                toggleIntent
-            )
-            .addAction(
-                android.R.drawable.ic_media_next,
-                "Berikutnya",
-                nextIntent
+        createNotificationChannel();
+        int smallIcon = resolveSafeSmallIcon();
+        try {
+            Intent openIntent = new Intent(this, MainActivity.class);
+            openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent contentIntent = PendingIntent.getActivity(
+                this,
+                104,
+                openIntent,
+                immutablePendingFlags()
             );
 
-        androidx.media.app.NotificationCompat.MediaStyle style =
-            new androidx.media.app.NotificationCompat.MediaStyle()
-                .setShowActionsInCompactView(0, 1, 2)
-                .setShowCancelButton(true)
-                .setCancelButtonIntent(stopIntent);
-        if (mediaSession != null) {
-            style.setMediaSession(mediaSession.getSessionToken());
+            PendingIntent prevIntent = servicePendingIntent(ACTION_PREV, 101);
+            PendingIntent toggleIntent = servicePendingIntent(isPlaying ? ACTION_PAUSE : ACTION_PLAY, 102);
+            PendingIntent nextIntent = servicePendingIntent(ACTION_NEXT, 103);
+            PendingIntent stopIntent = servicePendingIntent(ACTION_STOP, 105);
+
+            boolean hasNativeIsland = DeviceIslandDetector.hasNativeSystemIsland(this);
+            boolean showLyricsNow = shouldShowLyricsInUi();
+            String safeTitle = currentTitle != null && !currentTitle.isEmpty() ? currentTitle : "Soundway";
+            String safeArtist = currentArtist != null && !currentArtist.isEmpty() ? currentArtist : "Pemutar Musik";
+            String safeAlbum = currentAlbum != null && !currentAlbum.isEmpty() ? currentAlbum : "Soundway";
+            String subtitleText = isLoading
+                ? "Menyiapkan audio..."
+                : (showLyricsNow && currentLyricLine != null && !currentLyricLine.isEmpty() ? currentLyricLine : safeArtist);
+            String subHeader = hasNativeIsland && showLyricsNow && currentLyricLine != null && !currentLyricLine.isEmpty()
+                ? safeArtist
+                : safeAlbum;
+
+            Bitmap largeIcon = (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled())
+                ? cachedArtworkBitmap
+                : ((defaultLauncherBitmap != null && !defaultLauncherBitmap.isRecycled()) ? defaultLauncherBitmap : null);
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(smallIcon)
+                .setContentTitle(safeTitle)
+                .setContentText(subtitleText)
+                .setSubText(subHeader)
+                .setLargeIcon(largeIcon)
+                .setContentIntent(contentIntent)
+                .setDeleteIntent(stopIntent)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+                .setOnlyAlertOnce(true)
+                .setOngoing(isPlaying)
+                .setShowWhen(false)
+                .addAction(
+                    android.R.drawable.ic_media_previous,
+                    "Sebelumnya",
+                    prevIntent
+                )
+                .addAction(
+                    isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+                    isPlaying ? "Jeda" : "Putar",
+                    toggleIntent
+                )
+                .addAction(
+                    android.R.drawable.ic_media_next,
+                    "Berikutnya",
+                    nextIntent
+                );
+
+            try {
+                androidx.media.app.NotificationCompat.MediaStyle style =
+                    new androidx.media.app.NotificationCompat.MediaStyle()
+                        .setShowActionsInCompactView(0, 1, 2)
+                        .setShowCancelButton(true)
+                        .setCancelButtonIntent(stopIntent);
+                if (mediaSession != null) {
+                    style.setMediaSession(mediaSession.getSessionToken());
+                }
+                builder.setStyle(style);
+            } catch (Throwable ignored) {}
+
+            return builder.build();
+        } catch (Throwable ignored) {
+            try {
+                return new NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(smallIcon)
+                    .setContentTitle(currentTitle != null && !currentTitle.isEmpty() ? currentTitle : "Soundway")
+                    .setContentText(currentArtist != null && !currentArtist.isEmpty() ? currentArtist : "Pemutar Musik")
+                    .setOngoing(isPlaying)
+                    .build();
+            } catch (Throwable ignored2) {
+                return null;
+            }
         }
-        builder.setStyle(style);
-        return builder.build();
     }
 
     private void startGameWatchdogIfNeeded() {
@@ -2350,7 +2429,7 @@ public class MusicPlaybackService extends Service {
     private boolean canDrawOverlayPermission() {
         try {
             return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -2589,26 +2668,29 @@ public class MusicPlaybackService extends Service {
     }
 
     private void syncCompactPillViews() {
-        if (overlayLineView != null) {
-            String titleText = !currentTitle.isEmpty() ? currentTitle : "Soundway";
-            CharSequence existing = overlayLineView.getText();
-            if (existing == null || !titleText.equals(existing.toString())) {
-                overlayLineView.setText(titleText);
-                overlayLineView.setSelected(true);
+        try {
+            if (overlayLineView != null) {
+                String titleText = currentTitle != null && !currentTitle.isEmpty() ? currentTitle : "Soundway";
+                CharSequence existing = overlayLineView.getText();
+                if (existing == null || !titleText.equals(existing.toString())) {
+                    overlayLineView.setText(titleText);
+                    overlayLineView.setSelected(true);
+                }
             }
-        }
-        if (overlayEqView != null) {
-            overlayEqView.setPlaying(isPlaying);
-        }
-        if (overlayArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
-            overlayArtView.setImageBitmap(cachedArtworkBitmap);
-        }
+            if (overlayEqView != null) {
+                overlayEqView.setPlaying(isPlaying);
+            }
+            if (overlayArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
+                overlayArtView.setImageBitmap(cachedArtworkBitmap);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void syncExpandedCardViews() {
-        if (expandedArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
-            expandedArtView.setImageBitmap(cachedArtworkBitmap);
-        }
+        try {
+            if (expandedArtView != null && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
+                expandedArtView.setImageBitmap(cachedArtworkBitmap);
+            }
         if (expandedTitleView != null) {
             CharSequence ex = expandedTitleView.getText();
             if (ex == null || !currentTitle.equals(ex.toString())) {
@@ -2719,6 +2801,7 @@ public class MusicPlaybackService extends Service {
                 expandedNextLyricView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
             }
         }
+        } catch (Throwable ignored) {}
     }
 
     private Interpolator createIslandSpringInterpolator() {
@@ -2780,7 +2863,10 @@ public class MusicPlaybackService extends Service {
                 art.setOutlineProvider(new ViewOutlineProvider() {
                     @Override
                     public void getOutline(View view, Outline outline) {
-                        outline.setOval(0, 0, view.getWidth(), view.getHeight());
+                        try {
+                            if (view == null || outline == null) return;
+                            outline.setOval(0, 0, view.getWidth(), view.getHeight());
+                        } catch (Throwable ignored) {}
                     }
                 });
             }
@@ -2855,7 +2941,10 @@ public class MusicPlaybackService extends Service {
                 expArt.setOutlineProvider(new ViewOutlineProvider() {
                     @Override
                     public void getOutline(View view, Outline outline) {
-                        outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
+                        try {
+                            if (view == null || outline == null) return;
+                            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
+                        } catch (Throwable ignored) {}
                     }
                 });
             }
@@ -3063,7 +3152,7 @@ public class MusicPlaybackService extends Service {
             }
             try {
                 windowManager.addView(root, lp);
-            } catch (WindowManager.BadTokenException | IllegalArgumentException | IllegalStateException ignored) {
+            } catch (Throwable ignored) {
                 overlayAttached = false;
                 isIslandExpanded = false;
                 expandedAttached = false;
@@ -3093,11 +3182,17 @@ public class MusicPlaybackService extends Service {
             isIslandExpanded = false;
             expandedAttached = false;
             syncCompactPillViews();
-            pill.animate().alpha(1f).setDuration(160L).start();
-        } catch (Exception ignored) {
+            try {
+                pill.animate().alpha(1f).setDuration(160L).start();
+            } catch (Throwable ignored) {
+                pill.setAlpha(1f);
+            }
+        } catch (Throwable ignored) {
             overlayAttached = false;
             isIslandExpanded = false;
             expandedAttached = false;
+            islandRootContainer = null;
+            islandRootLp = null;
         }
     }
 
@@ -3141,7 +3236,7 @@ public class MusicPlaybackService extends Service {
                 if (islandRootContainer.isAttachedToWindow()) {
                     try {
                         windowManager.updateViewLayout(islandRootContainer, islandRootLp);
-                    } catch (WindowManager.BadTokenException | IllegalArgumentException | IllegalStateException ignored) {}
+                    } catch (Throwable ignored) {}
                 }
 
                 syncExpandedCardViews();
@@ -3167,46 +3262,50 @@ public class MusicPlaybackService extends Service {
                 expandAnim.setDuration(210L);
                 expandAnim.setInterpolator(new FastOutSlowInInterpolator());
                 expandAnim.addUpdateListener(anim -> {
-                    if (!isIslandExpanded || isCollapsingIsland || expandedCardView != card) return;
-                    float t = (float) anim.getAnimatedValue();
-                    float curH = card.getHeight() > 0 ? card.getHeight() : dp(212);
-                    float startScaleY = Math.max(0.16f, Math.min(0.85f, pillHeight / Math.max(1f, curH)));
-                    card.setPivotX(cardWidth * 0.5f);
-                    card.setPivotY(0f);
-                    card.setScaleX(startScaleX + (1f - startScaleX) * t);
-                    card.setScaleY(startScaleY + (1f - startScaleY) * t);
-                    card.setTranslationY(0f);
-                    card.setAlpha(Math.min(1f, t * 1.4f));
-                    if (cardBg != null) {
-                        cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * t);
-                    }
-                    if (pill != null) {
-                        pill.setAlpha(Math.max(0f, 1f - t * 2.2f));
-                        pill.setScaleX(1f + 0.16f * t);
-                        pill.setScaleY(1f + 0.12f * t);
-                    }
+                    try {
+                        if (!isIslandExpanded || isCollapsingIsland || expandedCardView != card) return;
+                        float t = (float) anim.getAnimatedValue();
+                        float curH = card.getHeight() > 0 ? card.getHeight() : dp(212);
+                        float startScaleY = Math.max(0.16f, Math.min(0.85f, pillHeight / Math.max(1f, curH)));
+                        card.setPivotX(cardWidth * 0.5f);
+                        card.setPivotY(0f);
+                        card.setScaleX(startScaleX + (1f - startScaleX) * t);
+                        card.setScaleY(startScaleY + (1f - startScaleY) * t);
+                        card.setTranslationY(0f);
+                        card.setAlpha(Math.min(1f, t * 1.4f));
+                        if (cardBg != null) {
+                            cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * t);
+                        }
+                        if (pill != null) {
+                            pill.setAlpha(Math.max(0f, 1f - t * 2.2f));
+                            pill.setScaleX(1f + 0.16f * t);
+                            pill.setScaleY(1f + 0.12f * t);
+                        }
+                    } catch (Throwable ignored) {}
                 });
                 expandAnim.addListener(new AnimatorListenerAdapter() {
                     @Override
                     public void onAnimationEnd(Animator animation) {
-                        if (islandAnim == animation) {
-                            islandAnim = null;
-                        }
-                        if (isIslandExpanded && !isCollapsingIsland && expandedCardView == card) {
-                            card.setScaleX(1f);
-                            card.setScaleY(1f);
-                            card.setTranslationY(0f);
-                            card.setAlpha(1f);
-                            if (cardBg != null) {
-                                cardBg.setCornerRadius(endCorner);
+                        try {
+                            if (islandAnim == animation) {
+                                islandAnim = null;
                             }
-                            if (pill != null) {
-                                pill.setAlpha(0f);
-                                pill.setScaleX(1f);
-                                pill.setScaleY(1f);
-                                pill.setVisibility(View.GONE);
+                            if (isIslandExpanded && !isCollapsingIsland && expandedCardView == card) {
+                                card.setScaleX(1f);
+                                card.setScaleY(1f);
+                                card.setTranslationY(0f);
+                                card.setAlpha(1f);
+                                if (cardBg != null) {
+                                    cardBg.setCornerRadius(endCorner);
+                                }
+                                if (pill != null) {
+                                    pill.setAlpha(0f);
+                                    pill.setScaleX(1f);
+                                    pill.setScaleY(1f);
+                                    pill.setVisibility(View.GONE);
+                                }
                             }
-                        }
+                        } catch (Throwable ignored) {}
                     }
                 });
                 islandAnim = expandAnim;
@@ -3271,20 +3370,22 @@ public class MusicPlaybackService extends Service {
                 collapseAnim.setDuration(180L);
                 collapseAnim.setInterpolator(new FastOutSlowInInterpolator());
                 collapseAnim.addUpdateListener(anim -> {
-                    if (expandedCardView != card || !isCollapsingIsland) return;
-                    float t = (float) anim.getAnimatedValue();
-                    card.setPivotX(curW * 0.5f);
-                    card.setPivotY(0f);
-                    card.setScaleX(1f + (targetScaleX - 1f) * t);
-                    card.setScaleY(1f + (targetScaleY - 1f) * t);
-                    card.setTranslationY(0f);
-                    card.setAlpha(Math.max(0f, 1f - t * 1.25f));
-                    if (cardBg != null) {
-                        cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * t);
-                    }
-                    if (pill != null) {
-                        pill.setAlpha(Math.min(1f, Math.max(0f, (t - 0.15f) * 1.35f)));
-                    }
+                    try {
+                        if (expandedCardView != card || !isCollapsingIsland) return;
+                        float t = (float) anim.getAnimatedValue();
+                        card.setPivotX(curW * 0.5f);
+                        card.setPivotY(0f);
+                        card.setScaleX(1f + (targetScaleX - 1f) * t);
+                        card.setScaleY(1f + (targetScaleY - 1f) * t);
+                        card.setTranslationY(0f);
+                        card.setAlpha(Math.max(0f, 1f - t * 1.25f));
+                        if (cardBg != null) {
+                            cardBg.setCornerRadius(startCorner + (endCorner - startCorner) * t);
+                        }
+                        if (pill != null) {
+                            pill.setAlpha(Math.min(1f, Math.max(0f, (t - 0.15f) * 1.35f)));
+                        }
+                    } catch (Throwable ignored) {}
                 });
                 collapseAnim.addListener(new AnimatorListenerAdapter() {
                     private boolean cancelled = false;
@@ -3296,36 +3397,40 @@ public class MusicPlaybackService extends Service {
 
                     @Override
                     public void onAnimationEnd(Animator animation) {
-                        if (islandAnim == animation) {
-                            islandAnim = null;
-                        }
-                        isCollapsingIsland = false;
-                        if (!cancelled && overlayAttached) {
-                            card.setVisibility(View.GONE);
-                            card.setScaleX(1f);
-                            card.setScaleY(1f);
-                            card.setTranslationY(0f);
-                            card.setAlpha(0f);
-                            if (pill != null) {
-                                pill.setVisibility(View.VISIBLE);
-                                pill.setScaleX(1f);
-                                pill.setScaleY(1f);
-                                pill.setAlpha(1f);
+                        try {
+                            if (islandAnim == animation) {
+                                islandAnim = null;
                             }
-                            if (canDrawOverlayPermission()
-                                    && windowManager != null
-                                    && islandRootContainer != null
-                                    && islandRootContainer.isAttachedToWindow()
-                                    && islandRootLp != null) {
-                                islandRootLp.width = resolveOverlayWidthPx();
-                                islandRootLp.height = resolveOverlayHeightPx();
-                                islandRootLp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
-                                try {
-                                    windowManager.updateViewLayout(islandRootContainer, islandRootLp);
-                                } catch (WindowManager.BadTokenException | IllegalArgumentException | IllegalStateException ignored) {}
+                            isCollapsingIsland = false;
+                            if (!cancelled && overlayAttached) {
+                                card.setVisibility(View.GONE);
+                                card.setScaleX(1f);
+                                card.setScaleY(1f);
+                                card.setTranslationY(0f);
+                                card.setAlpha(0f);
+                                if (pill != null) {
+                                    pill.setVisibility(View.VISIBLE);
+                                    pill.setScaleX(1f);
+                                    pill.setScaleY(1f);
+                                    pill.setAlpha(1f);
+                                }
+                                if (canDrawOverlayPermission()
+                                        && windowManager != null
+                                        && islandRootContainer != null
+                                        && islandRootContainer.isAttachedToWindow()
+                                        && islandRootLp != null) {
+                                    islandRootLp.width = resolveOverlayWidthPx();
+                                    islandRootLp.height = resolveOverlayHeightPx();
+                                    islandRootLp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                                    try {
+                                        windowManager.updateViewLayout(islandRootContainer, islandRootLp);
+                                    } catch (Throwable ignored) {}
+                                }
                             }
+                        } catch (Throwable ignored) {
+                            isCollapsingIsland = false;
                         }
                     }
                 });
@@ -3349,7 +3454,7 @@ public class MusicPlaybackService extends Service {
                     | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             );
             startActivity(open);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void removeOutsideAppOverlay() {
@@ -3375,7 +3480,7 @@ public class MusicPlaybackService extends Service {
                         && islandRootContainer.isAttachedToWindow()) {
                     try {
                         windowManager.removeView(islandRootContainer);
-                    } catch (WindowManager.BadTokenException | IllegalArgumentException | IllegalStateException ignored) {}
+                    } catch (Throwable ignored) {}
                 }
             } catch (Throwable ignored) {
             } finally {
@@ -3626,12 +3731,14 @@ public class MusicPlaybackService extends Service {
                 anim.setRepeatMode(ValueAnimator.REVERSE);
                 anim.setInterpolator(new AccelerateDecelerateInterpolator());
                 anim.addUpdateListener(animation -> {
-                    float val = (float) animation.getAnimatedValue();
-                    int h = bar.getHeight();
-                    if (h > 0) {
-                        bar.setPivotY(h * 0.5f);
-                    }
-                    bar.setScaleY(val);
+                    try {
+                        float val = (float) animation.getAnimatedValue();
+                        int h = bar.getHeight();
+                        if (h > 0) {
+                            bar.setPivotY(h * 0.5f);
+                        }
+                        bar.setScaleY(val);
+                    } catch (Throwable ignored) {}
                 });
 
                 this.bars[i] = bar;
@@ -3641,65 +3748,82 @@ public class MusicPlaybackService extends Service {
         }
 
         void setPlaying(boolean active) {
-            if (this.playing == active) {
+            try {
+                if (this.playing == active) {
+                    if (active && isAttachedToWindow()) {
+                        startAnimatorsIfNeeded();
+                    }
+                    return;
+                }
+                this.playing = active;
+                int color = active ? Color.parseColor("#FFFFFF") : Color.parseColor("#71717A");
+                for (GradientDrawable d : barDrawables) {
+                    if (d != null) {
+                        d.setColor(color);
+                    }
+                }
                 if (active && isAttachedToWindow()) {
                     startAnimatorsIfNeeded();
+                } else {
+                    stopAndResetAnimators();
                 }
-                return;
-            }
-            this.playing = active;
-            int color = active ? Color.parseColor("#FFFFFF") : Color.parseColor("#71717A");
-            for (GradientDrawable d : barDrawables) {
-                d.setColor(color);
-            }
-            if (active && isAttachedToWindow()) {
-                startAnimatorsIfNeeded();
-            } else {
-                stopAndResetAnimators();
-            }
+            } catch (Throwable ignored) {}
         }
 
         private void startAnimatorsIfNeeded() {
-            for (int i = 0; i < bars.length; i++) {
-                int h = bars[i].getHeight();
-                if (h > 0) {
-                    bars[i].setPivotY(h * 0.5f);
+            try {
+                for (int i = 0; i < bars.length; i++) {
+                    if (bars[i] == null || animators[i] == null) continue;
+                    int h = bars[i].getHeight();
+                    if (h > 0) {
+                        bars[i].setPivotY(h * 0.5f);
+                    }
+                    if (!animators[i].isRunning()) {
+                        animators[i].start();
+                    }
                 }
-                if (!animators[i].isRunning()) {
-                    animators[i].start();
-                }
-            }
+            } catch (Throwable ignored) {}
         }
 
         private void stopAndResetAnimators() {
-            for (int i = 0; i < bars.length; i++) {
-                if (animators[i].isRunning()) {
-                    animators[i].cancel();
+            try {
+                for (int i = 0; i < bars.length; i++) {
+                    if (animators[i] != null && animators[i].isRunning()) {
+                        animators[i].cancel();
+                    }
+                    if (bars[i] != null) {
+                        int h = bars[i].getHeight();
+                        if (h > 0) {
+                            bars[i].setPivotY(h * 0.5f);
+                        }
+                        bars[i].setScaleY(restScales[i]);
+                    }
                 }
-                int h = bars[i].getHeight();
-                if (h > 0) {
-                    bars[i].setPivotY(h * 0.5f);
-                }
-                bars[i].setScaleY(restScales[i]);
-            }
+            } catch (Throwable ignored) {}
         }
 
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
-            for (View bar : bars) {
-                bar.setPivotY(h * 0.5f);
-            }
+            try {
+                for (View bar : bars) {
+                    if (bar != null) {
+                        bar.setPivotY(h * 0.5f);
+                    }
+                }
+            } catch (Throwable ignored) {}
         }
 
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
-            if (playing) {
-                startAnimatorsIfNeeded();
-            } else {
-                stopAndResetAnimators();
-            }
+            try {
+                if (playing) {
+                    startAnimatorsIfNeeded();
+                } else {
+                    stopAndResetAnimators();
+                }
+            } catch (Throwable ignored) {}
         }
 
         @Override
@@ -3743,26 +3867,26 @@ public class MusicPlaybackService extends Service {
                 channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
                 notificationManager.createNotificationChannel(channel);
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void loadArtworkAsyncIfNeeded(String artworkUrl) {
-        if (artworkUrl == null || artworkUrl.trim().isEmpty()) {
-            loadedArtworkUrl = "";
+        try {
+            if (artworkUrl == null || artworkUrl.trim().isEmpty()) {
+                loadedArtworkUrl = "";
+                cachedArtworkBitmap = defaultLauncherBitmap;
+                updateMediaSessionAndNotification();
+                updateOutsideAppOverlay();
+                return;
+            }
+            final String targetUrl = artworkUrl.trim();
+            if (targetUrl.equals(loadedArtworkUrl) && cachedArtworkBitmap != null) {
+                return;
+            }
+            loadedArtworkUrl = targetUrl;
             cachedArtworkBitmap = defaultLauncherBitmap;
             updateMediaSessionAndNotification();
             updateOutsideAppOverlay();
-            return;
-        }
-        final String targetUrl = artworkUrl.trim();
-        if (targetUrl.equals(loadedArtworkUrl) && cachedArtworkBitmap != null) {
-            return;
-        }
-        loadedArtworkUrl = targetUrl;
-        cachedArtworkBitmap = defaultLauncherBitmap;
-        updateMediaSessionAndNotification();
-        updateOutsideAppOverlay();
-        try {
             artworkExecutor.execute(() -> {
                 try {
                     Bitmap downloaded = downloadBitmap(targetUrl);
@@ -3780,7 +3904,7 @@ public class MusicPlaybackService extends Service {
                     });
                 } catch (Throwable ignored) {}
             });
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     @Nullable
@@ -3851,11 +3975,13 @@ public class MusicPlaybackService extends Service {
                 return scaled;
             }
             return bmp;
-        } catch (Exception | OutOfMemoryError ignored) {
+        } catch (Throwable ignored) {
             return null;
         } finally {
             if (conn != null) {
-                conn.disconnect();
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {}
             }
         }
     }
@@ -3882,7 +4008,7 @@ public class MusicPlaybackService extends Service {
             } else {
                 return requestLegacyAudioFocus();
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -3905,7 +4031,7 @@ public class MusicPlaybackService extends Service {
             } else {
                 abandonLegacyAudioFocus();
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     @SuppressWarnings("deprecation")
@@ -3918,12 +4044,12 @@ public class MusicPlaybackService extends Service {
             if (wakeLock != null && !wakeLock.isHeld()) {
                 wakeLock.acquire(4 * 60 * 60 * 1000L);
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         try {
             if (wifiLock != null && !wifiLock.isHeld()) {
                 wifiLock.acquire();
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void releaseLocks() {
@@ -3931,12 +4057,12 @@ public class MusicPlaybackService extends Service {
             if (wakeLock != null && wakeLock.isHeld()) {
                 wakeLock.release();
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         try {
             if (wifiLock != null && wifiLock.isHeld()) {
                 wifiLock.release();
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void stopForegroundAndSelf() {
@@ -3950,12 +4076,12 @@ public class MusicPlaybackService extends Service {
         if (foregroundStarted) {
             try {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             foregroundStarted = false;
         }
         try {
             stopSelf();
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private static boolean isValidStreamUrl(@Nullable String url) {
@@ -3973,24 +4099,26 @@ public class MusicPlaybackService extends Service {
     @Override
     public void onDestroy() {
         activeInstance = null;
-        cancelPrepareTimeout();
-        cancelAdvanceTimeout();
-        stopGameWatchdog();
-        unregisterScreenStateReceiver();
-        stopNativeTakeoverPlayer();
-        removeOutsideAppOverlay();
-        releaseLocks();
-        abandonAudioFocus();
-        if (mediaSession != null) {
-            try {
-                mediaSession.setActive(false);
-                mediaSession.release();
-            } catch (Exception ignored) {}
-            mediaSession = null;
-        }
         try {
-            artworkExecutor.shutdownNow();
-        } catch (Exception ignored) {}
+            cancelPrepareTimeout();
+            cancelAdvanceTimeout();
+            stopGameWatchdog();
+            unregisterScreenStateReceiver();
+            stopNativeTakeoverPlayer();
+            removeOutsideAppOverlay();
+            releaseLocks();
+            abandonAudioFocus();
+            if (mediaSession != null) {
+                try {
+                    mediaSession.setActive(false);
+                    mediaSession.release();
+                } catch (Throwable ignored) {}
+                mediaSession = null;
+            }
+            try {
+                artworkExecutor.shutdownNow();
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
         super.onDestroy();
     }
 }

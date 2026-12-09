@@ -40,18 +40,22 @@ public class SoundwayBackgroundPlugin extends Plugin {
                 payload.put("positionSec", seekPositionMs / 1000.0d);
             }
             notifyListeners("mediaAction", payload);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     };
 
     @Override
     public void load() {
         super.load();
-        MusicPlaybackService.addActionListener(serviceActionListener);
+        try {
+            MusicPlaybackService.addActionListener(serviceActionListener);
+        } catch (Throwable ignored) {}
     }
 
     @Override
     protected void handleOnDestroy() {
-        MusicPlaybackService.removeActionListener(serviceActionListener);
+        try {
+            MusicPlaybackService.removeActionListener(serviceActionListener);
+        } catch (Throwable ignored) {}
         super.handleOnDestroy();
     }
 
@@ -112,11 +116,13 @@ public class SoundwayBackgroundPlugin extends Plugin {
 
             try {
                 ContextCompat.startForegroundService(context, intent);
-            } catch (Exception ignored) {
-                // Fallback silently if background start restriction applies
+            } catch (Throwable ignored) {
+                try {
+                    context.startService(intent);
+                } catch (Throwable ignored2) {}
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -131,7 +137,7 @@ public class SoundwayBackgroundPlugin extends Plugin {
                 } catch (Exception ignored) {}
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -150,7 +156,7 @@ public class SoundwayBackgroundPlugin extends Plugin {
             res.put("artist", snap.artist);
             res.put("lyricLine", snap.lyricLine);
             call.resolve(res);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -158,21 +164,21 @@ public class SoundwayBackgroundPlugin extends Plugin {
     private void maybeRequestPostNotificationPermission(Context context) {
         if (requestedNotificationPermission) return;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED) {
-            requestedNotificationPermission = true;
-            return;
-        }
-        if (getActivity() != null) {
-            requestedNotificationPermission = true;
-            try {
+        try {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                requestedNotificationPermission = true;
+                return;
+            }
+            if (getActivity() != null) {
+                requestedNotificationPermission = true;
                 ActivityCompat.requestPermissions(
                     getActivity(),
                     new String[] { Manifest.permission.POST_NOTIFICATIONS },
                     REQUEST_POST_NOTIFICATIONS_CODE
                 );
-            } catch (Exception ignored) {}
-        }
+            }
+        } catch (Throwable ignored) {}
     }
 
     @PluginMethod
@@ -184,7 +190,7 @@ public class SoundwayBackgroundPlugin extends Plugin {
             ret.put("hasDisplayCutout", DeviceIslandDetector.hasDisplayCutout(ctx));
             ret.put("canDrawOverlay", DeviceIslandDetector.canDrawOverlay(ctx));
             call.resolve(ret);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -196,7 +202,7 @@ public class SoundwayBackgroundPlugin extends Plugin {
             JSObject ret = new JSObject();
             ret.put("granted", DeviceIslandDetector.canDrawOverlay(ctx));
             call.resolve(ret);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -209,7 +215,7 @@ public class SoundwayBackgroundPlugin extends Plugin {
                 call.resolve();
                 return;
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !DeviceIslandDetector.canDrawOverlay(ctx)) {
                 try {
                     Intent intent = new Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -221,10 +227,10 @@ public class SoundwayBackgroundPlugin extends Plugin {
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         ctx.startActivity(intent);
                     }
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
@@ -238,20 +244,24 @@ public class SoundwayBackgroundPlugin extends Plugin {
                         if (getActivity() != null) {
                             getActivity().moveTaskToBack(true);
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Throwable ignored) {}
                 });
             }
             call.resolve();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "Plugin error");
         }
     }
 
     private static long getLongArg(PluginCall call, String key, long fallback) {
-        Double val = call.getDouble(key);
-        if (val == null || Double.isNaN(val) || Double.isInfinite(val)) {
+        try {
+            Double val = call.getDouble(key);
+            if (val == null || Double.isNaN(val) || Double.isInfinite(val)) {
+                return fallback;
+            }
+            return Math.max(0L, Math.round(val));
+        } catch (Throwable ignored) {
             return fallback;
         }
-        return Math.max(0L, Math.round(val));
     }
 }
